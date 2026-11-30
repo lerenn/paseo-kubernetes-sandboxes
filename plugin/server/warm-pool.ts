@@ -61,9 +61,7 @@ export function createWarmPoolPublisher(configuration: () => Promise<Configurati
   }
 
   return {
-    async forLaunch(connection: NamedConnection, profile: string, timeoutMs: number, paseo: PaseoApi, root: string, gitDir: string | null) {
-      const allowed = (await profiles(connection, Math.max(1, Math.min(timeoutMs, 5_000)))).find(({ id }) => id === profile);
-      if (!allowed?.trustedSharedProjects) return undefined;
+    async forLaunch(connection: NamedConnection, profile: string, paseo: PaseoApi, root: string, gitDir: string | null) {
       for (const path of [root, ...(gitDir ? [gitDir] : [])]) {
         if (posix.normalize(path) !== path || await realpath(path) !== path) {
           throw new Error("The trusted workspace paths must be canonical on the Paseo daemon.");
