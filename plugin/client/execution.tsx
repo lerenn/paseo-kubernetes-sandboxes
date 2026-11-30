@@ -1,19 +1,31 @@
 import { useCallback } from "react";
-import { useNewWorkspace, useRpc } from "@getpaseo/plugin/client";
+import { useNewWorkspace, useRpc, useSettings } from "@getpaseo/plugin/client";
 import { Combobox } from "@getpaseo/plugin/client/ui";
 import { executionOptions } from "../shared/contracts.js";
 import { executionChoice, executionKey } from "../shared/execution.js";
+import { sandboxSettings } from "../shared/settings.js";
 import { useSelectedExecution } from "./use-selected-execution.js";
 
 export function ExecutionField() {
   const workspace = useNewWorkspace();
   const options = useRpc(executionOptions);
-  const load = useCallback(() => options({}), [options]);
-  const saved = executionChoice.safeParse(workspace.metadata[executionKey]);
-  const { value, discover } = useSelectedExecution(workspace.host.id, saved.success ? saved.data : undefined, load);
+  const settings = useSettings(sandboxSettings);
+  const config = settings.status === "ready" ? settings.values : undefined;
+  const raw = workspace.metadata[executionKey];
+  const preference = raw === undefined ? config?.defaultExecution : undefined;
+  const saved = executionChoice.safeParse(raw);
+  const selected = saved.success ? saved.data : preference ?? undefined;
+  const connectionId = selected && selected !== "local" ? selected.connectionId : undefined;
+  const revision = settings.status === "ready" ? settings.revision : null;
+  const load = useCallback(() => options({ connectionId }), [options, connectionId, revision]);
+  const { value, data } = useSelectedExecution(workspace.host.id, selected, load);
+  const unavailable = preference === "local"
+    ? config?.requireSandboxProfile
+    : preference && data && !data.profiles.some(({ id, privileged }) =>
+      data.connectionId === preference.connectionId && id === preference.profile && privileged === preference.privileged);
 
   const search = useCallback(async ({ query }: { query: string }) => {
-    const { localAllowed, profiles, connectionId, error } = await discover();
+    const { localAllowed, profiles, connectionId, error } = await options({});
     const items = [
       ...(localAllowed ? [{
         id: "local", label: "Local", description: `Runs on ${workspace.host.label}`, selection: "local" as const,
@@ -28,13 +40,13 @@ export function ExecutionField() {
     if (error && !localAllowed) throw new Error(error);
     if (error) return [...items, { id: "unavailable", label: error, selection: null }];
     return items;
-  }, [discover, workspace.host.label]);
+  }, [options, workspace.host.label]);
 
   return (
     <Combobox
       title="Execution"
       icon="Server"
-      value={value}
+      value={value && unavailable ? { ...value, label: `${value.label} (default unavailable)` } : value}
       search={search}
       onSelect={async ({ item }) => {
         if (!item.selection) throw new Error(item.label);

@@ -1,0 +1,50 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { executionKey, withWorkspaceExecution } from "../shared/execution.js";
+import { settingsSchema } from "../shared/settings.js";
+import { workspaceCreationExecution } from "./workspace-creation.js";
+
+const preferred = { connectionId: "gateway", profile: "standard", privileged: false };
+const alternate = { connectionId: "gateway", profile: "alternate", privileged: false };
+const gateway = {
+  id: "gateway", name: "Gateway", gateway: true,
+  controllerUrl: "https://fixture.invalid", tokenFile: "/fixture/token",
+};
+const config = settingsSchema.parse({ connections: [gateway], defaultExecution: preferred });
+const profiles = async () => [
+  { id: "standard", label: "Renamed standard", privileged: false },
+  { id: "alternate", label: "Alternate", privileged: false },
+];
+
+test("a host's saved default fills an empty request and explicit choices take precedence", async () => {
+  const reloaded = settingsSchema.parse(JSON.parse(JSON.stringify(config)));
+  assert.deepEqual(await workspaceCreationExecution(reloaded, {}, profiles), preferred);
+  assert.deepEqual(await workspaceCreationExecution(config, { [executionKey]: alternate }, profiles), alternate);
+  assert.equal(await workspaceCreationExecution(config, { [executionKey]: "local" }, profiles), "local");
+  for (const settings of [{}, { ...config, defaultExecution: null }]) {
+    assert.equal(await workspaceCreationExecution(settingsSchema.parse(settings), {}, profiles), undefined);
+  }
+  assert.deepEqual(withWorkspaceExecution(reloaded, [{ id: "existing" }]).workspaces, []);
+});
+
+test("revoked, unreachable, removed and privilege-changed defaults require an override", async () => {
+  const revoked = async () => [{ id: "alternate", label: "Alternate", privileged: false }];
+  await assert.rejects(workspaceCreationExecution(config, {}, revoked), /Default Execution profile is unavailable/);
+  assert.deepEqual(await workspaceCreationExecution(config, { [executionKey]: alternate }, revoked), alternate);
+
+  const offline = async () => { throw new Error("Unavailable"); };
+  await assert.rejects(workspaceCreationExecution(config, {}, offline), /profiles could not be checked/);
+  assert.equal(await workspaceCreationExecution(config, { [executionKey]: "local" }, offline), "local");
+
+  await assert.rejects(workspaceCreationExecution({ ...config, connections: [] }, {}, profiles), /Gateway is unavailable/);
+  await assert.rejects(workspaceCreationExecution(config, {}, async () => [
+    { id: "standard", label: "Standard", privileged: true },
+  ]), /privilege changed/);
+});
+
+test("current host policy rejects Local even when the preference was previously allowed", async () => {
+  const local = settingsSchema.parse({ defaultExecution: "local" });
+  assert.equal(await workspaceCreationExecution(local, undefined, profiles), "local");
+  await assert.rejects(workspaceCreationExecution({ ...local, requireSandboxProfile: true }, {}, profiles), /requires a sandbox profile/);
+  await assert.rejects(workspaceCreationExecution({ ...config, requireSandboxProfile: true }, { [executionKey]: "local" }, profiles), /requires a sandbox profile/);
+});

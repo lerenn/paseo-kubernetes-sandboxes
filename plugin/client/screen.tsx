@@ -8,6 +8,7 @@ import {
   isConfigured, needsGatewayMigration, namedConnectionSchema, sandboxSettings, settingsSchema, standardConnectionId,
   type Configuration, type NamedConnection,
 } from "../shared/settings.js";
+import { executionProfiles } from "../shared/execution.js";
 import { Badge, Button, Card, Choice, Field } from "./components.js";
 
 const controllerIcon = "Server";
@@ -84,6 +85,61 @@ const profileColumns = [
   ["privilege", "Privilege"],
   ["container", "Container"],
 ] as const;
+
+function DefaultExecutionPicker({ config, rows, theme, disabled, onChange }: {
+  config: Configuration;
+  rows: { connection: NamedConnection; profile: SandboxProfile }[];
+  theme: PluginScreenProps["theme"];
+  disabled: boolean;
+  onChange(value: Configuration["defaultExecution"]): void;
+}) {
+  const [open, setOpen] = useState(false);
+  const choices: { key: string; label: string; value: Configuration["defaultExecution"] }[] = [
+    { key: "none", label: "No default", value: null },
+    ...(!config.requireSandboxProfile ? [{ key: "local", label: "Local", value: "local" as const }] : []),
+    ...rows.map(({ connection, profile }) => ({
+      key: `${connection.id}:${profile.id}`,
+      label: executionProfiles([profile])[0].label,
+      value: { connectionId: connection.id, profile: profile.id, privileged: profile.privileged },
+    })),
+  ];
+  const current = config.defaultExecution;
+  const selected = choices.find(({ value }) => value === current ||
+    (value && value !== "local" && current && current !== "local" &&
+      value.connectionId === current.connectionId && value.profile === current.profile &&
+      value.privileged === current.privileged));
+  const label = selected?.label ?? `${current === "local" ? "Local" : current?.profile} (unavailable)`;
+
+  return (
+    <View style={{ gap: 6 }}>
+      <Text style={{ color: theme.colors.foreground, fontWeight: "600" }}>Default for new workspaces</Text>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`Default for new workspaces, ${label}`}
+        accessibilityState={{ expanded: open, disabled }}
+        disabled={disabled}
+        onPress={() => setOpen(!open)}
+        style={{
+          alignSelf: "flex-start", flexDirection: "row", alignItems: "center", gap: 8,
+          borderWidth: 1, borderColor: theme.colors.border, borderRadius: 8, padding: 8,
+          opacity: disabled ? 0.45 : 1,
+        }}
+      >
+        <Text style={{ color: theme.colors.foreground }}>{label}</Text>
+        <Icon name="ChevronDown" size={16} color={theme.colors.foregroundMuted} />
+      </Pressable>
+      {open && <View accessibilityRole="radiogroup" accessibilityLabel="Default for new workspaces">
+        {choices.map(({ key, label, value }) => (
+          <Choice key={key} role="radio" label={label} theme={theme} checked={key === selected?.key}
+            disabled={disabled} onChange={() => {
+              setOpen(false);
+              if (key !== selected?.key) onChange(value);
+            }} />
+        ))}
+      </View>}
+    </View>
+  );
+}
 
 function ProfilesTable({ rows, theme }: {
   rows: { connection: NamedConnection; profile: SandboxProfile }[];
@@ -366,6 +422,9 @@ export function SandboxScreen({ theme, layout }: PluginScreenProps) {
           </Card>}
 
           {tab === "profiles" && <Card theme={theme} icon="Layers" title="Profiles" description="Profiles authorized by your Gateway credential. Resource values come from the profile configuration. Persistent workspace storage uses shared volumes.">
+            <DefaultExecutionPicker config={config} rows={profileRows} theme={theme}
+              disabled={busy || settings.status !== "ready"}
+              onChange={(defaultExecution) => void action(() => save({ ...config, defaultExecution }))} />
             {config.connections.length === 0 && <Text style={text}>Set up the Gateway to see available profiles.</Text>}
             {profileRows.length > 0 && <ProfilesTable rows={profileRows} theme={theme} />}
             {profileSources.map(({ connection, status }) => status && (

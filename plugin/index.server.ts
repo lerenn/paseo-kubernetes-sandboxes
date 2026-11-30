@@ -8,6 +8,7 @@ import { wrapFor, type LaunchInput } from "./server/hooks.js";
 import { executionChoice, executionKey, executionProfiles, withWorkspaceExecution } from "./shared/execution.js";
 import type { PaseoApi } from "@getpaseo/client";
 import { createWarmPoolPublisher } from "./server/warm-pool.js";
+import { workspaceCreationExecution } from "./server/workspace-creation.js";
 import { checkRoutingChange } from "./server/routing.js";
 
 function state(sandbox: SandboxStatus): SandboxState {
@@ -68,6 +69,10 @@ export default function contribute(server: PluginServerContext) {
           withWorkspaceExecution(current.values, entries),
           withWorkspaceExecution(values, entries),
         );
+      }
+      const previous = current.status === "ready" ? current.values.defaultExecution : null;
+      if (values.defaultExecution !== null && JSON.stringify(previous) !== JSON.stringify(values.defaultExecution)) {
+        await workspaceCreationExecution(values, undefined, profiles);
       }
       pending.expires = Date.now() + 10_000;
       return {};
@@ -146,21 +151,10 @@ export default function contribute(server: PluginServerContext) {
 
   const removers = [
     server.addHook("workspace.create.before", async ({ request }) => {
-      const raw = request.metadata?.[executionKey];
-      if (raw === undefined) return;
-      const choice = executionChoice.safeParse(raw);
-      if (!choice.success) throw new Error("Select a valid Execution option for this host.");
-      const config = await configuration();
-      if (choice.data === "local") {
-        if (config.requireSandboxProfile) throw new Error("This host requires a sandbox profile. Select one in Execution.");
-        return;
-      }
-      const { connectionId, profile, privileged } = choice.data;
-      const gateway = config.connections.find((connection) => connection.id === connectionId && isConfigured(connection));
-      if (!gateway) throw new Error("The selected Execution Gateway is unavailable on this host.");
-      const allowed = await profiles(gateway, 5_000);
-      if (!allowed.some((option) => option.id === profile && option.privileged === privileged)) {
-        throw new Error("The selected Execution profile is unavailable or its privilege changed. Select it again.");
+      // Resolve untouched drafts here so even a submit before settings load uses the host's policy.
+      const choice = await workspaceCreationExecution(await configuration(), request.metadata, profiles);
+      if (choice !== undefined && request.metadata?.[executionKey] === undefined) {
+        return { ...request, metadata: { ...request.metadata, [executionKey]: choice } };
       }
     }),
     server.addHook("agent.open.before", async ({ request }, { paseo }) => {

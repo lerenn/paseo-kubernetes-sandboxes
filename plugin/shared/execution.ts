@@ -1,11 +1,7 @@
-import { z } from "zod";
-import { profileId, type Configuration } from "./settings.js";
+import { executionChoice, type Configuration } from "./settings.js";
 
+export { executionChoice };
 export const executionKey = "kubernetes-sandbox.execution";
-export const executionChoice = z.union([
-  z.literal("local"),
-  z.object({ connectionId: profileId, profile: profileId, privileged: z.boolean() }).strict(),
-]);
 
 // Host settings retain precedence so existing controls can reassign or disable a created route.
 export function withWorkspaceExecution(

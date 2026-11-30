@@ -25,11 +25,11 @@ export function useSelectedExecution(hostId: string, selected: Selection | undef
     return () => { request.current++; };
   }, [connectionId, discover]);
 
-  if (selected === "local") return { value: { id: "local", label: "Local" }, discover };
-  if (!selected) return { value: null, discover };
+  if (selected === "local") return { value: { id: "local", label: "Local" }, discover, data };
+  if (!selected) return { value: null, discover, data };
   const profile = data?.connectionId === selected.connectionId
     ? data.profiles.find(({ id }) => id === selected.profile)
     : undefined;
   const label = profile?.label ?? (selected.profile === "docker" ? "Docker" : selected.profile);
-  return { value: { id: `profile:${selected.profile}`, label }, discover };
+  return { value: { id: `profile:${selected.profile}`, label }, discover, data };
 }
