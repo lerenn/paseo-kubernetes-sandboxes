@@ -64,7 +64,7 @@ select_values() {
       )
     ) | .installation.role = strenv(PASEO_HELM_ROLE)
   ' -- "$values" || {
-    echo "Could not select $component from $values. Use controllers with namespace names, or legacy releases." >&2
+    echo "Could not select $component from $values. Configure at least one controller under controllers with a namespace name, or use legacy releases." >&2
     return 1
   }
 }

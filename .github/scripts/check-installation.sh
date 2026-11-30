@@ -24,6 +24,12 @@ reject() {
 for id in gateway standard docker; do
   "$helper" "$values" "$id" template "$id" "$chart" > "$dir/$id.yaml"
 done
+yq 'del(.controllers)' "$values" > "$dir/no-controllers.yaml"
+reject 'Configure at least one controller under controllers' "$helper" "$dir/no-controllers.yaml" gateway template gateway "$chart"
+yq '.controllers = {}' "$values" > "$dir/empty-controllers.yaml"
+reject 'Configure at least one controller under controllers' "$helper" "$dir/empty-controllers.yaml" gateway template gateway "$chart"
+reject 'or set gateway.backends when installing the Gateway directly' helm template gateway "$chart"
+
 for id in standard docker; do
   if grep -Eq '^kind: (Namespace|Issuer|ClusterIssuer)$' "$dir/$id.yaml"; then
     echo "Backend $id must leave its pre-existing Namespace and the Gateway issuer alone." >&2
@@ -72,6 +78,8 @@ yq '
   .controllers.old-standard.principals.paseo-daemon.profiles = ["internal-standard"] |
   .controllers.old-standard.principals.standard-only = .controllers.old-standard.principals.paseo-daemon |
   .controllers.old-standard.url = "https://legacy.example.test" |
+  .controllers.old-standard.caFile = "/backend-trust/legacy-ca.crt" |
+  .controllers.old-standard.clusterDisplayName = "Legacy cluster" |
   .principals.paseo-daemon.backendPrincipals.old-standard = .principals.paseo-daemon.backendPrincipals.standard |
   del(.controllers.standard, .principals.paseo-daemon.backendPrincipals.standard) |
   .principals.standard-only = {"tokenSha256": "example", "profiles": ["standard"], "backendPrincipals": {"old-standard": "standard-only"}}
@@ -79,10 +87,18 @@ yq '
 "$helper" "$dir/alias.yaml" gateway template gateway "$chart" > "$dir/canonical-gateway.yaml"
 "$helper" "$dir/alias.yaml" old-standard template standard "$chart" > "$dir/canonical-controller.yaml"
 config "$dir/canonical-gateway.yaml" | jq -e '
-  .backends["old-standard"].url == "https://legacy.example.test" and
+  .backends["old-standard"] == {url: "https://legacy.example.test", caFile: "/backend-trust/legacy-ca.crt", clusterDisplayName: "Legacy cluster"} and
   .profiles.standard == {backend: "old-standard", profile: "internal-standard", privileged: false} and
   .principals["standard-only"].profiles == ["standard"] and
   .principals["standard-only"].backendPrincipals == {"old-standard": "standard-only"}
+'
+# Direct values and --set overrides can render routes before any backend is running.
+"$helper" "$dir/alias.yaml" gateway > "$dir/direct-values.yaml"
+helm template gateway "$chart" -n paseo-sandboxes -f "$dir/direct-values.yaml" \
+  --set gateway.backends.old-standard.url=https://override.example.test > "$dir/direct-render.yaml"
+config "$dir/direct-render.yaml" | jq -e '
+  .backends["old-standard"].url == "https://override.example.test" and
+  .profiles.standard == {backend: "old-standard", profile: "internal-standard", privileged: false}
 '
 config "$dir/canonical-controller.yaml" | jq -e '
   (.profiles | keys) == ["internal-standard"] and
