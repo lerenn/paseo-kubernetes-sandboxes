@@ -24,6 +24,13 @@ test "$(yq "$warm | .spec.replicas" "$dir/upgrade")" = 2
 yq 'select(.metadata.annotations."paseo.dev/profile" != "standard")' "$dir/upgrade" > "$dir/upgrade-base"
 yq '.' "$dir/default" > "$dir/default-base"
 cmp "$dir/default-base" "$dir/upgrade-base"
+yq -e "$warm" "$dir/isolation" | yq -e '
+  (.metadata.name | test("^sbx-warm-standard-[0-9a-f]{16}$")) and
+  .spec.selector.matchLabels."app.kubernetes.io/name" == .spec.template.metadata.labels."app.kubernetes.io/name" and
+  .spec.template.metadata.labels."app.kubernetes.io/component" == "image-warmer" and
+  .spec.template.metadata.labels."app.kubernetes.io/managed-by" == null and
+  .spec.template.metadata.labels."paseo.dev/principal" == null
+' > /dev/null
 yq "$warm | .spec.template.spec" "$dir/isolation" > "$dir/pod"
 yq -e '
   .automountServiceAccountToken == false and .nodeSelector.pool == "standard" and
