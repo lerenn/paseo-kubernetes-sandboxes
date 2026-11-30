@@ -1,9 +1,12 @@
-{{- if eq .Values.installation.role "gateway" }}
+{{- if eq (include "sandbox.installationRole" .) "gateway" }}
 {{- $name := printf "%s-sandbox-gateway" (.Release.Name | trunc 47 | trimSuffix "-") }}
 {{- $gateway := .Values.gateway }}
+{{- if empty $gateway.backends }}
+{{- fail "Configure at least one controller under controllers in the shared installation values, or set gateway.backends when installing the Gateway directly." }}
+{{- end }}
 {{- $identity := required "Set gateway.clientIdentity to the dedicated client DNS SAN." $gateway.clientIdentity }}
 {{- $serving := required "Set gateway.tlsSecretName." $gateway.tlsSecretName }}
-{{- $config := dict "backends" (required "Configure gateway.backends." $gateway.backends) "profiles" (required "Configure gateway.profiles." $gateway.profiles) "principals" (required "Configure gateway.principals." $gateway.principals) "clientIdentity" $identity | toJson }}
+{{- $config := include "sandbox.gatewayConfig" . }}
 {{- $credentials := default (printf "%s-client" $name | trunc 63 | trimSuffix "-") $gateway.credentialsSecretName }}
 {{- if eq $credentials $serving }}
 {{- fail "Gateway client and serving TLS must use separate Secrets." }}

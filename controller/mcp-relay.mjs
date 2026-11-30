@@ -5,7 +5,7 @@ import { createSecureContext } from "node:tls";
 import { pathToFileURL } from "node:url";
 
 export const relayShape = JSON.parse(readFileSync(new URL(
-  "../charts/paseo-sandbox-controller/files/mcp-relay.json", import.meta.url), "utf8"));
+  "../charts/paseo-sandboxes/files/mcp-relay.json", import.meta.url), "utf8"));
 
 const route = "/mcp/agents";
 const host = "127.0.0.1";

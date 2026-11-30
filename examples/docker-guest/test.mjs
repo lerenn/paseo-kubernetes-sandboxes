@@ -9,7 +9,8 @@ import { buildPod } from "../../controller/pod.mjs";
 import { createPolicy } from "../../controller/policy.mjs";
 
 const [kubeconfig, mode] = process.argv.slice(2);
-const generated = mode === "--chart";
+const renderOnly = kubeconfig === "--render-only";
+const generated = renderOnly || mode === "--chart";
 if (!kubeconfig) throw new Error("Pass the kubeconfig for a disposable Kubernetes cluster.");
 
 const guest = generated ? "paseo-chart-guest" : "paseo-docker-guest";
@@ -108,20 +109,28 @@ function install(args) {
   kubectl(["apply", "-f", "-"], { input });
 }
 
-for (const namespace of [guest, standard]) install(["create", "namespace", namespace]);
-function helm(profile, ...args) {
+function helmValues(profile, ...args) {
   const values = {
     installation: { role: "backend" },
+    namespace: { create: false },
     image: image("paseo-controller", "1"),
-    docker: { admission: { enabled: true, profile: profileName } },
     controller: {
       tlsSecretName: "serving",
       gatewayClientCASecretName: "client-ca",
-      profiles: { [profileName]: profile },
+      ...profile,
       principals: { testing: { gatewayIdentity: "gateway.test", profiles: [profileName] } },
     },
   };
-  const chart = fileURLToPath(new URL("../../charts/paseo-sandbox-controller", import.meta.url));
+  return renderValues(values, ...args);
+}
+
+function helm(profile, ...args) {
+  const { image, ...spec } = profile;
+  return helmValues({ image, profile: { id: profileName, ...spec } }, ...args);
+}
+
+function renderValues(values, ...args) {
+  const chart = fileURLToPath(new URL("../../charts/paseo-sandboxes", import.meta.url));
   const rendered = spawnSync("helm", ["template", release, chart, "-n", guest, "-f", "-", ...args],
     { input: JSON.stringify(values), encoding: "utf8" });
   if (rendered.error) throw rendered.error;
@@ -129,11 +138,71 @@ function helm(profile, ...args) {
 }
 
 function installChart(profile, ...args) {
-  const rendered = helm(profile, "--show-only", "templates/docker-admission.yaml", ...args);
+  const rendered = helm({ ...profile, admission: { enabled: true } },
+    "--show-only", "templates/docker-admission.yaml", ...args);
   assert.equal(rendered.status, 0, rendered.stderr);
   return kubectl(["apply", "-f", "-"], { input: rendered.stdout });
 }
 
+if (generated) {
+  const enabled = { ...profile, admission: { enabled: true } };
+  const policyKinds = /^kind: ValidatingAdmissionPolicy(?:Binding)?$/gm;
+  const rendered = helm(enabled);
+  assert.equal(rendered.status, 0, rendered.stderr);
+  assert.deepEqual(rendered.stdout.match(policyKinds), [
+    "kind: ValidatingAdmissionPolicy", "kind: ValidatingAdmissionPolicyBinding",
+  ]);
+  assert.ok(rendered.stdout.includes(`request.userInfo.username == "${replicasetController}"`));
+  assert.doesNotMatch(rendered.stdout, /"admission":/);
+
+  const username = "system:kube-controller-manager";
+  const override = helm({ ...profile, admission: { enabled: true, replicaSetControllerUsername: username } });
+  assert.equal(override.status, 0, override.stderr);
+  assert.ok(override.stdout.includes(`request.userInfo.username == "${username}"`));
+
+  for (const inactive of [profile, { ...profile, admission: { enabled: false } }]) {
+    const disabled = helm(inactive);
+    assert.equal(disabled.status, 0, disabled.stderr);
+    assert.doesNotMatch(disabled.stdout, policyKinds);
+  }
+  const legacyRoot = helmValues({ profiles: { [profileName]: profile } }, "--set-json",
+    `docker.admission=${JSON.stringify({ enabled: true, profile: profileName })}`);
+  const legacyScoped = helmValues({
+    image: "registry.example.invalid/other-workspace:stable",
+    profiles: { [profileName]: enabled },
+  });
+  for (const legacy of [legacyRoot, legacyScoped]) {
+    assert.equal(legacy.status, 0, legacy.stderr);
+    assert.equal(legacy.stdout, rendered.stdout);
+  }
+
+  const wrongProfile = helm(profile, "--set-json", 'docker.admission={"enabled":true,"profile":"other"}');
+  assert.notEqual(wrongProfile.status, 0);
+  assert.match(wrongProfile.stderr, /docker\.admission\.profile must match/);
+
+  const conflicting = helm(enabled, "--set-json", 'docker.admission={"enabled":false}');
+  assert.notEqual(conflicting.status, 0);
+  assert.match(conflicting.stderr, /Configure admission in one place/);
+
+  const mixed = helm(enabled, "--set-json", `controller.profiles.extra=${JSON.stringify(profile)}`);
+  assert.notEqual(mixed.status, 0);
+  assert.match(mixed.stderr, /Remove legacy profiles when migrating/);
+
+  const extraProfile = helmValues({ profiles: { [profileName]: enabled, extra: profile } });
+  assert.notEqual(extraProfile.status, 0);
+  assert.match(extraProfile.stderr, /Split the legacy profiles map/);
+
+  const invalid = helm({ ...enabled, image: "registry.example.invalid/workspace:latest" });
+  assert.notEqual(invalid.status, 0);
+  assert.match(invalid.stderr, /requires digest-pinned/);
+
+  if (renderOnly) {
+    console.log("Docker guest admission Helm rendering checks passed.");
+    process.exit(0);
+  }
+}
+
+for (const namespace of [guest, standard]) install(["create", "namespace", namespace]);
 const applied = generated ? installChart(profile) :
   kubectl(["apply", "-f", fileURLToPath(new URL("./admission.yaml", import.meta.url))]);
 const policyName = applied.match(/validatingadmissionpolicy.admissionregistration.k8s.io\/([^ ]+)/)[1];
@@ -224,10 +293,6 @@ if (generated) {
   installChart({ ...optedIn, sharedHome: {
     claimName: sharedHome.claimName, providers: { codex: true, claude: true }, mounts: [sharedHome.mounts[1]],
   } });
-  const invalid = helm({ ...profile, image: "registry.example.invalid/workspace:latest" });
-  assert.notEqual(invalid.status, 0);
-  assert.match(invalid.stderr, /requires digest-pinned/);
-
   const storage = helm(profile, "--show-only", "templates/storage.yaml",
     "--set", "namespace.create=true,namespace.labels.pod-security\\.kubernetes\\.io/enforce=baseline",
     "--set-json", 'persistentVolumeClaims={"paseo-home":{"size":"5Gi","volumeName":"home-alias","storageClassName":"","accessModes":["ReadWriteMany"]}}');

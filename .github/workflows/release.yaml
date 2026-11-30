@@ -64,7 +64,7 @@ jobs:
           RELEASE_TAG: ${{ steps.release.outputs.tag }}
         run: |
           printf '%s' "$GHCR_TOKEN" | helm registry login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          helm package charts/paseo-sandbox-controller --destination "$RUNNER_TEMP"
+          helm package charts/paseo-sandboxes --destination "$RUNNER_TEMP"
           output=$(helm push "$RUNNER_TEMP/paseo-sandbox-controller-${RELEASE_TAG#v}.tgz" "oci://$IMAGE/charts" 2>&1)
           printf '%s\n' "$output"
           digest=$(printf '%s\n' "$output" | sed -n 's/^Digest: //p')

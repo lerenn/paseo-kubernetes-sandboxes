@@ -1,0 +1,48 @@
+imageRepository: ghcr.io/lerenn/paseo-kubernetes-sandboxes
+
+namespace:
+  # Optional expected release namespace. Set the same namespace on Helm or GitOps.
+  name: paseo-sandboxes
+  # Set false when the namespace already exists under another manager.
+  create: true
+  labels: {}
+
+gateway:
+  internalTLS:
+    # Bootstrap the dedicated ClusterIssuer from the Gateway release.
+    bootstrap: false
+    clusterResourceNamespace: cert-manager
+  # Operator-managed Secret with tls.crt and tls.key for the gateway hostname.
+  tlsSecretName: ""
+  # Existing client TLS Secret (tls.crt, tls.key, ca.crt); empty uses cert-manager.
+  credentialsSecretName: ""
+  # Optional Secret with extra serving CAs, mounted at /backend-trust.
+  backendTrustSecretName: ""
+  # DNS SAN on the dedicated client certificate. Set the same identity in backend principal grants.
+  clientIdentity: ""
+  # Existing, dedicated PVC. Use ReadWriteOncePod and retain across deployment changes.
+  stateClaimName: ""
+  # Each backend serves one profile. Its key is the public alias and controller profile ID by default.
+  # Required: url (HTTPS origin). Optional: alias, profile, privileged (default false),
+  # caFile (default /credentials/ca.crt), and clusterDisplayName.
+  backends: {}
+  # gateway principal -> {tokenSha256, profiles: [public aliases], backendPrincipals: {backend ID: controller principal name}}
+  principals: {}
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      memory: 256Mi
+
+# Define at least one backend under `controllers` in config/installation-values.example.yaml.
+# Each controller is a separate Helm release and exposes one execution profile.
+# See docs/setup.md#install-gateway-and-backends for the installation steps.
+
+# Use a dedicated private issuer restricted to this installation. Set issuerName on all releases
+# for cert-manager-managed leaf certificates, or provide existing Secrets below.
+internalTLS:
+  issuerName: ""
+
+# Opt-in claims keyed by name. Reference them through the existing claimName values.
+persistentVolumeClaims: {}

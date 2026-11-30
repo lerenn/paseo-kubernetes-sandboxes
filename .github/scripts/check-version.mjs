@@ -18,7 +18,7 @@ const pkg = JSON.parse(readFileSync("plugin/package.json", "utf8")).version;
 const lock = JSON.parse(readFileSync("plugin/package-lock.json", "utf8"));
 const controller = JSON.parse(readFileSync("controller/package.json", "utf8"));
 const controllerLock = JSON.parse(readFileSync("controller/package-lock.json", "utf8"));
-const chart = readFileSync("charts/paseo-sandbox-controller/Chart.yaml", "utf8");
+const chart = readFileSync("charts/paseo-sandboxes/Chart.yaml", "utf8");
 const found = {
   "controller/package.json": controller.version,
   "controller/package-lock.json": controllerLock.version,

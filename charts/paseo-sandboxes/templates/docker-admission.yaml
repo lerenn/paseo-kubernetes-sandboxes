@@ -1,30 +1,35 @@
-{{- if .Values.docker.admission.enabled }}
-{{- $profiles := include "sandbox.workspaceProfiles" . | fromJson }}
-{{- $profileName := .Values.docker.admission.profile }}
+{{- if eq (include "sandbox.installationRole" .) "backend" }}
+{{- $rawProfiles := include "sandbox.rawWorkspaceProfiles" . | fromJson }}
+{{- range $profileName, $rawProfile := $rawProfiles }}
+{{- $admission := default dict $rawProfile.admission }}
+{{- if $admission.enabled }}
+{{- $profiles := include "sandbox.workspaceProfiles" $ | fromJson }}
 {{- $profile := index $profiles $profileName | default dict }}
-{{- if not (and (eq .Values.installation.role "backend") (eq (len $profiles) 1) (get (default dict $profile.docker) "enabled")) }}
-{{- fail "Docker admission requires a dedicated backend with exactly one Docker profile selected by docker.admission.profile." }}
+{{- if not (and (kindIs "map" $profile.docker) (kindIs "bool" $profile.docker.enabled) $profile.docker.enabled) }}
+{{- fail "Docker admission requires a dedicated backend with exactly one Docker-enabled profile." }}
 {{- end }}
-{{- $rawProfiles := default .Values.profiles .Values.controller.profiles }}
-{{- if or (get (index $rawProfiles $profileName) "warmPoolCount" | default 0 | int) $profile.sidecars $profile.trustedSharedProjects }}
+{{- if or ($rawProfile.warmPoolCount | default 0 | int) $profile.sidecars $profile.trustedSharedProjects }}
 {{- fail "Docker admission requires warmPoolCount=0 and no additional sidecars or trusted projects." }}
 {{- end }}
 {{- $pod := default dict $profile.podSpec }}
 {{- if or (omit $pod "serviceAccountName" "imagePullSecrets" "securityContext" "nodeSelector" "affinity" "tolerations" "topologySpreadConstraints") (and $pod.serviceAccountName (ne $pod.serviceAccountName "default")) (get (default dict $profile.container) "volumeMounts") (get (default dict $profile.container) "volumeDevices") }}
 {{- fail "Docker admission requires the default workspace ServiceAccount and controller-managed mounts. Supported podSpec fields are serviceAccountName, imagePullSecrets, securityContext, nodeSelector, affinity, tolerations and topologySpreadConstraints." }}
 {{- end }}
-{{- $replicaSetUser := required "Set docker.admission.replicaSetControllerUsername." .Values.docker.admission.replicaSetControllerUsername }}
-{{- $controller := include "sandbox.controllerName" . }}
-{{- $tls := include "sandbox.backendTLSNames" . | fromJson }}
-{{- $controllerImage := include "sandbox.image" . }}
+{{- $replicaSetUser := "system:serviceaccount:kube-system:replicaset-controller" }}
+{{- if hasKey $admission "replicaSetControllerUsername" }}
+{{- $replicaSetUser = required "Set controller.profile.admission.replicaSetControllerUsername." $admission.replicaSetControllerUsername }}
+{{- end }}
+{{- $controller := include "sandbox.controllerName" $ }}
+{{- $tls := include "sandbox.backendTLSNames" $ | fromJson }}
+{{- $controllerImage := include "sandbox.image" $ }}
 {{- $relay := $profile.mcpRelay }}
-{{- $relayShape := .Files.Get "files/mcp-relay.json" | fromJson }}
+{{- $relayShape := $.Files.Get "files/mcp-relay.json" | fromJson }}
 {{- range list $controllerImage $profile.image $profile.docker.image }}
 {{- if not (regexMatch "^[^@[:space:]]+@sha256:[a-f0-9]{64}$" .) }}
 {{- fail "Docker admission requires digest-pinned controller, workspace and Docker images." }}
 {{- end }}
 {{- end }}
-{{- $name := printf "paseo-docker-guest-%s" (printf "%s/%s" .Release.Namespace .Release.Name | sha256sum | trunc 16) }}
+{{- $name := printf "paseo-docker-guest-%s" (printf "%s/%s" $.Release.Namespace $.Release.Name | sha256sum | trunc 16) }}
 {{- $worktree := $profile.worktree }}
 {{- $repository := default dict $profile.repository }}
 {{- $home := default dict $profile.sharedHome }}
@@ -35,7 +40,7 @@
 {{- end }}
 {{- $_ := set $mounts .mountPath (list .subPath .access) }}
 {{- end }}
-{{- $shape := .Files.Get "files/docker-sidecar.json" | fromJson }}
+{{- $shape := $.Files.Get "files/docker-sidecar.json" | fromJson }}
 {{- $host := printf "unix://%s/%s" $shape.socket.mountPath $shape.socketFile }}
 {{- $group := default 0 $profile.docker.socketGroup | toString }}
 {{- $args := list }}
@@ -183,7 +188,7 @@ spec:
             (v.name.startsWith('kube-api-access-') && has(v.projected)))
         ) ||
         (
-          request.userInfo.username == {{ printf "system:serviceaccount:%s:%s" .Release.Namespace $controller | toJson }} &&
+          request.userInfo.username == {{ printf "system:serviceaccount:%s:%s" $.Release.Namespace $controller | toJson }} &&
           object.metadata.name.matches('^sbx-[0-9a-f]{32}$') &&
           'app.kubernetes.io/managed-by' in object.metadata.labels &&
           object.metadata.labels['app.kubernetes.io/managed-by'] == 'paseo-sandbox-controller' &&
@@ -310,5 +315,7 @@ spec:
   matchResources:
     namespaceSelector:
       matchLabels:
-        kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
+        kubernetes.io/metadata.name: {{ $.Release.Namespace | quote }}
+{{- end }}
+{{- end }}
 {{- end }}

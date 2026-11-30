@@ -1,8 +1,8 @@
-{{- if eq .Values.installation.role "backend" }}
+{{- if eq (include "sandbox.installationRole" .) "backend" }}
 {{- $name := include "sandbox.controllerName" . }}
 {{- $tls := include "sandbox.backendTLSNames" . | fromJson }}
 {{- $managedTLS := $tls.managed }}
-{{- $controller := .Values.controller }}
+{{- $controller := default dict .Values.controller }}
 {{- $servingSecret := coalesce $controller.tlsSecretName .Values.tlsSecretName }}
 {{- $tlsName := $tls.serving }}
 {{- $principals := .Values.principals }}
@@ -15,10 +15,10 @@
 {{- else if kindIs "map" .Values.resources }}
 {{- $resources = .Values.resources }}
 {{- end }}
-{{- if and $servingSecret .Values.controller.retainLegacyServingTLS }}
+{{- if and $servingSecret $controller.retainLegacyServingTLS }}
 {{- fail "Use either controller.tlsSecretName or controller.retainLegacyServingTLS." }}
 {{- end }}
-{{- if .Values.controller.retainLegacyServingTLS }}
+{{- if $controller.retainLegacyServingTLS }}
 {{- $existing := lookup "v1" "Secret" .Release.Namespace $tlsName }}
 {{- if not $existing }}
 {{- fail "Legacy serving TLS requires a live Helm lookup of the existing Secret. For Argo use an existing externally managed TLS Secret." }}
@@ -56,7 +56,20 @@ spec:
 ---
 {{- end }}
 {{- $workspaceProfiles := include "sandbox.workspaceProfiles" . | fromJson }}
-{{- $config := dict "profiles" (required "Configure at least one sandbox profile." $workspaceProfiles) "principals" (required "Configure at least one controller principal." $principals) "allowDirect" .Values.controller.allowDirectMigration | toJson }}
+{{- range $profile := $workspaceProfiles }}
+{{- $_ := unset $profile "admission" }}
+{{- end }}
+{{- range $name, $principal := $principals }}
+{{- if not (and (kindIs "slice" $principal.profiles) $principal.profiles) }}
+{{- fail (printf "Controller principal %s requires an explicit profiles grant." $name) }}
+{{- end }}
+{{- range $id := $principal.profiles }}
+{{- if not (and (kindIs "string" $id) (hasKey $workspaceProfiles $id)) }}
+{{- fail (printf "Controller principal %s grants profile %v, which is unavailable on this backend. Preserve the profile ID or migrate the grant to its backend release." $name $id) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- $config := dict "profiles" (required "Configure at least one sandbox profile." $workspaceProfiles) "principals" (required "Configure at least one controller principal." $principals) "allowDirect" (default false $controller.allowDirectMigration) | toJson }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:

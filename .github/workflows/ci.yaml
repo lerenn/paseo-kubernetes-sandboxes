@@ -58,12 +58,11 @@ jobs:
         with: {go-version: '1.25', cache: false}
       - run: go install github.com/mikefarah/yq/v4@v4.49.1
       - run: |
-          chart=charts/paseo-sandbox-controller
+          chart=charts/paseo-sandboxes
           values=config/installation-values.example.yaml
           for role in gateway standard docker; do
             scripts/helm-installation "$values" "$role" lint "$chart"
-            scripts/helm-installation "$values" "$role" template "$role" "$chart" \
-              --namespace "$role" > "$RUNNER_TEMP/$role-render.yaml"
+            scripts/helm-installation "$values" "$role" template "$role" "$chart" > "$RUNNER_TEMP/$role-render.yaml"
             if grep -Eq '^kind: (Namespace|PersistentVolumeClaim|ValidatingAdmissionPolicy|ValidatingAdmissionPolicyBinding)$' "$RUNNER_TEMP/$role-render.yaml"; then
               exit 1
             fi
@@ -83,30 +82,33 @@ jobs:
              grep -Eq 'paseo-sandbox:stable' "$RUNNER_TEMP/docker-values.yaml" "$RUNNER_TEMP/docker-render.yaml"; then
             exit 1
           fi
-          yq eval '.controller as $controller | .profiles = $controller.profiles |
+          yq eval '.controller as $controller | .profiles.standard = ($controller.profile | del(.id)) |
+            .profiles.standard.image = $controller.image |
             .principals = $controller.principals | del(.controller) |
             .tlsSecretName = "legacy-serving" | .resources.requests.cpu = "123m"' \
             "$RUNNER_TEMP/standard-values.yaml" > "$RUNNER_TEMP/legacy-values.yaml"
-          helm template standard "$chart" -f "$RUNNER_TEMP/legacy-values.yaml" > "$RUNNER_TEMP/legacy-render.yaml"
+          helm template standard "$chart" -n standard -f "$RUNNER_TEMP/legacy-values.yaml" > "$RUNNER_TEMP/legacy-render.yaml"
           grep -Eq 'secretName: "legacy-serving"' "$RUNNER_TEMP/legacy-render.yaml"
           grep -Eq 'cpu: 123m' "$RUNNER_TEMP/legacy-render.yaml"
-          helm template standard "$chart" -f "$RUNNER_TEMP/legacy-values.yaml" \
+          helm template standard "$chart" -n standard -f "$RUNNER_TEMP/legacy-values.yaml" \
             --set controller.tlsSecretName=override-serving --set controller.resources.requests.cpu=234m > "$RUNNER_TEMP/override-render.yaml"
           grep -Eq 'secretName: "override-serving"' "$RUNNER_TEMP/override-render.yaml"
           grep -Eq 'cpu: 234m' "$RUNNER_TEMP/override-render.yaml"
           if grep -Eq 'secretName: "legacy-serving"|cpu: 123m' "$RUNNER_TEMP/override-render.yaml"; then
             exit 1
           fi
+          bash .github/scripts/check-installation.sh
+          node examples/docker-guest/test.mjs --render-only
           bash .github/scripts/check-warm-pool.sh "$RUNNER_TEMP/standard-values.yaml"
           bash .github/scripts/check-mcp-relay.sh
-          helm package charts/paseo-sandbox-controller --destination "$RUNNER_TEMP"
+          helm package charts/paseo-sandboxes --destination "$RUNNER_TEMP"
       - name: Render and validate opt-in shared home for both backend profiles
         run: |
           for profile in standard docker; do
-            helm template "$profile" charts/paseo-sandbox-controller -f "$RUNNER_TEMP/$profile-values.yaml" \
-              --set "controller.profiles.$profile.worktree.pathDepth=1" \
-              --set "controller.profiles.$profile.warmPoolCount=1" \
-              --set-json "controller.profiles.$profile.sharedHome={\"claimName\":\"paseo-home\",\"mounts\":[{\"subPath\":\".codex/auth.json\",\"mountPath\":\"/home/paseo/.codex/auth.json\",\"access\":\"ro\"}]}" \
+            helm template "$profile" charts/paseo-sandboxes -n "$profile" -f "$RUNNER_TEMP/$profile-values.yaml" \
+              --set "controller.profile.worktree.pathDepth=1" \
+              --set "controller.profile.warmPoolCount=1" \
+              --set-json "controller.profile.sharedHome={\"claimName\":\"paseo-home\",\"mounts\":[{\"subPath\":\".codex/auth.json\",\"mountPath\":\"/home/paseo/.codex/auth.json\",\"access\":\"ro\"}]}" \
               > "$RUNNER_TEMP/$profile-home.yaml"
             yq -e 'select(.kind == "Deployment" and .metadata.annotations."paseo.dev/profile") |
               .spec.template.spec | (.volumes == null and .containers[0].volumeMounts == null)' \

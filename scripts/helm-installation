@@ -2,34 +2,108 @@
 set -euo pipefail
 
 if (( $# < 2 )); then
-  echo "Usage: helm-installation VALUES.yaml gateway|standard|docker [HELM_ARGS...]" >&2
+  echo "Usage: helm-installation VALUES.yaml gateway|CONTROLLER_ID [HELM_ARGS...]" >&2
   exit 64
 fi
+
 values=$1
 component=$2
 shift 2
 
 case "$component" in
   gateway) role=gateway ;;
-  standard|docker) role=backend ;;
-  *) echo "Select gateway, standard or docker." >&2; exit 64 ;;
+  *) role=backend ;;
 esac
 
+export PASEO_HELM_COMPONENT="$component" PASEO_HELM_ROLE="$role"
+
 select_values() {
-  PASEO_HELM_COMPONENT="$component" PASEO_HELM_ROLE="$role" yq eval -e '
-    (.shared // {} | pick(["image", "imageRepository", "imagePullSecrets", "internalTLS"])) *
-    (.releases[strenv(PASEO_HELM_COMPONENT)] | select(kind == "map")) |
-    .installation.role = strenv(PASEO_HELM_ROLE)
-  ' -- "$values"
+  yq eval -e '
+    select((has("controllers") and has("releases")) | not) |
+    select(has("releases") or (
+      (has("gateway") or has("backends") or has("profiles") or has("shared") | not) and
+      (.namespace.name | test("^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")) and
+      (.controllers | kind == "map") and
+      (.controllers | has("gateway") | not) and
+      (.controllers | to_entries | all_c(
+        (.key | test("^[a-z0-9]([-a-z0-9]{0,51}[a-z0-9])?$")) and
+        (.value | has("profiles") or has("admission") or has("docker") or has("controller") | not) and
+        (.value.namespace.name | test("^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$"))
+      ))
+    )) |
+    (
+      (select(has("releases")) |
+        (.shared // {} | pick(["image", "imageRepository", "imagePullSecrets", "internalTLS"])) *
+        (.releases[strenv(PASEO_HELM_COMPONENT)] | select(kind == "map")) |
+        .namespace.create = (.namespace.create // false)) ,
+      (select(has("controllers") and (strenv(PASEO_HELM_ROLE) == "gateway")) |
+        (pick(["image", "imageRepository", "imagePullSecrets", "internalTLS", "namespace", "persistentVolumeClaims"]) |
+          del(.internalTLS.bootstrap, .internalTLS.clusterResourceNamespace)) +
+        {"gateway": (
+          pick(["tlsSecretName", "credentialsSecretName", "backendTrustSecretName", "clientIdentity", "stateClaimName", "principals", "resources"]) +
+          {"internalTLS": (.internalTLS // {} | pick(["bootstrap", "clusterResourceNamespace"]))} +
+          {"backends": (.controllers | with_entries(
+            .key as $id |
+            .value as $backend |
+            .value = (
+              ({"url": ("https://" + ($id + "-sandbox-controller" | sub("^(.{63}).*$", "${1}") | sub("-$", "")) + "." + $backend.namespace.name + ".svc"),
+                "profile": $backend.profile.id,
+                "privileged": ($backend.profile.docker.enabled // false)}) *
+              ($backend | pick(["url", "alias", "caFile", "clusterDisplayName"]))
+            )
+          ))}
+        )}) ,
+      (select(has("controllers") and (strenv(PASEO_HELM_ROLE) == "backend")) |
+        .controllers[strenv(PASEO_HELM_COMPONENT)] as $backend |
+        select(($backend | kind) == "map") |
+        (pick(["imageRepository", "imagePullSecrets", "internalTLS"]) | del(.internalTLS.bootstrap, .internalTLS.clusterResourceNamespace)) *
+        ($backend | pick(["imageRepository", "imagePullSecrets", "internalTLS", "namespace", "persistentVolumeClaims"])) +
+        ($backend | pick(["deploymentImage"]) | with_entries(.key = "image")) +
+        {"controller": ($backend | pick(["image", "profile", "principals", "resources", "tlsSecretName",
+          "gatewayClientCASecretName", "allowDirectMigration", "retainLegacyServingTLS", "mcpRelay"]))}
+      )
+    ) | .installation.role = strenv(PASEO_HELM_ROLE)
+  ' -- "$values" || {
+    echo "Could not select $component from $values. Use controllers with namespace names, or legacy releases." >&2
+    return 1
+  }
 }
 
+selected=$(select_values)
 if (( $# == 0 )); then
-  select_values
+  printf '%s\n' "$selected"
   exit
+fi
+
+namespace=$(yq -r '.namespace.name // ""' - <<< "$selected")
+namespace_flag=false
+if [[ -n "$namespace" ]]; then
+  args=("$@")
+  for ((i=0; i<${#args[@]}; i++)); do
+    arg=${args[i]}
+    case "$arg" in
+      --namespace|-n)
+        ((i+=1))
+        explicit=${args[i]:-}
+        ;;
+      --namespace=*|-n=*) explicit=${arg#*=} ;;
+      -n?*) explicit=${arg#-n} ;;
+      --) break ;;
+      *) continue ;;
+    esac
+    if [[ "$explicit" != "$namespace" ]]; then
+      echo "Helm namespace '$explicit' conflicts with $component namespace '$namespace'." >&2
+      exit 64
+    fi
+    namespace_flag=true
+  done
+  if ! "$namespace_flag"; then
+    set -- "$@" --namespace "$namespace"
+  fi
 fi
 
 # Pass only the selected configuration to Helm, including what its release Secret stores.
 filtered=$(mktemp)
 trap 'rm -f -- "$filtered"' EXIT
-select_values > "$filtered"
+printf '%s\n' "$selected" > "$filtered"
 helm "$@" --values "$filtered"
