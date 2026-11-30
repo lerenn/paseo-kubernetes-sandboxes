@@ -283,7 +283,9 @@ if (generated) {
     (p) => p.spec.containers[2].env[0].value = "https://other.internal/mcp/agents",
     (p) => p.spec.containers[2].volumeMounts[0].readOnly = false,
     (p) => p.spec.volumes.at(-1).secret.secretName = "other-ca",
-    (p) => p.spec.containers[2].securityContext.privileged = true,
+    (p) => Object.assign(p.spec.containers[2].securityContext, {
+      privileged: true, allowPrivilegeEscalation: true,
+    }),
     (p) => p.spec.containers[2].command = ["/bin/sh"],
   ]) {
     const altered = relayed();
