@@ -1,4 +1,4 @@
-import { isConfigured, profileRequiredMessage, workspaceRoute, type Configuration } from "../shared/settings.js";
+import { isConfigured, profileRequiredMessage, workspaceRoute, type Configuration, type NamedConnection } from "../shared/settings.js";
 import { ensureSandbox, getSandbox, profiles } from "./controller.js";
 import { resolveRepo, type RepoInfo } from "./repo.js";
 import { buildWrap, forwardableEnv, type Wrap } from "./launch.js";
@@ -9,6 +9,7 @@ export type HookDeps = {
   ensure?: typeof ensureSandbox;
   status?: typeof getSandbox;
   profiles?: typeof profiles;
+  poolRevision?(connection: NamedConnection, profile: string, timeoutMs: number, repo: RepoInfo): Promise<string | undefined>;
   // Paseo gives hooks 30 seconds; stop waiting for a starting sandbox before that.
   startTimeoutMs?: number;
 };
@@ -60,9 +61,10 @@ export async function wrapFor(deps: HookDeps, input: LaunchInput): Promise<Wrap 
       if (!sandbox?.ready || sandbox.deleting || sandbox.profile !== workspace.profile) return undefined;
     } else {
       const target = { ...connection, profile: workspace.profile };
+      const poolRevision = await deps.poolRevision?.(connection, workspace.profile, deadline - Date.now(), repo);
       await (deps.ensure ?? ensureSandbox)(
         privileged === undefined ? target : { ...target, privileged },
-        input.workspaceId, { root: repo.root, gitDir: repo.gitDir }, { timeoutMs: deadline - Date.now() },
+        input.workspaceId, { root: repo.root, gitDir: repo.gitDir }, { timeoutMs: deadline - Date.now(), ...(poolRevision && { poolRevision }) },
       );
     }
   } catch (e) {

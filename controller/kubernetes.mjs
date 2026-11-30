@@ -29,7 +29,7 @@ export function isAuthorizationDenial(body) {
   try {
     const { kind, reason, message } = JSON.parse(body);
     return kind === "Status" && reason === "Forbidden" && typeof message === "string" &&
-      /: User "[^"]+" cannot (?:get|create|delete) resource "pods" in API group "" in the namespace "[^"]+"(?:$|:)/.test(message);
+      /: User "[^"]+" cannot (?:get|create|delete|list|patch) resource "pods" in API group "" in the namespace "[^"]+"(?:$|:)/.test(message);
   } catch {
     return false;
   }
@@ -49,7 +49,7 @@ export function sandboxOperationError(error) {
 
 export function kubeClient({ namespace, connection }) {
   const base = `https://${connection.authority}/api/v1/namespaces/${encodeURIComponent(namespace)}`;
-  async function call(method, path, body) {
+  async function call(method, path, body, contentType = "application/json") {
     const payload = body === undefined ? undefined : JSON.stringify(body);
     return new Promise((resolve, reject) => {
       const req = request(base + path, {
@@ -59,7 +59,7 @@ export function kubeClient({ namespace, connection }) {
         headers: {
           authorization: `Bearer ${connection.token()}`,
           accept: "application/json",
-          ...(payload ? { "content-type": "application/json", "content-length": Buffer.byteLength(payload) } : {}),
+          ...(payload ? { "content-type": contentType, "content-length": Buffer.byteLength(payload) } : {}),
         },
       }, (res) => {
         if (res.statusCode === 403) {
@@ -99,10 +99,13 @@ export function kubeClient({ namespace, connection }) {
     getService: (name) => call("GET", `/services/${encodeURIComponent(name)}`),
     getPod: (name) => call("GET", podPath(name)).catch(ignoreNotFound),
     createPod: (pod) => call("POST", "/pods", pod),
-    deletePod: (pod) => call("DELETE", podPath(pod.metadata.name), {
+    claimPod: (pod, labels, annotations) => call("PATCH", podPath(pod.metadata.name), {
+      metadata: { resourceVersion: pod.metadata.resourceVersion, uid: pod.metadata.uid, labels, annotations },
+    }, "application/merge-patch+json"),
+    deletePod: (pod, compareVersion = false) => call("DELETE", podPath(pod.metadata.name), {
       apiVersion: "v1",
       kind: "DeleteOptions",
-      preconditions: { uid: pod.metadata.uid },
+      preconditions: { uid: pod.metadata.uid, ...(compareVersion && { resourceVersion: pod.metadata.resourceVersion }) },
     }).catch(ignoreNotFound),
     async *listPods(selector) {
       const params = new URLSearchParams({ labelSelector: selector, limit: "100" });

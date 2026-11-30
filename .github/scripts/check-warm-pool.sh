@@ -63,3 +63,10 @@ for invalid in -1 1.5 2147483648 true null '"1"'; do
   fi
   grep -Fq 'warmPoolCount must be an integer' "$dir/invalid"
 done
+
+render --set controller.profiles.standard.warmPoolCount=1 \
+  --set controller.profiles.standard.worktree.subPath=worktrees \
+  --set-json 'controller.profiles.standard.trustedSharedProjects={"daemonHome":"/home/paseo","projects":[{"claimName":"project-data","basePath":"/srv/projects","subPath":"projects"}]}' > "$dir/trusted"
+test -z "$(yq "$warm" "$dir/trusted")"
+yq -r 'select(.kind == "ConfigMap").data."config.json"' "$dir/trusted" |
+  yq -e '.profiles.standard.warmPoolCount == 1 and .profiles.standard.trustedSharedProjects.projects[0].claimName == "project-data"' - > /dev/null

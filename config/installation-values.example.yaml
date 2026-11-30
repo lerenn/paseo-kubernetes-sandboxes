@@ -47,7 +47,15 @@ releases:
             claimName: paseo-repositories
             basePath: /srv/paseo/repos
           idleMinutes: 120
-          # Optional standby replicas for the main image. Omit or use 0 to disable.
+          # Optional standby replicas. Omit or use 0 to disable. Default behavior is image warming.
+          # To opt into claimable Standard pods, use a positive count, set worktree.subPath,
+          # and configure trustedSharedProjects and the daemon's matching inventory publisher.
+          # trustedSharedProjects:
+          #   daemonHome: /home/paseo
+          #   projects:
+          #     - claimName: paseo-projects
+          #       basePath: /srv/paseo/projects
+          #       subPath: projects
           warmPoolCount: 0
           container:
             resources:

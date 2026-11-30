@@ -18,6 +18,7 @@ export const sandboxProfile = z.object({
   id: z.string(),
   label: z.string(),
   privileged: z.boolean(),
+  trustedSharedProjects: z.boolean().optional(),
   resources: z.array(z.object({
     kind: z.enum(["main", "sidecar", "init"]),
     name: z.string(),

@@ -5,6 +5,8 @@ export const label = {
   managed: "app.kubernetes.io/managed-by",
   instance: "app.kubernetes.io/instance",
   principal: "paseo.dev/principal",
+  assignment: "paseo.dev/assignment",
+  pool: "paseo.dev/pool",
 };
 
 function restrictedContainer(container) {
@@ -50,16 +52,24 @@ function addDocker(docker, worktree, main, sidecars, volumes) {
   });
 }
 
-export function buildPod(name, principal, profileName, profile, { root, gitDir }, owner) {
+export function buildPod(name, principal, profileName, profile, { root, gitDir }, owner, trustedMounts) {
   const volumes = [];
   const volumeMounts = [];
   function mount(name, volume, path) {
     volumes.push({ name, persistentVolumeClaim: { claimName: volume.claimName } });
     volumeMounts.push({ name, mountPath: path, subPath: volumeSubPath(volume, path) });
   }
-  mount("worktree", profile.worktree, root);
+  if (trustedMounts) {
+    for (const [index, { claimName, mountPath, subPath }] of trustedMounts.entries()) {
+      const name = `project-${index}`;
+      volumes.push({ name, persistentVolumeClaim: { claimName } });
+      volumeMounts.push({ name, mountPath, subPath });
+    }
+  } else {
+    mount("worktree", profile.worktree, root);
+  }
   const worktreeMount = volumeMounts[0];
-  if (gitDir !== undefined) {
+  if (!trustedMounts && gitDir !== undefined) {
     if (!profile.repository) throw new Error("This profile requires a repository volume for linked worktrees.");
     if (typeof gitDir !== "string" || !gitDir.endsWith("/.git") ||
         gitDir === root + "/.git" || root.startsWith(gitDir + "/") || gitDir.startsWith(root + "/")) {

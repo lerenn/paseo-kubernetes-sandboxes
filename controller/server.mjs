@@ -2,9 +2,10 @@ import { readFileSync } from "node:fs";
 import { createSecureServer } from "node:http2";
 import { kubeOpener, serveExec } from "./exec.mjs";
 import { inCluster, kubeClient, KubernetesError, sandboxOperationError } from "./kubernetes.mjs";
-import { createPolicy, profileRevision, sandboxName } from "./policy.mjs";
+import { absolutePath, createPolicy, pathsOverlap, profileRevision, sandboxName } from "./policy.mjs";
 import { readTLS, reloadTLS } from "./tls.mjs";
 import { buildPod, label, managedBy } from "./pod.mjs";
+import { createWarmPool, ProjectAccessError } from "./warm-pool.mjs";
 
 const config = JSON.parse(readFileSync(process.env.CONTROLLER_CONFIG, "utf8"));
 const policy = createPolicy(config);
@@ -38,6 +39,9 @@ function owns(pod, principal) {
     labels[label.principal] === principal && ownerReferences.some(({ uid }) => uid === owner.uid);
 }
 
+const warmPool = createWarmPool({ kube, owner, selector, owns });
+const hasWarmPools = Object.values(config.profiles).some((profile) => profile.trustedSharedProjects && profile.warmPoolCount);
+
 // Activity of each sandbox, in memory: a sandbox with no running command for its profile's idle time is deleted.
 const activity = new Map();
 const touch = (name, delta = 0) => {
@@ -49,7 +53,8 @@ const touch = (name, delta = 0) => {
 async function sweep() {
   const names = new Set();
   for await (const pod of kube.listPods(selector)) {
-    const name = pod.metadata.name;
+    if (pod.metadata.labels?.[label.pool] && !pod.metadata.labels?.[label.assignment]) continue;
+    const name = pod.metadata.labels?.[label.assignment] ?? pod.metadata.name;
     names.add(name);
     await withSandbox(name, async () => {
       if (!owns(pod, pod.metadata.labels?.[label.principal])) return;
@@ -112,6 +117,20 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
     return send(response, 200, { profiles: policy.profilesFor(principal) });
   }
 
+  if (request.method === "PUT" && path === "/v1/warm-pool") {
+    try {
+      const { profile: profileName, projects, credentialRevision } = await readBody(request);
+      const profile = policy.profileFor(principal, profileName);
+      if (!profile?.trustedSharedProjects || !profile.warmPoolCount) {
+        return send(response, 403, { error: "Trusted warm pool is unavailable for this credential." });
+      }
+      const revision = await warmPool.publish(principal, profileName, profile, projects, credentialRevision);
+      return send(response, 200, { revision });
+    } catch (error) {
+      return send(response, 400, { error: error.message });
+    }
+  }
+
   const route = /^\/v1\/sandboxes\/([^/?#]{1,2400})(\/exec)?$/.exec(path);
   let workspace;
   try { workspace = decodeURIComponent(route?.[1] ?? ""); } catch {}
@@ -124,6 +143,8 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
   const name = sandboxName(principal, workspace, serviceName);
   try {
     let desired;
+    let poolRevision;
+    let usesPool;
     if (request.method === "PUT") {
       try {
         const body = await readBody(request);
@@ -132,7 +153,13 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
         if (body.privileged !== undefined && body.privileged !== Boolean(profile.docker?.enabled)) {
           return send(response, 409, { error: "Sandbox profile privilege changed. Select the profile again in Paseo." });
         }
-        desired = buildPod(name, principal, body.profile, profile, body, owner);
+        usesPool = Boolean(profile.trustedSharedProjects && profile.warmPoolCount);
+        if (usesPool && (!absolutePath(body.root) || (body.gitDir !== undefined &&
+            (!absolutePath(body.gitDir) || !body.gitDir.endsWith("/.git") || pathsOverlap(body.root, body.gitDir))))) {
+          throw new Error("Invalid trusted workspace paths.");
+        }
+        poolRevision = body.poolRevision;
+        desired = buildPod(name, principal, body.profile, profile, body, owner, usesPool ? [] : undefined);
       } catch {
         return send(response, 400, { error: "Invalid shared-worktree request. Check the profile's volume paths." });
       }
@@ -140,7 +167,8 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
 
     await withSandbox(name, async () => {
       if (exec && response.destroyed) return;
-      let pod = await kube.getPod(name);
+      const podByName = await kube.getPod(name);
+      let pod = podByName ?? await warmPool.assigned(principal, name);
       if (pod && !owns(pod, principal)) {
         return send(response, 409, { error: "Sandbox name is already in use." });
       }
@@ -168,7 +196,7 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
         touch(name, 1);
         response.once("close", () => touch(name, -1));
         return serveExec(request, response, {
-          root: pod.metadata.annotations["paseo.dev/worktree"], namespace, pod: name, open: openExec,
+          root: pod.metadata.annotations["paseo.dev/worktree"], namespace, pod: pod.metadata.name, open: openExec,
           keepEnvironment: profile.docker?.enabled ? ["DOCKER_HOST", "DOCKER_CONTEXT"] : [],
         });
       }
@@ -176,6 +204,11 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
       if (request.method === "DELETE") {
         if (pod) await kube.deletePod(pod);
         return send(response, 202, { sandbox: null });
+      }
+      if (!pod && usesPool) {
+        const profileName = desired.metadata.annotations["paseo.dev/profile"];
+        pod = await warmPool.claim(principal, profileName, name, desired, poolRevision);
+        if (!pod) return send(response, 200, { sandbox: { profile: profileName, phase: "Pending", ready: false, deleting: false } });
       }
       if (!pod) {
         try {
@@ -193,6 +226,7 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
       return send(response, 200, { sandbox: status(pod) });
     });
   } catch (error) {
+    if (error instanceof ProjectAccessError) return send(response, 400, { error: error.message });
     console.error(error.message);
     const failure = sandboxOperationError(error);
     return send(response, failure.status, { error: failure.error });
@@ -209,3 +243,13 @@ async function scheduleSweep() {
   setTimeout(scheduleSweep, 60_000).unref();
 }
 void scheduleSweep();
+
+async function schedulePools() {
+  try {
+    await warmPool.tick();
+  } catch (error) {
+    console.error("Warm pool reconciliation failed.", error.message);
+  }
+  setTimeout(schedulePools, hasWarmPools ? 1000 : 60_000).unref();
+}
+void schedulePools();

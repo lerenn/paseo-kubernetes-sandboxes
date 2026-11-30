@@ -9,7 +9,7 @@
 {{- if or (not (regexMatch "^(0|[1-9][0-9]{0,9})$" $count)) (gt (int64 $count) 2147483647) }}
 {{- fail (printf "Profile %s warmPoolCount must be an integer between 0 and 2147483647." $profileName) }}
 {{- end }}
-{{- if ne $count "0" }}
+{{- if and (ne $count "0") (not (hasKey $profile "trustedSharedProjects")) }}
 {{- $identity := printf "%s/%s" $.Release.Name $profileName }}
 {{- $name := printf "sbx-warm-%s-%s" ($.Release.Name | trunc 20 | trimSuffix "-") ($identity | sha256sum | trunc 16) }}
 {{- $pod := default dict $profile.podSpec }}

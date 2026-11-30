@@ -65,7 +65,7 @@ spec:
 {{- end }}
 {{- $workspaceProfiles := dict }}
 {{- range $profileName, $profile := $profiles }}
-{{- $_ := set $workspaceProfiles $profileName (omit $profile "warmPoolCount") }}
+{{- $_ := set $workspaceProfiles $profileName (ternary $profile (omit $profile "warmPoolCount") (hasKey $profile "trustedSharedProjects")) }}
 {{- end }}
 {{- $config := dict "profiles" (required "Configure at least one sandbox profile." $workspaceProfiles) "principals" (required "Configure at least one controller principal." $principals) "allowDirect" .Values.controller.allowDirectMigration | toJson }}
 apiVersion: v1
@@ -84,7 +84,7 @@ rules:
     verbs: ["get"]
   - apiGroups: [""]
     resources: ["pods"]
-    verbs: ["get", "list", "create", "delete"]
+    verbs: ["get", "list", "create", "delete", "patch"]
   - apiGroups: [""]
     resources: ["pods/exec"]
     verbs: ["get", "create"]

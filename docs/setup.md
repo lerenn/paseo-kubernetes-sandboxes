@@ -18,6 +18,30 @@ Set `controller.profiles.<profile>.warmPoolCount` to the number of standby repli
 
 The standby Deployment uses the profile's node placement settings and runtime class. Review placement rules that depend on pod labels, and ensure namespace admission and quotas allow these pods. Each workspace still gets a fresh pod with its exact worktree `subPath`. The scheduler places it normally. When a node already has the image and uses `IfNotPresent`, the kubelet reports that the image is already present on the machine. A workspace can land on a different node, and the cache and registry remain subject to the image pull policy. Scheduling, volume mounts, image checks, sidecar readiness and startup can still add latency. Changing the count updates only the standby Deployment and leaves the controller's workspace profile configuration intact.
 
+### Trusted shared-project standby pods
+
+Set `trustedSharedProjects` and a positive `warmPoolCount` on a non-Docker backend profile to keep prestarted workspace pods. Use a dedicated Gateway principal and backend principal for one Paseo daemon. Grant the profile only to workspaces that trust one another with write access. Every claimed pod can access the entire configured worktree root and all registered project directories in that daemon's published inventory. A claimed pod retains those mounts until it stops.
+
+```yaml
+warmPoolCount: 1
+worktree:
+  claimName: paseo-worktrees
+  basePath: /srv/paseo/worktrees
+  subPath: worktrees
+trustedSharedProjects:
+  daemonHome: /home/paseo
+  projects:
+    - claimName: paseo-projects
+      basePath: /srv/paseo/projects
+      subPath: projects
+```
+
+Each registered project below `/srv/paseo/projects` is mounted at its original absolute path. For example, `/srv/paseo/projects/app` mounts `projects/app` from the claim shown above. A linked worktree can use the `.git` directory already inside a mounted project. Set a separate `repository` mapping when the common Git directory lives elsewhere. Verify with the storage operator that each PVC and daemon path refers to the same backing directory, that their permissions allow the intended writes, and that no export aliases unrelated projects, daemon state or credentials. Mount only explicitly selected provider files with `sharedHome`. The Standard image needs its harness binaries installed and any configured provider files prepared before deployment.
+
+On the Paseo daemon, set `PASEO_SANDBOX_PROJECT_CLI` to the absolute path to the Paseo CLI, and `PASEO_SANDBOX_PROJECT_DAEMON` to the daemon's explicit local endpoint, such as `127.0.0.1:6767` on Lab. Set `PASEO_SANDBOX_PROVIDER_FILES` to a JSON array of the canonical daemon-side paths of the mounted provider credential and configuration files. Use `[]` for an image that uses no file-backed provider configuration. These are daemon environment variables inherited by the plugin process. The plugin reads the authoritative project registry while idle and before launch, and publishes file metadata revisions without transmitting file contents. If a registered checkout has an invalid path or lacks a unique PVC mapping, the pool stops issuing new assignments until the inventory is valid again.
+
+A new workspace waits for an eligible Ready pod and starts its commands there. The controller replenishes the pool after assignment. Changes to project inventory and provider file revisions replace unclaimed standbys. Stop a claimed workspace to switch it to a new set of mounts. Set the count to zero to disable new standby assignments. Profiles without `trustedSharedProjects` keep per-workspace mounts and can use image warming. Docker profiles use per-workspace mounts.
+
 Ephemeral storage covers local pod storage usage such as writable layers, logs and disk-backed `emptyDir` volumes. Persistent worktrees and repositories use shared RWX PVCs. `docker.sizeLimit` caps the separate Docker state `emptyDir` volume and is configured separately from container ephemeral-storage requests and limits.
 
 Treat each profile's storage roots as authorization boundaries. A token holder may request worktrees and repository metadata anywhere below the roots of its permitted profiles. Use separate storage roots for mutually untrusted daemons. Tokens partition pod operations by principal. The shared checkout and common Git directory remain writable from both the daemon and pod. Use dedicated credentials inside sandbox images or administrator-managed mounts where Git or package registries require them. Forwarded command environment values and arguments are present in Kubernetes exec requests and can appear in API audit logs.
