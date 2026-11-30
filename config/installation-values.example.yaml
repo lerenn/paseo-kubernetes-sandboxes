@@ -29,7 +29,9 @@ controllers:
       create: false
       labels: {}
     # url: https://standard-sandbox-controller.standard.svc
+    # caFile: /backend-trust/standard-ca.crt
     # clusterDisplayName: Standard cluster display name
+    # alias: standard  # Set only to retain a public ID that differs from the controller key.
     # Main workspace container image. deploymentImage overrides the controller binary image.
     image: ghcr.io/your-org/paseo-sandbox:stable
     profile:

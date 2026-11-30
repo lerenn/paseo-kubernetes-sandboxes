@@ -22,9 +22,10 @@ gateway:
   clientIdentity: ""
   # Existing, dedicated PVC. Use ReadWriteOncePod and retain across deployment changes.
   stateClaimName: ""
-  # Each backend serves one profile. Its key is the public alias and controller profile ID by default.
-  # Required: url (HTTPS origin). Optional: alias, profile, privileged (default false),
-  # caFile (default /credentials/ca.crt), and clusterDisplayName.
+  # The install helper generates this map from controllers in the shared installation values.
+  # For a direct Gateway install, set one route per controller with its HTTPS origin (url).
+  # The key defaults to the public alias and controller profile ID. Optional overrides:
+  # alias, profile, privileged (default false), caFile, and clusterDisplayName.
   backends: {}
   # gateway principal -> {tokenSha256, profiles: [public aliases], backendPrincipals: {backend ID: controller principal name}}
   principals: {}
