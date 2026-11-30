@@ -64,6 +64,9 @@ jobs:
             scripts/helm-installation "$values" "$role" lint "$chart"
             scripts/helm-installation "$values" "$role" template "$role" "$chart" \
               --namespace "$role" > "$RUNNER_TEMP/$role-render.yaml"
+            if grep -Eq '^kind: (Namespace|PersistentVolumeClaim|ValidatingAdmissionPolicy|ValidatingAdmissionPolicyBinding)$' "$RUNNER_TEMP/$role-render.yaml"; then
+              exit 1
+            fi
           done
           grep -Eq 'kind: ClusterIssuer' "$RUNNER_TEMP/gateway-render.yaml"
           grep -Eq 'REPLACE_WITH_GATEWAY_TOKEN_SHA256' "$RUNNER_TEMP/gateway-render.yaml"
@@ -127,11 +130,13 @@ jobs:
       - uses: actions/setup-go@v5
         with: {go-version: '1.25', cache: false}
       - run: go install sigs.k8s.io/kind@v0.31.0
+      - uses: azure/setup-helm@v4
       - name: Verify Docker guest admission on Kubernetes
         run: |
           kind create cluster --image kindest/node:v1.34.0@sha256:7416a61b42b1662ca6ca89f02028ac133a309a2a30ba309614e8ec94d976dc5a \
             --kubeconfig "$RUNNER_TEMP/docker-admission.kubeconfig" --wait 90s
           node examples/docker-guest/test.mjs "$RUNNER_TEMP/docker-admission.kubeconfig"
+          node examples/docker-guest/test.mjs "$RUNNER_TEMP/docker-admission.kubeconfig" --chart
   version:
     runs-on: ubuntu-latest
     steps:

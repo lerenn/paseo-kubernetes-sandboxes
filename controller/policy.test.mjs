@@ -59,6 +59,12 @@ test("Docker visibility requires an explicit enabled profile and principal allow
     unsetResources("init", "prepare"),
   ] }]);
   assert.equal(scoped.profileFor("normal", "docker"), undefined);
+  const literal = createPolicy({
+    profiles: { docker: { ...docker, label: "K8s + Docker", appendPrivilegedSuffix: false } },
+    principals: { trusted: { gatewayIdentity: "gateway.internal.test", profiles: ["docker"] } },
+  }).profilesFor("trusted")[0];
+  assert.equal(literal.label, "K8s + Docker");
+  assert.equal(literal.privileged, true);
   assert.throws(() => createPolicy({ profiles: { standard: docker } }), /separate profile/);
   assert.throws(() => createPolicy({ profiles: { docker: profile } }), /Enable the Docker sidecar/);
   assert.throws(() => createPolicy({ profiles: {

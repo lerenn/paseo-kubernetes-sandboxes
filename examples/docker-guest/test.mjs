@@ -8,12 +8,14 @@ import { fileURLToPath } from "node:url";
 import { buildPod } from "../../controller/pod.mjs";
 import { createPolicy } from "../../controller/policy.mjs";
 
-const [kubeconfig] = process.argv.slice(2);
+const [kubeconfig, mode] = process.argv.slice(2);
+const generated = mode === "--chart";
 if (!kubeconfig) throw new Error("Pass the kubeconfig for a disposable Kubernetes cluster.");
 
-const guest = "paseo-docker-guest";
-const standard = "paseo-docker-standard-test";
-const controller = "paseo-docker-sandbox-controller";
+const guest = generated ? "paseo-chart-guest" : "paseo-docker-guest";
+const standard = guest + "-standard";
+const release = generated ? "guest-fixture" : "paseo-docker";
+const controller = release + "-sandbox-controller";
 const identity = `system:serviceaccount:${guest}:${controller}`;
 const replicasetController = "system:serviceaccount:kube-system:replicaset-controller";
 
@@ -29,6 +31,20 @@ function kubectl(args, { input, denied } = {}) {
   return result.stdout;
 }
 
+// Applying and deleting admission resources can return before the evaluator sees the change.
+async function eventually(check) {
+  const deadline = Date.now() + 10_000;
+  for (;;) {
+    try {
+      check();
+      return;
+    } catch (error) {
+      if (Date.now() >= deadline) throw error;
+      await setTimeout(250);
+    }
+  }
+}
+
 const image = (name, digit) => `registry.example.invalid/${name}@sha256:${digit.repeat(64)}`;
 const profile = {
   image: image("paseo-workspace", "2"),
@@ -37,14 +53,22 @@ const profile = {
   docker: { enabled: true, image: image("docker-dind", "3"), sizeLimit: "10Gi" },
   podSpec: { serviceAccountName: "default" },
 };
-const pod = (gitDir, spec = profile) => buildPod("sbx-" + "0".repeat(32), "testing", "docker", spec,
-  { root: "/shared/worktrees/example", gitDir },
+const profileName = generated ? "guest" : "docker";
+if (generated) {
+  Object.assign(profile.worktree, { claimName: "fixture-worktree", basePath: "/fixture/trees", subPath: "nested/worktrees" });
+  Object.assign(profile.repository, { claimName: "fixture-repository", basePath: "/fixture/repos", subPath: "nested/repos" });
+  Object.assign(profile.docker, { socketGroup: 1000, storageDriver: "overlay2", sizeLimit: "5Gi" });
+}
+const gitPath = profile.repository.basePath + "/example/.git";
+const pod = (gitDir, spec = profile) => buildPod("sbx-" + "0".repeat(32), "testing", profileName, spec,
+  { root: profile.worktree.basePath + "/example", gitDir },
   { apiVersion: "v1", kind: "Service", name: controller, uid: "00000000-0000-4000-a000-000000000000" });
 const controllerPod = {
   apiVersion: "v1",
   kind: "Pod",
   metadata: {
     name: controller + "-example",
+    labels: { "app.kubernetes.io/name": controller },
     ownerReferences: [{ apiVersion: "apps/v1", kind: "ReplicaSet", name: controller + "-rs", uid: "fixture" }],
   },
   spec: {
@@ -52,13 +76,30 @@ const controllerPod = {
     containers: [{
       name: "controller",
       image: image("paseo-controller", "1"),
+      env: [
+        { name: "CONTROLLER_CONFIG", value: "/config/config.json" },
+        { name: "CONTROLLER_SERVICE", value: controller },
+        { name: "GATEWAY_CLIENT_CA_FILE", value: "/gateway-trust/ca.crt" },
+        { name: "SANDBOX_NAMESPACE", valueFrom: { fieldRef: { fieldPath: "metadata.namespace" } } },
+      ],
       securityContext: {
         allowPrivilegeEscalation: false,
         capabilities: { drop: ["ALL"] },
         seccompProfile: { type: "RuntimeDefault" },
       },
+      volumeMounts: [
+        { name: "config", mountPath: "/config", readOnly: true },
+        { name: "tls", mountPath: "/tls", readOnly: true },
+        { name: "gateway-trust", mountPath: "/gateway-trust", readOnly: true },
+        { name: "tmp", mountPath: "/tmp" },
+      ],
     }],
-    volumes: [{ name: "tmp", emptyDir: {} }],
+    volumes: [
+      { name: "config", configMap: { name: controller } },
+      { name: "tls", secret: { secretName: "serving" } },
+      { name: "gateway-trust", secret: { secretName: "client-ca", items: [{ key: "ca.crt", path: "ca.crt" }] } },
+      { name: "tmp", emptyDir: {} },
+    ],
   },
 };
 
@@ -68,7 +109,34 @@ function install(args) {
 }
 
 for (const namespace of [guest, standard]) install(["create", "namespace", namespace]);
-kubectl(["apply", "-f", fileURLToPath(new URL("./admission.yaml", import.meta.url))]);
+function helm(profile, ...args) {
+  const values = {
+    installation: { role: "backend" },
+    image: image("paseo-controller", "1"),
+    docker: { admission: { enabled: true, profile: profileName } },
+    controller: {
+      tlsSecretName: "serving",
+      gatewayClientCASecretName: "client-ca",
+      profiles: { [profileName]: profile },
+      principals: { testing: { gatewayIdentity: "gateway.test", profiles: [profileName] } },
+    },
+  };
+  const chart = fileURLToPath(new URL("../../charts/paseo-sandbox-controller", import.meta.url));
+  const rendered = spawnSync("helm", ["template", release, chart, "-n", guest, "-f", "-", ...args],
+    { input: JSON.stringify(values), encoding: "utf8" });
+  if (rendered.error) throw rendered.error;
+  return rendered;
+}
+
+function installChart(profile) {
+  const rendered = helm(profile, "--show-only", "templates/docker-admission.yaml");
+  assert.equal(rendered.status, 0, rendered.stderr);
+  return kubectl(["apply", "-f", "-"], { input: rendered.stdout });
+}
+
+const applied = generated ? installChart(profile) :
+  kubectl(["apply", "-f", fileURLToPath(new URL("./admission.yaml", import.meta.url))]);
+const policyName = applied.match(/validatingadmissionpolicy.admissionregistration.k8s.io\/([^ ]+)/)[1];
 
 for (const [namespace, username, name] of [
   [guest, identity, "docker-controller"],
@@ -80,7 +148,7 @@ for (const [namespace, username, name] of [
   install(["-n", namespace, "create", "rolebinding", name, "--role=" + name, "--user=" + username]);
 }
 install(["-n", guest, "create", "serviceaccount", controller]);
-kubectl(["label", "namespace", guest, "pod-security.kubernetes.io/enforce=privileged", "--overwrite"]);
+kubectl(["label", "namespace", guest, "pod-security.kubernetes.io/enforce=baseline", "--overwrite"]);
 kubectl(["label", "namespace", standard, "pod-security.kubernetes.io/enforce=baseline", "--overwrite"]);
 
 function dryRun(object, { namespace = guest, user = identity, denied } = {}) {
@@ -92,8 +160,11 @@ const ordinary = { apiVersion: "v1", kind: "Pod", metadata: { name: "ordinary" }
   spec: { containers: [{ name: "main", image: "registry.example.invalid/ordinary:1" }] } };
 const policyDenial = /The Docker guest admits only/;
 dryRun(controllerPod, { user: replicasetController });
+await eventually(() => dryRun(ordinary, { user: "test-author", denied: policyDenial }));
+dryRun(pod(), { denied: /violates PodSecurity/ });
+kubectl(["label", "namespace", guest, "pod-security.kubernetes.io/enforce=privileged", "--overwrite"]);
 dryRun(pod());
-dryRun(pod("/shared/repositories/example/.git"));
+dryRun(pod(gitPath));
 dryRun(pod(), { user: "test-author", denied: policyDenial });
 dryRun(ordinary, { user: "test-author", denied: policyDenial });
 dryRun(ordinary, { namespace: standard });
@@ -123,7 +194,7 @@ for (const change of [
   Object.assign(changedExecution.spec.containers[1], change);
   dryRun(changedExecution, { denied: policyDenial });
 }
-const typeChecking = JSON.parse(kubectl(["get", "validatingadmissionpolicy", "paseo-docker-guest", "-o", "json"]));
+const typeChecking = JSON.parse(kubectl(["get", "validatingadmissionpolicy", policyName, "-o", "json"]));
 // Standalone API servers may omit policy status when the controller manager is absent.
 assert.deepEqual(typeChecking.status?.typeChecking?.expressionWarnings ?? [], []);
 
@@ -134,28 +205,43 @@ const sharedHome = {
     { subPath: "provider-fixtures/cache", mountPath: "/home/paseo/.claude/cache", access: "rw" },
   ],
 };
+if (generated) sharedHome.mounts.push(
+  { subPath: ".codex/config.toml", mountPath: "/home/paseo/.codex/config.toml", access: "ro" },
+  { subPath: ".claude/.credentials.json", mountPath: "/home/paseo/.claude/.credentials.json", access: "ro" },
+  { subPath: ".claude/settings.json", mountPath: "/home/paseo/.claude/settings.json", access: "ro" },
+);
 const optedIn = { ...profile, worktree: { ...profile.worktree, pathDepth: 1 }, sharedHome };
 const policy = createPolicy({
-  profiles: { docker: optedIn },
-  principals: { testing: { gatewayIdentity: "gateway.test", profiles: ["docker"] } },
+  profiles: { [profileName]: optedIn },
+  principals: { testing: { gatewayIdentity: "gateway.test", profiles: [profileName] } },
 });
-const withHome = () => pod("/shared/repositories/example/.git", policy.profileFor("testing", "docker"));
+const withHome = () => pod(gitPath, policy.profileFor("testing", profileName));
 dryRun(withHome(), { denied: policyDenial });
 const exactMounts = Object.fromEntries(sharedHome.mounts.map(({ mountPath, subPath, access }) => [mountPath, [subPath, access]]));
 const admission = readFileSync(new URL("./admission.yaml", import.meta.url), "utf8")
   .replace('expression: "{}"', "expression: " + JSON.stringify(JSON.stringify(exactMounts)));
-kubectl(["apply", "-f", "-"], { input: admission });
-// A successful apply can return before the admission evaluator sees the update.
-const admissionDeadline = Date.now() + 10_000;
-for (;;) {
-  try {
-    dryRun(withHome());
-    break;
-  } catch (error) {
-    if (!policyDenial.test(error.message) || Date.now() >= admissionDeadline) throw error;
-    await setTimeout(250);
-  }
+if (generated) {
+  installChart({ ...optedIn, sharedHome: {
+    claimName: sharedHome.claimName, providers: { codex: true, claude: true }, mounts: [sharedHome.mounts[1]],
+  } });
+  const invalid = helm({ ...profile, image: "registry.example.invalid/workspace:latest" });
+  assert.notEqual(invalid.status, 0);
+  assert.match(invalid.stderr, /requires digest-pinned/);
+
+  const storage = helm(profile, "--show-only", "templates/storage.yaml",
+    "--set", "namespace.create=true,namespace.labels.pod-security\\.kubernetes\\.io/enforce=baseline",
+    "--set-json", 'persistentVolumeClaims={"paseo-home":{"size":"5Gi","volumeName":"home-alias","storageClassName":"","accessModes":["ReadWriteMany"]}}');
+  assert.equal(storage.status, 0, storage.stderr);
+  assert.match(storage.stdout, /pod-security.kubernetes.io\/enforce: baseline/);
+  assert.match(storage.stdout, /storageClassName: ""/);
+  assert.match(storage.stdout, /volumeName: "home-alias"/);
+  const unsafe = helm(profile, "--set", "namespace.create=true,namespace.labels.pod-security\\.kubernetes\\.io/enforce=privileged");
+  assert.notEqual(unsafe.status, 0);
+  assert.match(unsafe.stderr, /after verifying its Deny binding/);
+} else {
+  kubectl(["apply", "-f", "-"], { input: admission });
 }
+await eventually(() => dryRun(withHome()));
 for (const change of [
   (p) => delete p.spec.containers[0].volumeMounts.find((m) => m.name === "shared-home").subPath,
   (p) => p.spec.containers[0].volumeMounts.find((m) => m.name === "shared-home").readOnly = false,
@@ -169,4 +255,16 @@ for (const change of [
 }
 const standardWithHome = pod(undefined, { ...optedIn, docker: undefined });
 dryRun(standardWithHome, { namespace: standard });
+if (!generated) {
+  const staged = installChart(optedIn);
+  const newPolicy = staged.match(/validatingadmissionpolicy.admissionregistration.k8s.io\/([^ ]+)/)[1];
+  const alteredController = structuredClone(controllerPod);
+  alteredController.spec.containers[0].env = [];
+  await eventually(() => dryRun(alteredController, { user: replicasetController, denied: new RegExp(newPolicy) }));
+  dryRun(withHome());
+  dryRun(controllerPod, { user: replicasetController });
+  kubectl(["delete", "validatingadmissionpolicybinding", policyName]);
+  await eventually(() => dryRun(ordinary, { user: "test-author", denied: new RegExp(newPolicy) }));
+  dryRun(withHome());
+}
 console.log("Docker guest allowed and denied admission cases passed with server-side dry-run.");

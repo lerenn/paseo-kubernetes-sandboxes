@@ -1,13 +1,10 @@
 {{- if eq .Values.installation.role "backend" }}
-{{- $name := printf "%s-sandbox-controller" .Release.Name | trunc 63 | trimSuffix "-" }}
-{{- $managedTLS := printf "%s-mtls" $name | trunc 63 | trimSuffix "-" }}
+{{- $name := include "sandbox.controllerName" . }}
+{{- $tls := include "sandbox.backendTLSNames" . | fromJson }}
+{{- $managedTLS := $tls.managed }}
 {{- $controller := .Values.controller }}
 {{- $servingSecret := coalesce $controller.tlsSecretName .Values.tlsSecretName }}
-{{- $tlsName := default $managedTLS $servingSecret }}
-{{- $profiles := .Values.profiles }}
-{{- if kindIs "map" $controller.profiles }}
-{{- $profiles = $controller.profiles }}
-{{- end }}
+{{- $tlsName := $tls.serving }}
 {{- $principals := .Values.principals }}
 {{- if kindIs "map" $controller.principals }}
 {{- $principals = $controller.principals }}
@@ -17,9 +14,6 @@
 {{- $resources = $controller.resources }}
 {{- else if kindIs "map" .Values.resources }}
 {{- $resources = .Values.resources }}
-{{- end }}
-{{- if .Values.controller.retainLegacyServingTLS }}
-{{- $tlsName = printf "%s-tls" $name }}
 {{- end }}
 {{- if and $servingSecret .Values.controller.retainLegacyServingTLS }}
 {{- fail "Use either controller.tlsSecretName or controller.retainLegacyServingTLS." }}
@@ -39,9 +33,7 @@ metadata:
 data: {{ $existing.data | toJson }}
 ---
 {{- end }}
-{{- $caSecret := .Values.controller.gatewayClientCASecretName }}
-{{- if or (eq $tlsName $managedTLS) (not $caSecret) }}
-{{- $caSecret = default $managedTLS $caSecret }}
+{{- if or (eq $tlsName $managedTLS) (not $controller.gatewayClientCASecretName) }}
 apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
@@ -63,10 +55,7 @@ spec:
     rotationPolicy: Always
 ---
 {{- end }}
-{{- $workspaceProfiles := dict }}
-{{- range $profileName, $profile := $profiles }}
-{{- $_ := set $workspaceProfiles $profileName (ternary $profile (omit $profile "warmPoolCount") (hasKey $profile "trustedSharedProjects")) }}
-{{- end }}
+{{- $workspaceProfiles := include "sandbox.workspaceProfiles" . | fromJson }}
 {{- $config := dict "profiles" (required "Configure at least one sandbox profile." $workspaceProfiles) "principals" (required "Configure at least one controller principal." $principals) "allowDirect" .Values.controller.allowDirectMigration | toJson }}
 apiVersion: v1
 kind: ServiceAccount
@@ -134,7 +123,7 @@ spec:
       {{- end }}
       containers:
         - name: controller
-          image: {{ default (printf "%s:v%s" .Values.imageRepository .Chart.AppVersion) .Values.image | quote }}
+          image: {{ include "sandbox.image" . | quote }}
           env:
             - name: CONTROLLER_CONFIG
               value: /config/config.json
@@ -184,7 +173,7 @@ spec:
             secretName: {{ $tlsName | quote }}
         - name: gateway-trust
           secret:
-            secretName: {{ $caSecret | quote }}
+            secretName: {{ $tls.ca | quote }}
             items:
               - key: ca.crt
                 path: ca.crt

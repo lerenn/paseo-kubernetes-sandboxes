@@ -75,6 +75,18 @@ sharedHome:
 
 This example assumes file-backed provider login and a claim rooted at the daemon home. Use only the entries the installed harnesses require. Codex reads `config.toml` and, with file-backed login, `auth.json` under `CODEX_HOME` (default `~/.codex`). Claude Code uses `~/.claude/settings.json` and can use `~/.claude/.credentials.json` for file-backed login on Linux. Check the pinned build's effective `CLAUDE_CONFIG_DIR`, the location and need for its separate global `.claude.json`, and which files the build needs to write. Prefer keeping mutable Claude global state local to the pod. Adjust each source and destination and set the harness environment where your deployment uses custom paths. Keychain-backed logins require separate authentication configuration.
 
+For file-backed login using the default provider homes, use `sharedHome.providers: {codex: true, claude: true}` under the backend profile. This adds the four read-only files shown above. Remove those entries from `mounts` if the corresponding preset is enabled. Additional disjoint explicit mounts may be kept in the list.
+
+Create `/home/paseo/.codex` and `/home/paseo/.claude` in the workspace image before switching to its runtime user. For example, with image user and group 1000, use `RUN install -d -m 0700 -o 1000 -g 1000 /home/paseo/.codex /home/paseo/.claude`. During image validation, run these checks as the workspace user for each enabled provider.
+
+```sh
+for dir in /home/paseo/.codex /home/paseo/.claude; do
+  test "$(stat -c %u "$dir")" = "$(id -u)" && test -w "$dir" && test -x "$dir" || exit 1
+done
+```
+
+As the daemon user, check that each selected source is a regular file with the expected numeric owner and group and is readable by the workspace identity. Match the daemon and sandbox UID/GID or grant access to a dedicated shared group. Keep authentication files private. Run the checks against the mounted filesystem so NFS permissions are included.
+
 Prepare the exact source files and directories, with their correct types, before enabling the profile. Use `access: ro` for private configuration and pre-provisioned credential files. Use `access: rw` only for a reviewed path that requires writes, such as a dedicated provider-only directory that contains no other daemon or harness state. A file mounted with `subPath` remains bound to its original inode when the source is atomically replaced. Recreate the sandbox to pick up the replacement. Harnesses that need to rename files or write refreshed tokens need a separately reviewed writable directory layout. Coordinate refresh with a single writer during maintenance.
 
 The controller limits these mounts to the main workspace container. The managed Docker sidecar receives the workspace worktree and its existing Docker mounts. Keep the Docker profile restricted to trusted workspaces with access to its privileged daemon. Leave `sharedHome` unset to retain the existing pod spec. Use a narrow worktree base and match `pathDepth` to your leaf layout. Keep any linked-Git mapping under its own reviewed root. Check every PVC and export mapping for aliases to protected data. Keep daemon configuration, session DB and side files, service credentials and other worktrees outside the selected sources. Review sources for symlinks, hard links and nested exports back to protected data, and keep selected provider files and their parents under trusted ownership.
@@ -95,14 +107,40 @@ The sidecar runs privileged and shares the workspace's exact worktree mount path
 
 Docker requires a cluster and namespace that allow privileged containers. Give access only to trusted daemons and workspaces. A privileged sidecar has broad node access. Docker images, containers and volumes in this sandbox are discarded when the sandbox pod is deleted.
 
-For lab deployments, use a dedicated Docker controller and namespace with separate storage and backend profile grants. Configure a Docker-only principal and a PVC rooted at the approved lab storage directory. Provide a separately approved repository mapping if linked Git worktrees require it. Apply admission rules in the Docker namespace that restrict privileged containers to the controller-managed Docker sidecar and constrain the allowed images, PVCs and pod settings. The lab team owns the namespace, storage and admission policy.
+Use a dedicated Docker backend and namespace with separate storage and profile grants. Keep ordinary namespaces on their existing Pod Security settings. On Kubernetes 1.34 or newer, enable the chart's validating policy for the dedicated guest namespace. In a shared installation values file, put these settings under `releases.docker`.
 
-Each controller accepts only its configured principals and profiles, scopes pod operations to its release, principal and workspace ID, and checks worktree and repository paths against profile mappings. The chart Role operates within its namespace. The dedicated controller needs the chart's existing namespace permissions. Test the lab policy against both the intended pod and rejected pod specs before enabling Docker workspaces.
+```yaml
+docker:
+  admission:
+    enabled: true
+    profile: docker
+    replicaSetControllerUsername: system:serviceaccount:kube-system:replicaset-controller
+```
 
-The [optional guest admission example](../examples/docker-guest/README.md)
-limits the dedicated namespace to the pinned controller and Docker Pod shape.
-Helm leaves namespace Pod Security labels and admission resources under
-administrator control.
+Set `image` for the controller, `controller.profiles.docker.image` for the workspace, and `controller.profiles.docker.docker.image` for the sidecar to approved digest references. Configure a single Docker profile, with `warmPoolCount: 0`, the default workspace ServiceAccount, and controller-managed volumes. Use workspace path components that start with an ASCII letter, digit, underscore or hyphen and contain only those characters and dots. The policy uses the resolved claim and path mappings, provider mounts and Docker parameters from that release. The namespace-scoped Deny binding denies other Pods there. Confirm the ReplicaSet controller's API user with the cluster operator if your distribution uses a different identity.
+
+For a new guest, install in a namespace that still enforces ordinary Pod Security. Allow the policy and Deny binding to take effect, then verify that an unapproved Pod is rejected by that binding and the controller Pod is accepted. Only then may the cluster operator set the dedicated guest namespace's privileged enforcement label. Run the full launch preflight below before granting Docker access. Restrict workload and exec permissions in the guest namespace to the controller and trusted operators.
+
+For migration, pause Docker launches and keep the existing guard active. Stage the chart policy and binding with the same approved digests, claims, mounts and settings as the current release. Verify that both guards are installed and that the new policy has no CEL warnings. Use a known-safe forbidden fixture to observe denial from the new binding and verify acceptance of the intended Pod. Retire the old guard only after the new guard is verified. If the old guard cannot admit the upgrade shape, restore ordinary Pod Security while switching guards and keep launches paused. Before removing a guard or uninstalling the Docker release, restore ordinary Pod Security or verify an equivalent replacement Deny binding is active. The chart retains the guard on Helm uninstall and requires confirmation for Argo CD prune or deletion. Remove retained admission resources after deactivation. In Argo CD stage these steps separately so reconciliation keeps the guard in place.
+
+For vCluster deployments the host operator owns admission for translated Pods and verifies it independently. The [standalone guest admission example](../examples/docker-guest/README.md) remains available for manual installations. The Gateway and plugin still carry the explicit privilege flag when a backend sets `appendPrivilegedSuffix: false` to publish its configured profile label verbatim.
+
+### Namespace and claim provisioning
+
+The chart uses the release namespace and its existing claims by default. Set `namespace.create: true` and `namespace.labels` to manage a new namespace. Use a single release to own it and leave this option disabled for existing namespaces. Omit the privileged enforcement label from chart-managed labels. Set it separately only after the Docker admission gate above.
+
+Declare new claims in the release that uses them and keep referencing their names through the profile mappings or `gateway.stateClaimName`.
+
+```yaml
+persistentVolumeClaims:
+  paseo-home:
+    accessModes: [ReadWriteMany]
+    size: 20Gi
+    storageClassName: ""
+    volumeName: paseo-home-guest-alias
+```
+
+If the claim should use dynamic provisioning, omit `volumeName` and use a suitable storage class. For static prebinding, the cluster operator provisions a PV for each claim. Set the claim's `volumeName` to that PV and the same `storageClassName` on both resources. Use an empty class on both sides for classless prebinding. Reserve the PV with a matching `claimRef.namespace` and `claimRef.name`, and verify capacity, access modes and volume mode agree. Use a `Retain` reclaim policy for an existing daemon export, and confirm that each vCluster storage alias points at the intended export. The chart places Helm's keep annotation on managed namespaces and claims. Configure corresponding retention in your GitOps controller before managing persistent resources with it.
 
 ### Launch preflight
 
@@ -175,18 +213,18 @@ policy and identity details.
 4. Generate one token per Paseo daemon. Place the raw token in a daemon-readable file, and set its digest as `gateway.principals.<name>.tokenSha256`. Grant `standard` and add `docker` only for authorized daemons. For a Standard-only installation, omit the Docker alias, backend and grants from the Gateway values.
 
    ```sh
-   umask 077
-   openssl rand -hex 32 > gateway.token
-   tr -d '\n' < gateway.token | sha256sum
+   # Run as the daemon OS user with TOKEN_FILE set to a new absolute path.
+   (umask 077; set -C; openssl rand -hex 32 > "$TOKEN_FILE") &&
+     tr -d '\n' < "$TOKEN_FILE" | sha256sum
    ```
 
 5. From the release checkout, install each release with [the Helm helper](../scripts/helm-installation), which uses Mike Farah yq v4 to pass only the selected settings to Helm. The Gateway bootstraps the issuer before the controllers request their serving certificates. Keep release names and backend IDs stable.
 
    ```sh
-   chart=https://github.com/lerenn/paseo-kubernetes-sandboxes/releases/download/v0.6.7/paseo-sandbox-controller-0.6.7.tgz
-   scripts/helm-installation values.yaml gateway upgrade --install gateway "$chart" --version 0.6.7 -n paseo --wait
-   scripts/helm-installation values.yaml standard upgrade --install standard "$chart" --version 0.6.7 -n standard --wait
-   scripts/helm-installation values.yaml docker upgrade --install docker "$chart" --version 0.6.7 -n docker --wait
+   chart=https://github.com/lerenn/paseo-kubernetes-sandboxes/releases/download/v0.6.11/paseo-sandbox-controller-0.6.11.tgz
+   scripts/helm-installation values.yaml gateway upgrade --install gateway "$chart" --version 0.6.11 -n paseo --wait
+   scripts/helm-installation values.yaml standard upgrade --install standard "$chart" --version 0.6.11 -n standard --wait
+   scripts/helm-installation values.yaml docker upgrade --install docker "$chart" --version 0.6.11 -n docker --wait
    ```
 
    For Argo or other GitOps renderers, run `scripts/helm-installation values.yaml <component>` to emit that component’s normal Helm values. Existing per-release Helm overrides still work. Backend values use `controller.profiles`, `controller.principals`, `controller.resources` and `controller.tlsSecretName`. The corresponding legacy root keys are fallback inputs. When you supply a controller map, it takes precedence over the whole legacy map.
@@ -194,6 +232,8 @@ policy and identity details.
    The release archive works without registry credentials. The chart also publishes to `oci://ghcr.io/lerenn/paseo-kubernetes-sandboxes/charts/paseo-sandbox-controller` for OCI-based deployment.
 
    For a source build, use `charts/paseo-sandbox-controller` and set `image` to your build. Set `imagePullSecrets` for namespaces that need private registry access.
+
+For image pulls, set `imagePullSecrets` for chart deployments and `controller.profiles.<id>.podSpec.imagePullSecrets` for workspaces. Each entry references an existing registry Secret by `name` in the namespace where the Pod runs. Use your secret manager to provision credentials and distribute only the Secret names in values.
 
 The Gateway uses a dedicated internal client certificate. Controllers verify its CA and configured DNS SAN before accepting the asserted backend principal, and the Gateway verifies the CA and hostname of each controller. Cert-manager issues 24-hour serving and client certificates, renews them with eight hours remaining and rotates their keys. The Gateway reads new client material on each connection, and the servers reload mounted TLS material for new connections. The bootstrapped root is renewed with the same trust key. For a root key rollover, use operator-managed overlapping CA bundles and renew leaves under the replacement issuer before removing the old CA.
 
@@ -217,7 +257,7 @@ Set `gateway.backends.<id>.clusterDisplayName` in the shared installation values
 
 ## Paseo user setup
 
-1. Install on the daemon running Paseo 0.18.0 or later and Node.js 22 or later with `paseo plugin install git:lerenn/paseo-kubernetes-sandboxes:plugin --ref v0.6.7`.
+1. Install on the daemon running Paseo 0.18.0 or later and Node.js 22 or later with `paseo plugin install git:lerenn/paseo-kubernetes-sandboxes:plugin --ref v0.6.11`.
 2. Open **Kubernetes Sandbox → Gateway → Set up Gateway**. Enter the administrator's HTTPS URL and absolute token file path as seen from the daemon. Enter a CA file path if the Gateway uses a private CA. Select **Check connection**, then **Save Gateway**.
 3. In **New workspace**, choose the host and open **Execution**. Select **Local** where permitted, or choose a Gateway profile from the selected host. Choose **Docker** explicitly for workspaces that need its privileged container. The selected profile applies before setup or the first agent starts.
 4. To route an existing workspace, open **Kubernetes Sandbox → Workspaces** and save a profile. If the first agent failed, return to the same workspace draft and retry after the profile is saved. **Refresh status** shows the pod state. To change profiles, stop the sandbox and wait for **No sandbox**. A stop ends running sessions and discards ephemeral state. Shared files remain on the volume. Reopen agents and terminals to use the new route.
