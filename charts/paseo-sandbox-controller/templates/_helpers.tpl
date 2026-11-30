@@ -11,9 +11,25 @@
 {{- if kindIs "map" .Values.controller.profiles -}}
 {{- $profiles = .Values.controller.profiles -}}
 {{- end -}}
+{{- $relay := default dict .Values.controller.mcpRelay -}}
+{{- if or $relay.upstreamURL $relay.caSecretName -}}
+  {{- if not (and (kindIs "string" $relay.upstreamURL) (regexMatch `^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/mcp/agents$` $relay.upstreamURL) (kindIs "string" $relay.caSecretName) (regexMatch "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$" $relay.caSecretName)) -}}
+    {{- fail "Set controller.mcpRelay.upstreamURL to the private HTTPS /mcp/agents endpoint and controller.mcpRelay.caSecretName to its CA Secret." -}}
+  {{- end -}}
+{{- end -}}
 {{- $resolved := dict -}}
 {{- range $name, $profile := $profiles -}}
   {{- $profile = deepCopy $profile -}}
+  {{- if hasKey $profile "mcpRelay" -}}
+    {{- fail "Configure the MCP relay centrally with controller.mcpRelay." -}}
+  {{- end -}}
+  {{- if and (hasKey $profile "mcpRelayEnabled") (not (kindIs "bool" $profile.mcpRelayEnabled)) -}}
+    {{- fail "Profile mcpRelayEnabled must be a boolean." -}}
+  {{- end -}}
+  {{- if and $relay.upstreamURL (ne (toString $profile.mcpRelayEnabled) "false") -}}
+    {{- $_ := set $profile "mcpRelay" (dict "upstreamURL" $relay.upstreamURL "caSecretName" $relay.caSecretName "image" (include "sandbox.image" $)) -}}
+  {{- end -}}
+  {{- $_ := unset $profile "mcpRelayEnabled" -}}
   {{- if not (hasKey $profile "trustedSharedProjects") -}}
     {{- $_ := unset $profile "warmPoolCount" -}}
   {{- end -}}

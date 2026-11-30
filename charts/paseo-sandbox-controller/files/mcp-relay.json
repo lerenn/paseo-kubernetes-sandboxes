@@ -1,0 +1,11 @@
+{
+  "name": "mcp-relay",
+  "command": ["/usr/local/bin/node", "/controller/mcp-relay.mjs"],
+  "caPath": "/mcp-trust",
+  "probePeriodSeconds": 5,
+  "probeTimeoutSeconds": 4,
+  "resources": {
+    "requests": {"cpu": "10m", "memory": "32Mi"},
+    "limits": {"memory": "128Mi"}
+  }
+}

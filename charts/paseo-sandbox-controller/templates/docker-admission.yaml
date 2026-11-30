@@ -17,6 +17,8 @@
 {{- $controller := include "sandbox.controllerName" . }}
 {{- $tls := include "sandbox.backendTLSNames" . | fromJson }}
 {{- $controllerImage := include "sandbox.image" . }}
+{{- $relay := $profile.mcpRelay }}
+{{- $relayShape := .Files.Get "files/mcp-relay.json" | fromJson }}
 {{- range list $controllerImage $profile.image $profile.docker.image }}
 {{- if not (regexMatch "^[^@[:space:]]+@sha256:[a-f0-9]{64}$" .) }}
 {{- fail "Docker admission requires digest-pinned controller, workspace and Docker images." }}
@@ -199,8 +201,15 @@ spec:
           variables.workspaceMount &&
           (variables.repositoryPath == '' || variables.repositoryMount) &&
           size(variables.pod.volumes) == (variables.repositoryPath == '' ? 3 : 4) +
-            (size(variables.sharedHomeMounts) == 0 ? 0 : 1) &&
+            (size(variables.sharedHomeMounts) == 0 ? 0 : 1){{ if $relay }} + 1{{ end }} &&
           variables.pod.volumes.all(v,
+            {{- if $relay }}
+            (v.name == {{ $relayShape.name | toJson }} && has(v.secret) &&
+              v.secret.secretName == {{ $relay.caSecretName | toJson }} &&
+              has(v.secret.items) && size(v.secret.items) == 1 &&
+              v.secret.items[0].key == 'ca.crt' && v.secret.items[0].path == 'ca.crt' &&
+              (!has(v.secret.optional) || !v.secret.optional)) ||
+            {{- end }}
             (v.name == 'worktree' && has(v.persistentVolumeClaim) && v.persistentVolumeClaim.claimName == {{ $worktree.claimName | toJson }}) ||
             (v.name == 'repository' && variables.repositoryMount && has(v.persistentVolumeClaim) && v.persistentVolumeClaim.claimName == {{ default "" $repository.claimName | toJson }}) ||
             (v.name == 'shared-home' && size(variables.sharedHomeMounts) > 0 &&
@@ -208,8 +217,36 @@ spec:
             (v.name == {{ $shape.socket.name | toJson }} && has(v.emptyDir) && (!has(v.emptyDir.medium) || v.emptyDir.medium == '')) ||
             (v.name == {{ (first $shape.stateMounts).name | toJson }} && has(v.emptyDir) && (!has(v.emptyDir.medium) || v.emptyDir.medium == '') &&
               {{ if $profile.docker.sizeLimit }}has(v.emptyDir.sizeLimit) && quantity(v.emptyDir.sizeLimit).compareTo(quantity({{ $profile.docker.sizeLimit | toString | toJson }})) == 0{{ else }}!has(v.emptyDir.sizeLimit){{ end }})) &&
-          size(variables.pod.containers) == 2 &&
+          size(variables.pod.containers) == {{ if $relay }}3{{ else }}2{{ end }} &&
           variables.pod.containers.all(c,
+            {{- if $relay }}
+            (c.name == {{ $relayShape.name | toJson }} &&
+              c.image == {{ $controllerImage | toJson }} &&
+              has(c.command) && c.command == {{ $relayShape.command | toJson }} &&
+              !has(c.args) && !has(c.envFrom) && !has(c.lifecycle) && !has(c.workingDir) &&
+              !has(c.ports) && !has(c.startupProbe) && !has(c.livenessProbe) &&
+              (!has(c.stdin) || !c.stdin) && (!has(c.stdinOnce) || !c.stdinOnce) && (!has(c.tty) || !c.tty) &&
+              has(c.env) && size(c.env) == 1 && c.env[0].name == 'MCP_RELAY_UPSTREAM' &&
+              has(c.env[0].value) && c.env[0].value == {{ $relay.upstreamURL | toJson }} && !has(c.env[0].valueFrom) &&
+              has(c.securityContext) && has(c.securityContext.runAsNonRoot) && c.securityContext.runAsNonRoot &&
+              has(c.securityContext.runAsUser) && c.securityContext.runAsUser == 1000 &&
+              has(c.securityContext.readOnlyRootFilesystem) && c.securityContext.readOnlyRootFilesystem &&
+              has(c.securityContext.privileged) && !c.securityContext.privileged &&
+              has(c.securityContext.allowPrivilegeEscalation) && !c.securityContext.allowPrivilegeEscalation &&
+              has(c.securityContext.capabilities) && c.securityContext.capabilities.drop == ['ALL'] &&
+              (!has(c.securityContext.capabilities.add) || size(c.securityContext.capabilities.add) == 0) &&
+              has(c.securityContext.seccompProfile) && c.securityContext.seccompProfile.type == 'RuntimeDefault' &&
+              has(c.volumeMounts) && size(c.volumeMounts) == 1 &&
+              c.volumeMounts.all(m, m.name == {{ $relayShape.name | toJson }} &&
+                m.mountPath == {{ $relayShape.caPath | toJson }} && has(m.readOnly) && m.readOnly &&
+                !has(m.subPath) && !has(m.subPathExpr) && !has(m.recursiveReadOnly) &&
+                (!has(m.mountPropagation) || m.mountPropagation == 'None')) &&
+              has(c.readinessProbe) && has(c.readinessProbe.exec) &&
+              has(c.readinessProbe.exec.command) && c.readinessProbe.exec.command == {{ append $relayShape.command "--probe" | toJson }} &&
+              c.readinessProbe.periodSeconds == {{ $relayShape.probePeriodSeconds }} &&
+              c.readinessProbe.timeoutSeconds == {{ $relayShape.probeTimeoutSeconds }}) ||
+            (c.name != {{ $relayShape.name | toJson }} &&
+            {{- end }}
             has(c.volumeMounts) &&
             c.volumeMounts.all(m, (!has(m.mountPropagation) || m.mountPropagation == 'None') &&
               !has(m.subPathExpr) && !has(m.recursiveReadOnly)) &&
@@ -256,7 +293,7 @@ spec:
                 has(m.subPath) && m.subPath == {{ .subPath | toJson }} &&
                 (!has(m.readOnly) || !m.readOnly)) &&
               {{- end }}
-              !has(c.securityContext.seccompProfile))))
+              !has(c.securityContext.seccompProfile)))){{ if $relay }}){{ end }}
         )
       message: "The Docker guest admits only its pinned controller deployment and Docker sandbox pod shape."
 ---

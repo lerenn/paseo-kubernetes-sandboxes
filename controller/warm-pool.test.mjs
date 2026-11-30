@@ -17,6 +17,8 @@ test("claims the same Ready UID once, replenishes, and retains assignments acros
       projects: [{ claimName: "data", basePath: "/projects", subPath: "projects" }],
     },
     warmPoolCount: 1,
+    mcpRelay: { upstreamURL: "https://mcp.internal.example/mcp/agents",
+      image: "controller-fixture", caSecretName: "mcp-private-ca" },
   };
   const kube = {
     async *listPods(selector) {
@@ -58,6 +60,10 @@ test("claims the same Ready UID once, replenishes, and retains assignments acros
   const requested = buildPod("assignment", "daemon", "standard", profile, { root: project.root }, owner, []);
   await pool.tick();
   const [standby] = pods.values();
+  const relay = standby.spec.containers.find(({ name }) => name === "mcp-relay");
+  assert.deepEqual(relay, requested.spec.containers.find(({ name }) => name === "mcp-relay"));
+  assert.deepEqual(relay.readinessProbe.exec.command, [...relay.command, "--probe"]);
+  assert.equal(standby.spec.containers[0].volumeMounts.some(({ name }) => name === "mcp-relay"), false);
   assert.match(standby.metadata.name, /^sbx-[0-9a-f]{32}$/);
   pods.delete(standby.metadata.name);
   standby.metadata.name = "sbx-warm-legacy";
