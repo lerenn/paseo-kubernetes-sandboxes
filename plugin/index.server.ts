@@ -71,13 +71,23 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
-  server.handle(executionOptions, async () => {
-    const config = await configuration();
+  const profileRequests = new Map<string, ReturnType<typeof profiles>>();
+  server.handle(executionOptions, async ({ connectionId }) => {
+    const snapshot = await settings.read();
+    if (snapshot.status !== "ready") throw new Error("Kubernetes Sandbox settings are unavailable.");
+    const config = snapshot.values;
     const localAllowed = !config.requireSandboxProfile;
-    const gateway = config.connections.find(isConfigured);
+    const gateway = config.connections.find((connection) =>
+      isConfigured(connection) && (connectionId === undefined || connection.id === connectionId));
     if (!gateway) return { localAllowed, profiles: [], error: "Configure the Gateway on this host." };
     try {
-      const allowed = await profiles(gateway, 5_000);
+      const key = JSON.stringify([snapshot.revision, gateway.id]);
+      let request = profileRequests.get(key);
+      if (!request) {
+        request = profiles(gateway, 5_000).finally(() => profileRequests.delete(key));
+        profileRequests.set(key, request);
+      }
+      const allowed = await request;
       return {
         localAllowed, connectionId: gateway.id, profiles: executionProfiles(allowed),
         ...(!allowed.length && { error: "This host’s Gateway credential has no authorized profiles." }),
@@ -101,7 +111,7 @@ export default function contribute(server: PluginServerContext) {
           : "absent" as const;
         const choice = executionChoice.safeParse(w.metadata?.[executionKey]);
         return {
-          id: w.id, name: w.name, directory: w.workspaceDirectory ?? w.projectRootPath, sandbox,
+          id: w.id, name: w.name, title: w.title ?? undefined, directory: w.workspaceDirectory ?? w.projectRootPath, sandbox,
           assignedProfile: route?.workspace.profile, assignedPrivilege: route?.workspace.privileged,
           assignedConnection: route?.connection.id, createdWithProfile: choice.success && choice.data !== "local",
         };

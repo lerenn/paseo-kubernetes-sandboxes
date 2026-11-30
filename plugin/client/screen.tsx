@@ -158,6 +158,11 @@ function ProfilesTable({ rows, theme }: {
   );
 }
 
+const workspaceColumns = [
+  ["title", "Workspace"], ["path", "Worktree path"], ["profile", "Profile"],
+  ["status", "Status"], ["actions", "Actions"],
+] as const;
+
 function blankConnection(id: string, name = ""): NamedConnection {
   return { id, name, gateway: true, controllerUrl: "", tokenFile: "", caFile: "" };
 }
@@ -179,6 +184,7 @@ export function SandboxScreen({ theme, layout }: PluginScreenProps) {
   const [selection, setSelection] = useState<{ workspace: string; connectionId: string; profile?: string } | null>(null);
   const [confirmation, setConfirmation] = useState<{ id: string; revision: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [rowErrors, setRowErrors] = useState<Record<string, string>>({});
   const [error, setError] = useState<string | null>(null);
   const revision = settings.status === "ready" ? settings.revision : null;
   const checks = discovery?.revision === revision ? discovery.checks : undefined;
@@ -209,13 +215,16 @@ export function SandboxScreen({ theme, layout }: PluginScreenProps) {
     return () => { current = false; };
   }, [revision]);
 
-  async function action(fn: () => Promise<void>) {
+  async function action(fn: () => Promise<void>, workspaceId?: string) {
     setBusy(true);
     setError(null);
+    if (workspaceId) setRowErrors(({ [workspaceId]: _, ...remaining }) => remaining);
     try {
       await fn();
     } catch (e) {
-      setError(e instanceof Error ? e.message : "The operation failed.");
+      const message = e instanceof Error ? e.message : "The operation failed.";
+      if (workspaceId) setRowErrors((previous) => ({ ...previous, [workspaceId]: message }));
+      else setError(message);
     } finally {
       setBusy(false);
     }
@@ -374,92 +383,110 @@ export function SandboxScreen({ theme, layout }: PluginScreenProps) {
               onPress={() => void action(async () => setRows((await list({})).workspaces))} />
             {rows?.length === 0 && <Text style={text}>No workspaces on this host.</Text>}
             {!available.length && rows?.length ? <Text style={text}>Save a Gateway credential that grants access to at least one profile.</Text> : null}
-            {rows?.map((row) => {
-              const connection = config.connections.find(({ id }) => id === row.assignedConnection);
-              const route = connection ? { connection, workspace: { profile: row.assignedProfile, privileged: row.assignedPrivilege } } : undefined;
-              const chosen = route && checks?.get(route.connection.id)?.profiles.find(({ id, privileged }) =>
-                id === route.workspace.profile && (route.workspace.privileged === undefined || privileged === route.workspace.privileged));
-              const choosing = selection?.workspace === row.id ? selection : null;
-              const confirming = confirmation?.id === row.id && confirmation.revision === revision;
-              const hasSandbox = row.sandbox !== "absent";
-              const choices = choosing ? checks?.get(choosing.connectionId)?.profiles ?? [] : [];
-              const selected = choices.find(({ id }) => id === choosing?.profile);
-              return (
-                <View key={row.id} style={{ borderTopWidth: 1, borderColor: theme.colors.border, paddingVertical: 12, gap: 8 }}>
-                  <Text style={{ color: theme.colors.foreground, fontWeight: "600", fontSize: 16 }}>{row.name}</Text>
-                  <Text style={text}>{row.directory}</Text>
-                  <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
-                    <Badge theme={theme} label={route ? statusLabels[row.sandbox] : config.requireSandboxProfile ? "Profile required" : "Runs on daemon"}
-                      tone={row.sandbox === "running" ? "success" : "muted"} />
-                    {chosen && <Badge theme={theme} label={chosen.label} tone={chosen.privileged ? "warning" : "muted"} />}
-                    {route && !chosen && <Text style={text}>{route.workspace.profile ? `Saved profile: ${route.workspace.profile}` : "Choose a profile"}</Text>}
-                  </View>
-                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-                    {!hasSandbox && !choosing && (
-                      <Button theme={theme} label={route ? "Change profile" : "Enable sandbox"}
-                        disabled={busy || !available.length}
-                        onPress={() => {
-                          setConfirmation(null);
-                          choose(row.id, route?.connection.id ?? gateway?.id ?? standardConnectionId, chosen?.id);
-                        }} />
-                    )}
-                    {route && hasSandbox && row.sandbox !== "stopping" && !confirming && (
-                      <Button theme={theme} label="Stop sandbox" disabled={busy || !isConfigured(route.connection)}
-                        onPress={() => { setSelection(null); if (revision) setConfirmation({ id: row.id, revision }); }} />
-                    )}
-                    {route && !hasSandbox && !choosing && !config.requireSandboxProfile && (
-                      <Button theme={theme} label="Disable sandbox" disabled={busy}
-                        onPress={() => void action(() => save({
-                          ...config,
-                          workspaces: config.workspaces.filter(({ id }) => id !== row.id),
-                          localWorkspaces: row.createdWithProfile ? [...config.localWorkspaces, row.id] : config.localWorkspaces,
-                        }))} />
-                    )}
-                  </View>
-                  {route && hasSandbox && !confirming && (
-                    <Text style={text}>Stop the sandbox and wait for No sandbox before changing its profile.</Text>
-                  )}
-                  {confirming && (
-                    <View style={{ gap: 8 }}>
-                      <Text style={text}>Stopping deletes this sandbox. Running processes and ephemeral state are lost. Shared worktree files are kept.</Text>
-                      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-                        <Button theme={theme} label="Cancel" disabled={busy} onPress={() => setConfirmation(null)} />
-                        <Button theme={theme} label="Stop and delete sandbox" danger disabled={busy}
-                          onPress={() => void action(async () => {
-                            await stop({ workspaceId: row.id, revision: confirmation.revision });
-                            setRows((await list({})).workspaces);
-                            setConfirmation(null);
-                          })} />
-                      </View>
-                    </View>
-                  )}
-                  {choosing && (
-                    <View style={{ gap: 8 }}>
-                      <View accessibilityRole="radiogroup">
-                        {choices.map((profile) => (
-                          <Choice key={profile.id} theme={theme} role="radio" label={profile.label} checked={profile.id === choosing.profile}
-                            description={profile.privileged ? "For trusted workspaces only." : undefined} disabled={busy}
-                            onChange={() => setSelection({ ...choosing, profile: profile.id })} />
-                        ))}
-                      </View>
-                      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-                        <Button theme={theme} label="Cancel" disabled={busy} onPress={() => setSelection(null)} />
-                        <Button theme={theme} label={route ? "Save workspace route" : "Enable with profile"} primary
-                          disabled={busy || !selected || hasSandbox}
-                          onPress={() => void action(async () => {
-                            if (!selected) return;
-                            await save({ ...config, localWorkspaces: config.localWorkspaces.filter((id) => id !== row.id), workspaces: [
-                              ...config.workspaces.filter((w) => w.id !== row.id),
-                              { id: row.id, connectionId: choosing.connectionId, profile: selected.id, privileged: selected.privileged },
-                            ] });
-                            setSelection(null);
-                          })} />
-                      </View>
-                    </View>
-                  )}
+            {rows && rows.length > 0 && <ScrollView horizontal style={profileTable.scroll} contentContainerStyle={profileTable.content}>
+              <View role="table" accessibilityLabel="Workspaces" style={[table.frame, workspaceTable.frame, { borderColor: theme.colors.border }]}>
+                <View role="row" style={[table.row, workspaceTable.row, { backgroundColor: theme.colors.surface2 }]}>
+                  {workspaceColumns.map(([key, label]) => (
+                    <Text key={key} role="columnheader" style={[text, table.heading, workspaceTable[key]]}>{label}</Text>
+                  ))}
                 </View>
-              );
-            })}
+                {rows.map((row) => {
+                  const connection = config.connections.find(({ id }) => id === row.assignedConnection);
+                  const route = connection ? { connection, workspace: { profile: row.assignedProfile, privileged: row.assignedPrivilege } } : undefined;
+                  const chosen = route && checks?.get(route.connection.id)?.profiles.find(({ id, privileged }) =>
+                    id === route.workspace.profile && (route.workspace.privileged === undefined || privileged === route.workspace.privileged));
+                  const choosing = selection?.workspace === row.id ? selection : null;
+                  const confirming = confirmation?.id === row.id && confirmation.revision === revision;
+                  const title = row.title?.trim() || row.name.trim() || row.directory;
+                  const rowActionLabel = (label: string) => `${label} for ${title}`;
+                  const hasSandbox = row.sandbox !== "absent";
+                  const choices = choosing ? checks?.get(choosing.connectionId)?.profiles ?? [] : [];
+                  const selected = choices.find(({ id }) => id === choosing?.profile);
+                  return (
+                    <View key={row.id} role="row" style={[table.row, workspaceTable.row, table.divider, { borderColor: theme.colors.border }]}>
+                      <Text role="rowheader" style={[text, workspaceTable.title, table.heading, { color: theme.colors.foreground }]}>{title}</Text>
+                      <Text role="cell" style={[text, workspaceTable.path]}>{row.directory}</Text>
+                      <View role="cell" style={workspaceTable.profile}>
+                        {chosen ? <Badge theme={theme} label={chosen.label} tone={chosen.privileged ? "warning" : "muted"} />
+                          : <Text style={text}>{route ? (route.workspace.profile ?? "Choose a profile") : "Local"}</Text>}
+                      </View>
+                      <View role="cell" style={workspaceTable.status}>
+                        <Badge theme={theme} label={route ? statusLabels[row.sandbox] : config.requireSandboxProfile ? "Profile required" : "Runs on daemon"}
+                          tone={row.sandbox === "running" ? "success" : "muted"} />
+                      </View>
+                      <View role="cell" style={workspaceTable.actions}>
+                        <View style={workspaceTable.buttons}>
+                          {!hasSandbox && !choosing && (
+                            <Button theme={theme} label={route ? "Change profile" : "Enable sandbox"}
+                              accessibilityLabel={rowActionLabel(route ? "Change profile" : "Enable sandbox")}
+                              disabled={busy || !available.length}
+                              onPress={() => {
+                                setConfirmation(null);
+                                choose(row.id, route?.connection.id ?? gateway?.id ?? standardConnectionId, chosen?.id);
+                              }} />
+                          )}
+                          {route && hasSandbox && row.sandbox !== "stopping" && !confirming && (
+                            <Button theme={theme} label="Stop sandbox" accessibilityLabel={rowActionLabel("Stop sandbox")} disabled={busy || !isConfigured(route.connection)}
+                              onPress={() => { setSelection(null); if (revision) setConfirmation({ id: row.id, revision }); }} />
+                          )}
+                          {route && !hasSandbox && !choosing && !config.requireSandboxProfile && (
+                            <Button theme={theme} label="Disable sandbox" accessibilityLabel={rowActionLabel("Disable sandbox")} disabled={busy}
+                              onPress={() => void action(() => save({
+                                ...config,
+                                workspaces: config.workspaces.filter(({ id }) => id !== row.id),
+                                localWorkspaces: row.createdWithProfile ? [...config.localWorkspaces, row.id] : config.localWorkspaces,
+                              }), row.id)} />
+                          )}
+                        </View>
+                        {route && hasSandbox && !confirming && (
+                          <Text style={text}>Stop the sandbox and wait for No sandbox before changing its profile.</Text>
+                        )}
+                        {confirming && (
+                          <View style={{ gap: 8 }}>
+                            <Text style={text}>Stopping deletes this sandbox. Running processes and ephemeral state are lost. Shared worktree files are kept.</Text>
+                            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                              <Button theme={theme} label="Cancel" accessibilityLabel={rowActionLabel("Cancel")} disabled={busy} onPress={() => setConfirmation(null)} />
+                              <Button theme={theme} label="Stop and delete sandbox" accessibilityLabel={rowActionLabel("Stop and delete sandbox")} danger disabled={busy}
+                                onPress={() => void action(async () => {
+                                  await stop({ workspaceId: row.id, revision: confirmation.revision });
+                                  setConfirmation(null);
+                                  setRows((await list({})).workspaces);
+                                }, row.id)} />
+                            </View>
+                          </View>
+                        )}
+                        {choosing && (
+                          <View style={{ gap: 8 }}>
+                            <View accessibilityRole="radiogroup">
+                              {choices.map((profile) => (
+                                <Choice key={profile.id} theme={theme} role="radio" label={profile.label} checked={profile.id === choosing.profile}
+                                  description={profile.privileged ? "For trusted workspaces only." : undefined} disabled={busy}
+                                  onChange={() => setSelection({ ...choosing, profile: profile.id })} />
+                              ))}
+                            </View>
+                            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                              <Button theme={theme} label="Cancel" accessibilityLabel={rowActionLabel("Cancel")} disabled={busy} onPress={() => setSelection(null)} />
+                              <Button theme={theme} label={route ? "Save workspace route" : "Enable with profile"} primary
+                                accessibilityLabel={rowActionLabel(route ? "Save workspace route" : "Enable with profile")}
+                                disabled={busy || !selected || hasSandbox}
+                                onPress={() => void action(async () => {
+                                  if (!selected) return;
+                                  await save({ ...config, localWorkspaces: config.localWorkspaces.filter((id) => id !== row.id), workspaces: [
+                                    ...config.workspaces.filter((w) => w.id !== row.id),
+                                    { id: row.id, connectionId: choosing.connectionId, profile: selected.id, privileged: selected.privileged },
+                                  ] });
+                                  setSelection(null);
+                                }, row.id)} />
+                            </View>
+                          </View>
+                        )}
+                        {rowErrors[row.id] && <Text accessibilityRole="alert" style={[text, { color: theme.colors.statusDanger }]}>{rowErrors[row.id]}</Text>}
+                      </View>
+                    </View>
+                  );
+                })}
+              </View>
+            </ScrollView>}
           </Card>}
         </View>
       </ScrollView>
@@ -491,4 +518,15 @@ const profileTable = StyleSheet.create({
   resourceGroup: { flex: 2, minWidth: 160, flexDirection: "row", gap: 8 },
   groupLabel: { textAlign: "center" },
   quantity: { flex: 1, minWidth: 0, textAlign: "center", fontVariant: ["tabular-nums"] },
+});
+
+const workspaceTable = StyleSheet.create({
+  frame: { flexGrow: 1, minWidth: 760, overflow: "hidden" },
+  row: { alignItems: "flex-start", paddingVertical: 10 },
+  title: { flex: 1, minWidth: 105 },
+  path: { flex: 1.5, minWidth: 140 },
+  profile: { flex: 1, minWidth: 100 },
+  status: { flex: 1, minWidth: 112 },
+  actions: { width: 220, gap: 8 },
+  buttons: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
 });

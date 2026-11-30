@@ -41,6 +41,7 @@ export type SandboxState = z.infer<typeof sandboxState>;
 export const workspaceRow = z.object({
   id: z.string(),
   name: z.string(),
+  title: z.string().optional(),
   directory: z.string(),
   assignedProfile: z.string().optional(),
   assignedPrivilege: z.boolean().optional(),
@@ -70,7 +71,7 @@ export const prepareSettingsSave = defineRpc({
 
 export const executionOptions = defineRpc({
   name: "execution.options",
-  input: z.object({}),
+  input: z.object({ connectionId: profileId.optional() }),
   output: z.object({
     localAllowed: z.boolean(),
     connectionId: profileId.optional(),
