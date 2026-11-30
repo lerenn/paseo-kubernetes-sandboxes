@@ -1,5 +1,7 @@
 # Opt-in Docker guest admission
 
+For Helm-managed installations, use [chart-generated admission](../../docs/setup.md#optional-docker-profile-for-trusted-workspaces).
+
 This Kubernetes 1.34+ example is applied separately from Helm. Use an empty,
 dedicated guest namespace called `paseo-docker-guest`, with a Docker-only backend
 Helm release named `paseo-docker`. The policy binds to that exact namespace.
@@ -68,4 +70,10 @@ subPath and an extra mount in the Docker sidecar.
 
 ```sh
 node examples/docker-guest/test.mjs /path/to/disposable-cluster.kubeconfig
+```
+
+Run the same checks with generated values and provider presets.
+
+```sh
+node examples/docker-guest/test.mjs /path/to/disposable-cluster.kubeconfig --chart
 ```

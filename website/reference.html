@@ -24,6 +24,9 @@
     <h2 id="controller-install">Backend installation</h2>
     <p>Select Standard and Docker from the shared values file and install them as separate Helm releases. Keep each in its own namespace with its required workspace storage and admission policy. The Docker release is optional.</p>
     <p><a href="https://github.com/lerenn/paseo-kubernetes-sandboxes/blob/main/docs/setup.md#install-gateway-and-backends">Helm commands and values</a></p>
+    <p>For a dedicated Docker backend on Kubernetes 1.34 or newer, <code>docker.admission.enabled</code> renders a fail-closed policy and Deny binding. Verify the guard in the guest namespace before the operator enables privileged Pod Security there.</p>
+    <p>New namespaces and claims can be provisioned with <code>namespace.create</code> and <code>persistentVolumeClaims</code>. The cluster operator provisions any static, prebound PVs. Existing releases can continue using their current namespace, claims and Secrets.</p>
+    <p>Use <code>sharedHome.providers.codex</code> and <code>sharedHome.providers.claude</code> to add exact read-only provider files. Prepare the workspace image's provider directories with the workspace user's ownership and check the backing file permissions.</p>
     <p>For an NFS-backed Paseo daemon home, opt in per Standard or Docker profile with <code>sharedHome</code>. The backend mounts only the configured provider paths in the workspace container, with explicit read-only or read-write access. Profiles using selective home can also opt in to the Standard trusted shared-project mode described below.</p>
     <p><a href="https://github.com/lerenn/paseo-kubernetes-sandboxes/blob/main/docs/setup.md#optional-shared-daemon-home">Shared home configuration and migration</a></p>
     <h2 id="gateway-install">Required Gateway</h2>

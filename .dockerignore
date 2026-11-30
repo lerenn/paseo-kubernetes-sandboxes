@@ -4,3 +4,7 @@
 !controller/package.json
 !controller/package-lock.json
 !controller/*.mjs
+!charts/
+!charts/paseo-sandbox-controller/
+!charts/paseo-sandbox-controller/files/
+!charts/paseo-sandbox-controller/files/docker-sidecar.json

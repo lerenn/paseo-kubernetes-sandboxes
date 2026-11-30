@@ -55,3 +55,16 @@ gateway:
       memory: 64Mi
     limits:
       memory: 256Mi
+
+docker:
+  admission:
+    enabled: false
+    profile: docker
+    replicaSetControllerUsername: system:serviceaccount:kube-system:replicaset-controller
+
+namespace:
+  create: false
+  labels: {}
+
+# Opt-in claims keyed by name. Reference them through the existing claimName values.
+persistentVolumeClaims: {}

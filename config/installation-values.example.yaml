@@ -72,6 +72,11 @@ releases:
           profiles: [standard]
 
   docker:
+    # To use chart-managed guest admission, pin the controller image here and both
+    # profile images below to approved digests, then follow the Docker setup gate.
+    # docker:
+    #   admission:
+    #     enabled: true
     controller:
       profiles:
         docker:

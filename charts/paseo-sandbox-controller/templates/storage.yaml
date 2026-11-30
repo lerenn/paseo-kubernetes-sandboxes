@@ -1,0 +1,40 @@
+{{- if .Values.namespace.create }}
+{{- $labels := .Values.namespace.labels }}
+{{- if eq (get $labels "pod-security.kubernetes.io/enforce") "privileged" }}
+{{- fail "Manage the Docker guest Pod Security exception separately after verifying its Deny binding." }}
+{{- end }}
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ .Release.Namespace | quote }}
+  annotations:
+    helm.sh/resource-policy: keep
+  {{- with $labels }}
+  labels:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+{{- end }}
+{{- range $name, $claim := .Values.persistentVolumeClaims }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $name | quote }}
+  namespace: {{ $.Release.Namespace | quote }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes:
+    {{- required (printf "Set accessModes for claim %s." $name) $claim.accessModes | toYaml | nindent 4 }}
+  resources:
+    requests:
+      storage: {{ required (printf "Set size for claim %s." $name) $claim.size | quote }}
+  {{- if hasKey $claim "storageClassName" }}
+  storageClassName: {{ $claim.storageClassName | quote }}
+  {{- else if $claim.volumeName }}
+  {{- fail (printf "Set storageClassName explicitly to match the prebound PV for claim %s (use an empty string for a classless PV)." $name) }}
+  {{- end }}
+  {{- with $claim.volumeName }}
+  volumeName: {{ . | quote }}
+  {{- end }}
+{{- end }}

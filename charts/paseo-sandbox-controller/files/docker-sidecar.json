@@ -1,0 +1,15 @@
+{
+  "name": "docker",
+  "socket": { "name": "docker-socket", "mountPath": "/run/paseo-docker" },
+  "command": ["dockerd-entrypoint.sh"],
+  "socketFile": "docker.sock",
+  "arguments": ["dockerd", "--host=${HOST}", "--group=${GROUP}"],
+  "storageDriverArgument": "--storage-driver=",
+  "probeCommand": ["docker", "--host", "${HOST}", "version", "--format", "{{.Server.Version}}"],
+  "stateMounts": [
+    { "name": "docker-state", "mountPath": "/var/lib/docker", "subPath": "docker" },
+    { "name": "docker-state", "mountPath": "/var/lib/containerd", "subPath": "containerd" }
+  ],
+  "probePeriodSeconds": 5,
+  "probeTimeoutSeconds": 3
+}

@@ -1,4 +1,8 @@
+import { readFileSync } from "node:fs";
 import { profileRevision, sharedHomeVolume, volumeSubPath } from "./policy.mjs";
+
+const dockerShape = JSON.parse(readFileSync(new URL(
+  "../charts/paseo-sandbox-controller/files/docker-sidecar.json", import.meta.url), "utf8"));
 
 export const managedBy = "paseo-sandbox-controller";
 export const label = {
@@ -23,30 +27,29 @@ function restrictedContainer(container) {
 }
 
 function addDocker(docker, worktree, main, sidecars, volumes) {
-  const socket = { name: "docker-socket", mountPath: "/run/paseo-docker" };
-  const host = `unix://${socket.mountPath}/docker.sock`;
+  const { socket, stateMounts } = dockerShape;
+  const host = `unix://${socket.mountPath}/${dockerShape.socketFile}`;
+  const args = dockerShape.arguments.map((arg) => arg.replace("${HOST}", host).replace("${GROUP}", docker.socketGroup ?? 0));
+  if (docker.storageDriver) args.push(dockerShape.storageDriverArgument + docker.storageDriver);
   volumes.push(
     { name: socket.name, emptyDir: {} },
-    { name: "docker-state", emptyDir: docker.sizeLimit ? { sizeLimit: docker.sizeLimit } : {} },
+    { name: stateMounts[0].name, emptyDir: docker.sizeLimit ? { sizeLimit: docker.sizeLimit } : {} },
   );
   main.volumeMounts.push(socket);
   main.env = [...(main.env ?? []).filter(({ name }) => name !== "DOCKER_HOST"), { name: "DOCKER_HOST", value: host }];
   sidecars.push({
-    name: "docker",
+    name: dockerShape.name,
     image: docker.image,
-    command: ["dockerd-entrypoint.sh"],
-    args: ["dockerd", `--host=${host}`, `--group=${docker.socketGroup ?? 0}`,
-      ...(docker.storageDriver ? [`--storage-driver=${docker.storageDriver}`] : [])],
+    command: dockerShape.command,
+    args,
     securityContext: { privileged: true, runAsNonRoot: false, runAsUser: 0 },
     volumeMounts: [
-      worktree, socket,
-      { name: "docker-state", mountPath: "/var/lib/docker", subPath: "docker" },
-      { name: "docker-state", mountPath: "/var/lib/containerd", subPath: "containerd" },
+      worktree, socket, ...stateMounts,
     ],
     readinessProbe: {
-      exec: { command: ["docker", "--host", host, "version", "--format", "{{.Server.Version}}"] },
-      periodSeconds: 5,
-      timeoutSeconds: 3,
+      exec: { command: dockerShape.probeCommand.map((arg) => arg.replace("${HOST}", host)) },
+      periodSeconds: dockerShape.probePeriodSeconds,
+      timeoutSeconds: dockerShape.probeTimeoutSeconds,
     },
     ...(docker.resources && { resources: docker.resources }),
   });

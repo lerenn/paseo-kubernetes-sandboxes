@@ -94,6 +94,9 @@ function validateProfile(name, profile) {
   if (profile.label !== undefined && (typeof profile.label !== "string" || !profile.label.trim() || profile.label.length > 80)) {
     throw new Error("A profile label must contain 1 to 80 characters.");
   }
+  if (profile.appendPrivilegedSuffix !== undefined && typeof profile.appendPrivilegedSuffix !== "boolean") {
+    throw new Error("appendPrivilegedSuffix must be a boolean.");
+  }
   if (profile.idleMinutes !== undefined && !(Number.isSafeInteger(profile.idleMinutes) && profile.idleMinutes >= 0)) {
     throw new Error("idleMinutes must be a non-negative integer (0 disables the idle timeout).");
   }
@@ -142,7 +145,7 @@ function profileInfo(id, profile) {
   const label = profile.label?.trim() ?? (id === "standard" ? "Standard" : privileged ? "Docker" : id);
   return {
     id,
-    label: privileged ? `${label} (privileged)` : label,
+    label: privileged && profile.appendPrivilegedSuffix !== false ? `${label} (privileged)` : label,
     privileged,
     ...(profile.trustedSharedProjects && profile.warmPoolCount > 0 && { trustedSharedProjects: true }),
     resources: [
