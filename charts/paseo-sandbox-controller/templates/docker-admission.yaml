@@ -222,12 +222,12 @@ spec:
             {{- if $relay }}
             (c.name == {{ $relayShape.name | toJson }} &&
               c.image == {{ $controllerImage | toJson }} &&
-              c.command == {{ $relayShape.command | toJson }} &&
+              has(c.command) && c.command == {{ $relayShape.command | toJson }} &&
               !has(c.args) && !has(c.envFrom) && !has(c.lifecycle) && !has(c.workingDir) &&
               !has(c.ports) && !has(c.startupProbe) && !has(c.livenessProbe) &&
               (!has(c.stdin) || !c.stdin) && (!has(c.stdinOnce) || !c.stdinOnce) && (!has(c.tty) || !c.tty) &&
               has(c.env) && size(c.env) == 1 && c.env[0].name == 'MCP_RELAY_UPSTREAM' &&
-              c.env[0].value == {{ $relay.upstreamURL | toJson }} && !has(c.env[0].valueFrom) &&
+              has(c.env[0].value) && c.env[0].value == {{ $relay.upstreamURL | toJson }} && !has(c.env[0].valueFrom) &&
               has(c.securityContext) && has(c.securityContext.runAsNonRoot) && c.securityContext.runAsNonRoot &&
               has(c.securityContext.runAsUser) && c.securityContext.runAsUser == 1000 &&
               has(c.securityContext.readOnlyRootFilesystem) && c.securityContext.readOnlyRootFilesystem &&
@@ -238,11 +238,11 @@ spec:
               has(c.securityContext.seccompProfile) && c.securityContext.seccompProfile.type == 'RuntimeDefault' &&
               has(c.volumeMounts) && size(c.volumeMounts) == 1 &&
               c.volumeMounts.all(m, m.name == {{ $relayShape.name | toJson }} &&
-                m.mountPath == {{ $relayShape.caPath | toJson }} && m.readOnly &&
+                m.mountPath == {{ $relayShape.caPath | toJson }} && has(m.readOnly) && m.readOnly &&
                 !has(m.subPath) && !has(m.subPathExpr) && !has(m.recursiveReadOnly) &&
                 (!has(m.mountPropagation) || m.mountPropagation == 'None')) &&
               has(c.readinessProbe) && has(c.readinessProbe.exec) &&
-              c.readinessProbe.exec.command == {{ append $relayShape.command "--probe" | toJson }} &&
+              has(c.readinessProbe.exec.command) && c.readinessProbe.exec.command == {{ append $relayShape.command "--probe" | toJson }} &&
               c.readinessProbe.periodSeconds == {{ $relayShape.probePeriodSeconds }} &&
               c.readinessProbe.timeoutSeconds == {{ $relayShape.probeTimeoutSeconds }}) ||
             (c.name != {{ $relayShape.name | toJson }} &&

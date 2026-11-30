@@ -252,7 +252,7 @@ Create `gateway-auth-header.txt` with mode 0600 and the line `Authorization: Bea
 ### Paseo MCP tools in sandboxes
 
 On each Standard or Docker backend that should reach its Paseo daemon, configure a private
-HTTPS route to the daemon's agent MCP endpoint. The HTTPS hostname must match the certificate
+HTTPS route to the password-protected daemon's agent MCP endpoint. The HTTPS hostname must match the certificate
 and the frontend must forward `/mcp/agents`, the query string and the Authorization header
 to Paseo. If the frontend preserves its public-facing Host header, allow that hostname in
 Paseo's HTTP host configuration. Limit network access to the intended daemon and private frontend.
