@@ -4,7 +4,7 @@ import { posix } from "node:path";
 const identifier = /^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$/;
 const digest = (value) => createHash("sha256").update(value).digest();
 
-function absolutePath(value) {
+export function absolutePath(value) {
   return typeof value === "string" && value.length <= 4096 && value.startsWith("/") &&
     !value.includes("\0") && value === posix.normalize(value) && !value.endsWith("/");
 }
@@ -28,7 +28,7 @@ const home = "/home/paseo";
 const harnessRoots = [".claude", ".codex"];
 export const sharedHomeVolume = "shared-home";
 
-function validateVolume(volume) {
+export function validateVolume(volume) {
   if (!volume || !identifier.test(volume.claimName ?? "") || !absolutePath(volume.basePath)) {
     throw new Error("A volume requires a claim name and an absolute base path below /.");
   }
@@ -116,6 +116,12 @@ function validateProfile(name, profile) {
       throw new Error("Only the controller-managed Docker sidecar can run with elevated privileges.");
     }
   }
+  if (profile.trustedSharedProjects && (docker?.enabled ||
+      (profile.warmPoolCount !== undefined && (!Number.isSafeInteger(profile.warmPoolCount) || profile.warmPoolCount < 0)) ||
+      !absolutePath(profile.trustedSharedProjects.daemonHome) ||
+      !Array.isArray(profile.trustedSharedProjects.projects))) {
+    throw new Error("Trusted shared projects require a Standard profile, nonnegative warmPoolCount and explicit project mappings.");
+  }
   validateVolume(profile.worktree);
   if (profile.repository) validateVolume(profile.repository);
   if (profile.sharedHome !== undefined) validateSharedHome(profile);
@@ -138,6 +144,7 @@ function profileInfo(id, profile) {
     id,
     label: privileged ? `${label} (privileged)` : label,
     privileged,
+    ...(profile.trustedSharedProjects && profile.warmPoolCount > 0 && { trustedSharedProjects: true }),
     resources: [
       containerResources("main", "main", profile.container?.resources),
       ...(profile.sidecars ?? []).map(({ name, resources }) => containerResources("sidecar", name, resources)),

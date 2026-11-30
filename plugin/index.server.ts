@@ -7,6 +7,7 @@ import { wrapFor, type LaunchInput } from "./server/hooks.js";
 
 import { executionChoice, executionKey, executionProfiles, withWorkspaceExecution } from "./shared/execution.js";
 import type { PaseoApi } from "@getpaseo/client";
+import { createWarmPoolPublisher } from "./server/warm-pool.js";
 import { checkRoutingChange } from "./server/routing.js";
 
 function state(sandbox: SandboxStatus): SandboxState {
@@ -23,6 +24,8 @@ export default function contribute(server: PluginServerContext) {
     if (result.status !== "ready") throw new Error("Kubernetes Sandbox settings are invalid. Open Kubernetes Sandbox to fix them.");
     return result.values;
   }
+  const warmPool = createWarmPoolPublisher(configuration);
+  warmPool.start();
   // Hold launches until the settings write changes the revision or the client disappears.
   let save: { revision: string; expires: number } | undefined;
   let routingOperations = 0;
@@ -34,14 +37,17 @@ export default function contribute(server: PluginServerContext) {
         throw new Error("Kubernetes Sandbox routing is being saved. Retry the launch.");
       }
       const config = await configuration();
+      const poolRevision: NonNullable<Parameters<typeof wrapFor>[0]["poolRevision"]> =
+        (connection, profile, timeoutMs, { root, gitDir }) =>
+          warmPool.forLaunch(connection, profile, timeoutMs, paseo, root, gitDir);
       const id = input.workspaceId;
       if (config.workspaces.some((workspace) => workspace.id === id) || config.localWorkspaces.includes(id)) {
-        return await wrapFor({ configuration: async () => config }, input);
+        return await wrapFor({ configuration: async () => config, poolRevision }, input);
       }
       const workspace = await paseo.workspaces.ref(id).refresh();
       if (!workspace) throw new Error("Kubernetes Sandbox could not read the workspace execution route.");
       const effective = withWorkspaceExecution(config, [workspace]);
-      return await wrapFor({ configuration: async () => effective }, input);
+      return await wrapFor({ configuration: async () => effective, poolRevision }, input);
     } finally {
       routingOperations--;
     }
@@ -190,6 +196,7 @@ export default function contribute(server: PluginServerContext) {
     }),
   ];
   return () => {
+    warmPool.stop();
     for (const remove of removers) remove();
   };
 }
