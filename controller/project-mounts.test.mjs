@@ -32,3 +32,22 @@ test("trusted mounts reject unmappable paths, home aliases and Docker", () => {
   }, [{ root: "/srv/auth.json" }]), /overlap selected provider files/);
   assert.throws(() => trustedProjectMounts({ ...profile, docker: { enabled: true } }, []), /Standard/);
 });
+
+test("accepts individually mounted projects under a dedicated source directory in daemon home", () => {
+  const hostProfile = {
+    ...profile,
+    trustedSharedProjects: {
+      daemonHome: "/home/paseo",
+      projects: [{ claimName: "home", basePath: "/home/paseo/src", subPath: "src" }],
+    },
+  };
+  assert.deepEqual(trustedProjectMounts(hostProfile, [{ root: "/home/paseo/src/repo" }]).at(-1), {
+    claimName: "home", mountPath: "/home/paseo/src/repo", subPath: "src/repo",
+  });
+  for (const path of ["/home/paseo/.ssh", "/home/paseo/.paseo", "/home/paseo"]) {
+    assert.throws(() => trustedProjectMounts({
+      ...hostProfile,
+      trustedSharedProjects: { daemonHome: "/home/paseo", projects: [{ claimName: "home", basePath: path, subPath: "src" }] },
+    }, [{ root: path + "/repo" }]));
+  }
+});

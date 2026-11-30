@@ -13,9 +13,15 @@ export function trustedProjectMounts(profile, inventory) {
   const mounts = [];
   const add = (mapping, mountPath, subPath) => {
     const { claimName } = mapping;
-    if (!absolutePath(mountPath) || daemonHome === mountPath || daemonHome.startsWith(mountPath + "/") ||
-        (mountPath.startsWith(daemonHome + "/") && mapping !== profile.worktree)) {
+    if (!absolutePath(mountPath) || daemonHome === mountPath || daemonHome.startsWith(mountPath + "/")) {
       throw new Error("Trusted project mounts must keep the daemon home outside project mappings.");
+    }
+    if (mountPath.startsWith(daemonHome + "/") && mapping !== profile.worktree) {
+      const projectBase = mapping.basePath.slice(daemonHome.length + 1);
+      if (!mapping.basePath.startsWith(daemonHome + "/") || projectBase.startsWith(".") ||
+          (profile.sharedHome?.claimName === claimName && mapping.subPath.startsWith("."))) {
+        throw new Error("Projects inside daemon home require a dedicated non-hidden project base and backing subdirectory.");
+      }
     }
     if (profile.container?.volumeMounts?.some((entry) => pathsOverlap(entry.mountPath, mountPath)) ||
         profile.podSpec?.volumes?.some((volume) => volume.persistentVolumeClaim?.claimName === claimName)) {
