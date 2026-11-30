@@ -3,6 +3,8 @@ import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { SandboxScreen } from "./client/screen.js";
 import { ExecutionField } from "./client/execution.js";
 
+import { kubernetesIcon, SandboxWorkspaceBadge } from "./client/workspace-badge.js";
+
 function Sidebar(props: PluginSidebarItemProps) {
   return (
     <SidebarRow
@@ -18,7 +20,11 @@ export default function contribute(client: PluginClientContext) {
   const execution = client.addNewWorkspaceItem({ id: "execution", Component: ExecutionField });
   const screen = client.addScreen({ id: "sandbox", title: "Kubernetes Sandbox", Component: SandboxScreen });
   const sidebar = client.addSidebarHeaderItem({ id: "sandbox", title: "Kubernetes Sandbox", Component: Sidebar });
+  const badge = client.addWorkspaceRowBadgeItem({
+    id: "sandbox-profile", title: "Kubernetes profile", icon: kubernetesIcon, Component: SandboxWorkspaceBadge,
+  });
   return () => {
+    badge();
     execution();
     sidebar();
     screen();
