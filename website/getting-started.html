@@ -16,7 +16,7 @@
   <section aria-labelledby="admin-setup">
     <h2 id="admin-setup">Admin setup</h2>
     <ol>
-      <li>Set up the Gateway and Standard controller from one shared Helm values file. Add a separate Docker controller in an approved namespace if you offer Docker. Prepare shared workspace storage and a persistent volume for Gateway routing.</li>
+      <li>Set Gateway options at the root of the shared Helm values file and add one entry per backend under <code>controllers</code>. Each backend has its own namespace and one execution profile. Use a separate approved namespace for Docker. Prepare shared workspace storage and a persistent volume for Gateway routing.</li>
       <li>Use cert-manager for private controller and Gateway client TLS. Provide the Gateway serving certificate and expose its HTTPS endpoint on a route that carries bidirectional HTTP/2.</li>
       <li>Give each Paseo daemon one Gateway token and grant Standard and, where appropriate, Docker. Share the HTTPS URL, daemon-local token file path and private Gateway CA path if needed.</li>
     </ol>
@@ -26,7 +26,7 @@
     <h2 id="user-setup">User setup</h2>
     <ol>
       <li>If needed, install the plugin on the daemon running Paseo 0.18.0 or later and Node.js 22 or later.
-        <pre><code>paseo plugin install git:lerenn/paseo-kubernetes-sandboxes:plugin --ref v0.6.12</code></pre>
+        <pre><code>paseo plugin install git:lerenn/paseo-kubernetes-sandboxes:plugin --ref v0.6.13</code></pre>
       </li>
       <li>In <strong>Kubernetes Sandbox → Gateway</strong>, enter the URL, token file path and optional CA file path provided by your administrator. Select <strong>Check connection</strong>, then <strong>Save Gateway</strong>.</li>
       <li>In <strong>New workspace</strong>, choose a host and open <strong>Execution</strong>. Choose <strong>Local</strong> to run on that host when its policy permits, or choose an authorized profile such as <strong>Standard</strong> or <strong>Docker</strong>. Sandbox options show the cluster name when the Gateway administrator configures one. The workspace uses the selected profile for setup, agents and terminals in one pod.</li>

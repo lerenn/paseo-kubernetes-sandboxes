@@ -1,102 +1,112 @@
-# Pass this single file through scripts/helm-installation to select each release.
-shared:
-  internalTLS:
-    issuerName: paseo-sandbox-internal
+# Shared installation values. The root configures the Gateway release.
+# Each controllers entry configures a separate backend release and execution profile.
+# Select a release with scripts/helm-installation VALUES.yaml gateway|CONTROLLER_ID.
+namespace:
+  name: paseo-sandboxes
+  # Set true only when this release should own the Namespace.
+  create: false
+  labels: {}
+tlsSecretName: gateway-tls
+clientIdentity: sandbox-gateway.paseo-sandboxes.svc
+stateClaimName: gateway-state
+internalTLS:
+  issuerName: paseo-sandbox-internal
+  # Bootstrap options apply to the Gateway release only.
+  bootstrap: true
+  clusterResourceNamespace: cert-manager
+principals:
+  paseo-daemon:
+    tokenSha256: "REPLACE_WITH_GATEWAY_TOKEN_SHA256"
+    profiles: [standard, docker]
+    backendPrincipals:
+      standard: paseo-daemon
+      docker: paseo-daemon
 
-releases:
-  gateway:
-    internalTLS:
-      bootstrap: true
-    gateway:
-      tlsSecretName: gateway-tls
-      clientIdentity: sandbox-gateway.paseo.svc
-      stateClaimName: gateway-state
-      backends:
-        standard-controller:
-          url: https://standard-sandbox-controller.standard.svc
-          # clusterDisplayName: Standard cluster display name
-        docker-controller:
-          url: https://docker-sandbox-controller.docker.svc
-          # clusterDisplayName: Docker cluster display name
-      profiles:
-        standard:
-          backend: standard-controller
-          profile: standard
-          privileged: false
-        docker:
-          backend: docker-controller
-          profile: docker
-          privileged: true
-      principals:
-        paseo-daemon:
-          tokenSha256: "REPLACE_WITH_GATEWAY_TOKEN_SHA256"
-          profiles: [standard, docker]
-          backendPrincipals:
-            standard-controller: paseo-daemon
-            docker-controller: paseo-daemon
-
+controllers:
   standard:
-    controller:
-      profiles:
-        standard:
-          image: ghcr.io/your-org/paseo-sandbox:stable
-          worktree:
-            claimName: paseo-worktrees
-            basePath: /srv/paseo/worktrees
-          repository:
-            claimName: paseo-repositories
-            basePath: /srv/paseo/repos
-          idleMinutes: 120
-          # Optional standby replicas. Omit or use 0 to disable. Default behavior is image warming.
-          # To opt into claimable Standard pods, use a positive count, set worktree.subPath,
-          # and configure trustedSharedProjects and the daemon's matching inventory publisher.
-          # trustedSharedProjects:
-          #   daemonHome: /home/paseo
-          #   projects:
-          #     - claimName: paseo-projects
-          #       basePath: /srv/paseo/projects
-          #       subPath: projects
-          warmPoolCount: 0
-          container:
-            resources:
-              requests:
-                cpu: 250m
-                memory: 256Mi
-              limits:
-                cpu: "2"
-                memory: 2Gi
+    namespace:
+      name: standard
+      create: false
+      labels: {}
+    # url: https://standard-sandbox-controller.standard.svc
+    # clusterDisplayName: Standard cluster display name
+    # Main workspace container image. deploymentImage overrides the controller binary image.
+    image: ghcr.io/your-org/paseo-sandbox:stable
+    profile:
+      id: standard
+      worktree:
+        claimName: paseo-worktrees
+        basePath: /srv/paseo/worktrees
+      repository:
+        claimName: paseo-repositories
+        basePath: /srv/paseo/repos
+      idleMinutes: 120
+      # Optional standby replicas. Omit or use 0 to disable. Default behavior is image warming.
+      # To opt into claimable Standard pods, use a positive count, set worktree.subPath,
+      # and configure trustedSharedProjects and the daemon's matching inventory publisher.
+      # trustedSharedProjects:
+      #   daemonHome: /home/paseo
+      #   projects:
+      #     - claimName: paseo-projects
+      #       basePath: /srv/paseo/projects
+      #       subPath: projects
+      warmPoolCount: 0
+      container:
+        # Requests and limits for each workspace's main container.
+        resources:
+          requests:
+            cpu: 250m
+            memory: 256Mi
+          limits:
+            cpu: "2"
+            memory: 2Gi
 
-      principals:
-        paseo-daemon:
-          gatewayIdentity: sandbox-gateway.paseo.svc
-          profiles: [standard]
+    principals:
+      paseo-daemon:
+        gatewayIdentity: sandbox-gateway.paseo-sandboxes.svc
+        profiles: [standard]
 
   docker:
-    # To use chart-managed guest admission, pin the controller image here and both
-    # profile images below to approved digests, then follow the Docker setup gate.
-    # docker:
-    #   admission:
-    #     enabled: true
-    controller:
-      profiles:
-        docker:
-          image: ghcr.io/your-org/paseo-sandbox-with-docker-cli:stable
-          worktree:
-            claimName: paseo-worktrees
-            basePath: /srv/paseo/worktrees
-          repository:
-            claimName: paseo-repositories
-            basePath: /srv/paseo/repos
-          docker:
-            enabled: true
-            image: docker:28.5.2-dind
-            sizeLimit: 20Gi
-            socketGroup: 1000
-          podSpec:
-            securityContext:
-              supplementalGroups: [1000]
+    namespace:
+      name: docker
+      create: false
+      labels: {}
+    # url: https://docker-sandbox-controller.docker.svc
+    # clusterDisplayName: Docker cluster display name
+    # For guest admission, pin deploymentImage, image and profile.docker.image to approved digests.
+    image: ghcr.io/your-org/paseo-sandbox-with-docker-cli:stable
+    profile:
+      id: docker
+      # admission:
+      #   enabled: true
+      worktree:
+        claimName: paseo-worktrees
+        basePath: /srv/paseo/worktrees
+      repository:
+        claimName: paseo-repositories
+        basePath: /srv/paseo/repos
+      docker:
+        enabled: true
+        image: docker:28.5.2-dind
+        sizeLimit: 20Gi
+        socketGroup: 1000
+        resources:
+          requests:
+            cpu: 500m
+            memory: 512Mi
+      container:
+        resources:
+          requests:
+            cpu: 500m
+            memory: 512Mi
+          limits:
+            cpu: "4"
+            memory: 4Gi
+      podSpec:
+        securityContext:
+          supplementalGroups: [1000]
 
-      principals:
-        paseo-daemon:
-          gatewayIdentity: sandbox-gateway.paseo.svc
-          profiles: [docker]
+    principals:
+      paseo-daemon:
+        gatewayIdentity: sandbox-gateway.paseo-sandboxes.svc
+        profiles: [docker]

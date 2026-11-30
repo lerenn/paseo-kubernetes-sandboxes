@@ -3,7 +3,7 @@ import { relayShape } from "./mcp-relay.mjs";
 import { profileRevision, sharedHomeVolume, volumeSubPath } from "./policy.mjs";
 
 const dockerShape = JSON.parse(readFileSync(new URL(
-  "../charts/paseo-sandbox-controller/files/docker-sidecar.json", import.meta.url), "utf8"));
+  "../charts/paseo-sandboxes/files/docker-sidecar.json", import.meta.url), "utf8"));
 
 export const managedBy = "paseo-sandbox-controller";
 export const label = {

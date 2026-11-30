@@ -1,18 +1,29 @@
-{{- if hasKey .Values "releases" }}
+{{- if or (hasKey .Values "releases") (hasKey .Values "controllers") }}
 {{- fail "Select one release from the shared installation values with scripts/helm-installation before invoking Helm." }}
 {{- end }}
-{{- if not (has .Values.installation.role (list "gateway" "backend")) }}
+{{- if not (has (include "sandbox.installationRole" .) (list "gateway" "backend")) }}
 {{- fail "installation.role must be gateway or backend. Each installation requires a Gateway release." }}
 {{- end }}
-{{- if or (hasKey .Values.gateway "enabled") (hasKey .Values.controller "enabled") }}
+{{- if or (hasKey .Values.gateway "enabled") (hasKey (default dict .Values.controller) "enabled") }}
 {{- fail "Replace legacy gateway.enabled and controller.enabled with installation.role." }}
 {{- end }}
-{{- if .Values.internalTLS.bootstrap }}
-{{- if ne .Values.installation.role "gateway" }}
+{{- if and (eq (include "sandbox.installationRole" .) "gateway") (kindIs "map" .Values.docker) (kindIs "map" .Values.docker.admission) .Values.docker.admission.enabled }}
+{{- fail "An enabled legacy docker.admission guard must be installed by its backend release." }}
+{{- end }}
+{{- $internalTLS := .Values.internalTLS }}
+{{- $bootstrap := deepCopy (default dict .Values.gateway.internalTLS) }}
+{{- /* Chart defaults fill gateway.internalTLS even when upgrading old values. */}}
+{{- range $key := list "bootstrap" "clusterResourceNamespace" }}
+{{- if hasKey $internalTLS $key }}
+{{- $_ := set $bootstrap $key (get $internalTLS $key) }}
+{{- end }}
+{{- end }}
+{{- if $bootstrap.bootstrap }}
+{{- if ne (include "sandbox.installationRole" .) "gateway" }}
 {{- fail "Bootstrap internal TLS from the Gateway release only." }}
 {{- end }}
 {{- $issuer := required "Set internalTLS.issuerName to bootstrap internal TLS." .Values.internalTLS.issuerName }}
-{{- $ns := .Values.internalTLS.clusterResourceNamespace }}
+{{- $ns := required "Set gateway.internalTLS.clusterResourceNamespace for the bootstrapped issuer." $bootstrap.clusterResourceNamespace }}
 apiVersion: cert-manager.io/v1
 kind: Issuer
 metadata:

@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-chart=charts/paseo-sandbox-controller
+chart=charts/paseo-sandboxes
 values=$1
 dir=$(mktemp -d)
 trap 'rm -rf -- "$dir"' EXIT
 render() {
-  helm template standard "$chart" -f "$values" "$@"
+  helm template standard "$chart" -n standard -f "$values" "$@"
 }
 
-yq 'del(.controller.profiles.standard.warmPoolCount)' "$values" > "$dir/omitted-values"
-helm template standard "$chart" -f "$dir/omitted-values" > "$dir/default"
-render --is-upgrade --set controller.profiles.standard.warmPoolCount=2 > "$dir/upgrade"
-render --is-upgrade --set controller.profiles.standard.warmPoolCount=0 > "$dir/disabled"
-render --set-json 'controller.profiles.standard.warmPoolCount=1' \
-  --set-json 'controller.profiles.standard.podSpec={"nodeSelector":{"pool":"standard"},"tolerations":[{"key":"team"}],"runtimeClassName":"sandbox","serviceAccountName":"workspace","volumes":[{"name":"credentials","secret":{"secretName":"workspace"}}],"imagePullSecrets":[{"name":"registry"}]}' \
-  --set-json 'controller.profiles.standard.container.envFrom=[{"secretRef":{"name":"workspace"}}]' > "$dir/isolation"
+yq 'del(.controller.profile.warmPoolCount)' "$values" > "$dir/omitted-values"
+helm template standard "$chart" -n standard -f "$dir/omitted-values" > "$dir/default"
+render --is-upgrade --set controller.profile.warmPoolCount=2 > "$dir/upgrade"
+render --is-upgrade --set controller.profile.warmPoolCount=0 > "$dir/disabled"
+render --set-json 'controller.profile.warmPoolCount=1' \
+  --set-json 'controller.profile.podSpec={"nodeSelector":{"pool":"standard"},"tolerations":[{"key":"team"}],"runtimeClassName":"sandbox","serviceAccountName":"workspace","volumes":[{"name":"credentials","secret":{"secretName":"workspace"}}],"imagePullSecrets":[{"name":"registry"}]}' \
+  --set-json 'controller.profile.container.envFrom=[{"secretRef":{"name":"workspace"}}]' > "$dir/isolation"
 
 warm='select(.kind == "Deployment" and .metadata.annotations."paseo.dev/profile" == "standard")'
 test -z "$(yq "$warm" "$dir/default")"
@@ -48,7 +48,7 @@ docker='select(.kind == "Deployment" and .metadata.annotations."paseo.dev/profil
 scripts/helm-installation config/installation-values.example.yaml docker template docker "$chart" > "$dir/docker-default"
 test -z "$(yq "$docker" "$dir/docker-default")"
 scripts/helm-installation config/installation-values.example.yaml docker template docker "$chart" \
-  --set controller.profiles.docker.warmPoolCount=1 > "$dir/docker-opt-in"
+  --set controller.profile.warmPoolCount=1 > "$dir/docker-opt-in"
 yq "$docker | .spec.template.spec" "$dir/docker-opt-in" > "$dir/docker-pod"
 yq -e '
   (.containers | length) == 1 and
@@ -57,16 +57,16 @@ yq -e '
 ' "$dir/docker-pod" > /dev/null
 
 for invalid in -1 1.5 2147483648 true null '"1"'; do
-  if render --set-json "controller.profiles.standard.warmPoolCount=$invalid" > "$dir/invalid" 2>&1; then
+  if render --set-json "controller.profile.warmPoolCount=$invalid" > "$dir/invalid" 2>&1; then
     echo "Unexpectedly accepted warmPoolCount=$invalid" >&2
     exit 1
   fi
   grep -Fq 'warmPoolCount must be an integer' "$dir/invalid"
 done
 
-render --set controller.profiles.standard.warmPoolCount=1 \
-  --set controller.profiles.standard.worktree.subPath=worktrees \
-  --set-json 'controller.profiles.standard.trustedSharedProjects={"daemonHome":"/home/paseo","projects":[{"claimName":"project-data","basePath":"/srv/projects","subPath":"projects"}]}' > "$dir/trusted"
+render --set controller.profile.warmPoolCount=1 \
+  --set controller.profile.worktree.subPath=worktrees \
+  --set-json 'controller.profile.trustedSharedProjects={"daemonHome":"/home/paseo","projects":[{"claimName":"project-data","basePath":"/srv/projects","subPath":"projects"}]}' > "$dir/trusted"
 test -z "$(yq "$warm" "$dir/trusted")"
 yq -r 'select(.kind == "ConfigMap").data."config.json"' "$dir/trusted" |
   yq -e '.profiles.standard.warmPoolCount == 1 and .profiles.standard.trustedSharedProjects.projects[0].claimName == "project-data"' - > /dev/null

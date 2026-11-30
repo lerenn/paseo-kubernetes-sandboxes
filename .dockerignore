@@ -5,6 +5,7 @@
 !controller/package-lock.json
 !controller/*.mjs
 !charts/
-!charts/paseo-sandbox-controller/
-!charts/paseo-sandbox-controller/files/
-!charts/paseo-sandbox-controller/files/docker-sidecar.json
+!charts/paseo-sandboxes/
+!charts/paseo-sandboxes/files/
+!charts/paseo-sandboxes/files/docker-sidecar.json
+!charts/paseo-sandboxes/files/mcp-relay.json

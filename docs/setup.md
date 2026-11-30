@@ -2,7 +2,7 @@
 
 ## Administrator setup
 
-Use Kubernetes 1.34 or later. A complete Helm installation requires one Gateway release and a Standard backend release. Deploy Docker as a separate backend release in a namespace approved for its privileged sidecar. Each backend controller manages its own pods through namespace-scoped RBAC. Expose the Gateway to Paseo over private HTTPS with bidirectional HTTP/2.
+Use Kubernetes 1.34 or later. A complete Helm installation requires one Gateway release and a Standard backend release. Deploy Docker as a separate backend release in a namespace approved for its privileged sidecar. Each backend release serves one execution profile and manages its own pods through namespace-scoped RBAC. Expose the Gateway to Paseo over private HTTPS with bidirectional HTTP/2.
 
 ### Prepare shared storage and a profile
 
@@ -10,11 +10,11 @@ The daemon and the sandbox pods need concurrent access to the same files. Use a 
 
 For a PVC mounted on the daemon at `/srv/paseo/worktrees`, a worktree at `/srv/paseo/worktrees/feature` is mounted in the pod at that same absolute path from the PVC subdirectory `feature`. Use a mapping's `subPath` when the daemon's base directory corresponds to a subdirectory of the claim. Paths must sit below the configured base directory.
 
-Linked Git worktrees also need a `repository` mapping. The controller mounts the common Git directory at its original absolute path so the worktree's `.git` pointer resolves. The repository mapping may use the same PVC with a different base or subdirectory. Use an image containing a POSIX shell, `env`, Git, and the tools your agents require. Provide image pull secrets, resources, sidecars and pod placement through the profile where needed. Name the default profile `standard` so Paseo can preselect it when authorized. Standard containers run with privilege escalation disabled, all capabilities dropped and the runtime default seccomp profile. Sandbox pods do not mount a ServiceAccount token.
+Linked Git worktrees also need a `repository` mapping. The controller mounts the common Git directory at its original absolute path so the worktree's `.git` pointer resolves. The repository mapping may use the same PVC with a different base or subdirectory. Use an image containing a POSIX shell, `env`, Git, and the tools your agents require. Provide image pull secrets, resources, sidecars and pod placement through the profile where needed. Use the public alias `standard` so Paseo can preselect it when authorized. Standard containers run with privilege escalation disabled, all capabilities dropped and the runtime default seccomp profile. Sandbox pods do not mount a ServiceAccount token.
 
 Set CPU, memory and ephemeral-storage requests and limits in `container.resources` for the main container, `sidecars[].resources` for ordinary sidecars, `docker.resources` for the managed Docker sidecar, and `podSpec.initContainers[].resources` for init containers. The Profiles table lists these administrator-configured values per container starting with controller and plugin v0.5.6. **Unset** means the field is omitted from the container configuration. Kubernetes admission can supply defaults. **Unavailable from controller** means the controller did not return resource metadata.
 
-Set `controller.profiles.<profile>.warmPoolCount` to the number of standby replicas for that backend profile. Omit it or set it to `0` to disable warming. Helm manages a separate Deployment that pulls only the profile's main image. Starting with chart v0.6.7, the Deployment and its standby pods use the `sbx-warm-` prefix. The pods carry the `app.kubernetes.io/component=image-warmer` label and belong to the Deployment through its ReplicaSet. During an upgrade, prune the previous standby Deployment if your GitOps configuration leaves it in place. Standby pods use a non-root shell and carry no workspace volumes, workload credentials, init containers or sidecars. Kubernetes can use the profile's image pull secret references to fetch a private image. Warming a Docker profile only pulls its main image and leaves the Docker daemon off.
+Set `controller.profile.warmPoolCount` to the number of standby replicas for that backend profile. Omit it or set it to `0` to disable warming. Helm manages a separate Deployment that pulls only the profile's main image. Starting with chart v0.6.7, the Deployment and its standby pods use the `sbx-warm-` prefix. The pods carry the `app.kubernetes.io/component=image-warmer` label and belong to the Deployment through its ReplicaSet. During an upgrade, prune the previous standby Deployment if your GitOps configuration leaves it in place. Standby pods use a non-root shell and carry no workspace volumes, workload credentials, init containers or sidecars. Kubernetes can use the profile's image pull secret references to fetch a private image. Warming a Docker profile only pulls its main image and leaves the Docker daemon off.
 
 The standby Deployment uses the profile's node placement settings and runtime class. Review placement rules that depend on pod labels, and ensure namespace admission and quotas allow these pods. Each workspace still gets a fresh pod with its exact worktree `subPath`. The scheduler places it normally. When a node already has the image and uses `IfNotPresent`, the kubelet reports that the image is already present on the machine. A workspace can land on a different node, and the cache and registry remain subject to the image pull policy. Scheduling, volume mounts, image checks, sidecar readiness and startup can still add latency. Changing the count updates only the standby Deployment and leaves the controller's workspace profile configuration intact.
 
@@ -48,7 +48,7 @@ Treat each profile's storage roots as authorization boundaries. A token holder m
 
 ### Optional shared daemon home
 
-The daemon can mount a ReadWriteMany NFS claim at `/home/paseo`. Workspace pods can use individual provider files from the same export. Enable this per authorized backend profile under `controller.profiles.<id>`, in both Standard and Docker releases where needed. The workspace image must run the harness as a user with `HOME=/home/paseo` and matching UID/GID access. The claim must exist in each backend namespace that references it.
+The daemon can mount a ReadWriteMany NFS claim at `/home/paseo`. Workspace pods can use individual provider files from the same export. Enable this per authorized backend profile under `controller.profile`, in both Standard and Docker releases where needed. The workspace image must run the harness as a user with `HOME=/home/paseo` and matching UID/GID access. The claim must exist in each backend namespace that references it.
 
 ```yaml
 worktree:
@@ -107,17 +107,20 @@ The sidecar runs privileged and shares the workspace's exact worktree mount path
 
 Docker requires a cluster and namespace that allow privileged containers. Give access only to trusted daemons and workspaces. A privileged sidecar has broad node access. Docker images, containers and volumes in this sandbox are discarded when the sandbox pod is deleted.
 
-Use a dedicated Docker backend and namespace with separate storage and profile grants. Keep ordinary namespaces on their existing Pod Security settings. On Kubernetes 1.34 or newer, enable the chart's validating policy for the dedicated guest namespace. In a shared installation values file, put these settings under `releases.docker`.
+Use a dedicated Docker backend and namespace with separate storage and profile grants. Keep ordinary namespaces on their existing Pod Security settings. On Kubernetes 1.34 or newer, enable the chart's validating policy for the dedicated guest namespace. Admission is off by default. The following snippet uses per-release Helm values. In the shared file, put `admission` under `controllers.docker.profile`.
 
 ```yaml
-docker:
-  admission:
-    enabled: true
-    profile: docker
-    replicaSetControllerUsername: system:serviceaccount:kube-system:replicaset-controller
+controller:
+  profile:
+    id: docker
+    admission:
+      enabled: true
+      replicaSetControllerUsername: system:serviceaccount:kube-system:replicaset-controller
 ```
 
-Set `image` for the controller, `controller.profiles.docker.image` for the workspace, and `controller.profiles.docker.docker.image` for the sidecar to approved digest references. Configure a single Docker profile, with `warmPoolCount: 0`, the default workspace ServiceAccount, and controller-managed volumes. Use workspace path components that start with an ASCII letter, digit, underscore or hyphen and contain only those characters and dots. The policy uses the resolved claim and path mappings, provider mounts and Docker parameters from that release. The namespace-scoped Deny binding denies other Pods there. Confirm the ReplicaSet controller's API user with the cluster operator if your distribution uses a different identity.
+Set `image` for the controller, `controller.image` for the workspace, and `controller.profile.docker.image` for the sidecar to approved digest references. Configure a single Docker profile, with `warmPoolCount: 0`, the default workspace ServiceAccount, and controller-managed volumes. Use workspace path components that start with an ASCII letter, digit, underscore or hyphen and contain only those characters and dots. The policy uses the resolved claim and path mappings, provider mounts and Docker parameters from that release. The namespace-scoped Deny binding denies other Pods there. The example shows the default ReplicaSet controller username. If your distribution uses a different API identity, confirm it with the cluster operator and set `replicaSetControllerUsername` explicitly.
+
+The chart carries forward a legacy root `docker.admission` guard when its selector matches the sole profile ID. When rewriting the values, copy the guard settings to `controller.profile.admission` and remove the legacy block and its `profile` selector. Check that the same policy and Deny binding render before upgrading.
 
 For a new guest, install in a namespace that still enforces ordinary Pod Security. Allow the policy and Deny binding to take effect, then verify that an unapproved Pod is rejected by that binding and the controller Pod is accepted. Only then may the cluster operator set the dedicated guest namespace's privileged enforcement label. Run the full launch preflight below before granting Docker access. Restrict workload and exec permissions in the guest namespace to the controller and trusted operators.
 
@@ -127,7 +130,7 @@ For vCluster deployments the host operator owns admission for translated Pods an
 
 ### Namespace and claim provisioning
 
-The chart uses the release namespace and its existing claims by default. Set `namespace.create: true` and `namespace.labels` to manage a new namespace. Use a single release to own it and leave this option disabled for existing namespaces. Omit the privileged enforcement label from chart-managed labels. Set it separately only after the Docker admission gate above.
+The chart can manage a Namespace with `namespace.create: true` and `namespace.labels`. Use a single release to own each Namespace. The raw chart defaults to managing it, while the shared example uses `namespace.create: false` because the install steps use pre-provisioned namespaces. Keep `create: false` for a Namespace managed externally or by another Helm release. Omit the privileged enforcement label from chart-managed labels. Set it separately only after the Docker admission gate above.
 
 Declare new claims in the release that uses them and keep referencing their names through the profile mappings or `gateway.stateClaimName`.
 
@@ -208,9 +211,9 @@ policy and identity details.
 ### Install Gateway and backends
 
 1. Prepare shared storage in the backend namespaces and a dedicated, retained ReadWriteOncePod PVC in the Gateway namespace. Create the external Gateway serving TLS Secret for the hostname the daemon uses. A private route such as TLS passthrough must preserve bidirectional HTTP/2 and allow long-lived streams.
-2. Install cert-manager for managed internal TLS. Set `internalTLS.issuerName` to the same dedicated private ClusterIssuer name in every release. The Gateway release can create the issuer and its root with `internalTLS.bootstrap: true`. Its prerequisite is access to cert-manager's cluster resource namespace (default `cert-manager`) and to ClusterIssuers. Restrict issuance through the private issuer to this installation's operators and namespaces. In a shared cluster, use a managed issuer with issuance policy that reserves the Gateway DNS identity. Any client certificate issued with that identity by a trusted CA can act as the Gateway.
-3. Copy [the shared installation values](../config/installation-values.example.yaml) to `values.yaml`. Edit shared settings once and update each release under `releases.gateway`, `releases.standard` and, if enabled, `releases.docker`. Update the image and volume mappings, Service HTTPS names, Gateway serving Secret, and state claim. Use the same dedicated DNS SAN for `gateway.clientIdentity` and each matching backend principal's `gatewayIdentity`. Use one stable backend principal per Gateway principal per backend. Map each principal's allowed aliases with `gateway.principals.<name>.profiles` and map the backend IDs to stable principal names with `backendPrincipals`. Grant only the matching backend profiles in each release's `controller.principals` section.
-4. Generate one token per Paseo daemon. Place the raw token in a daemon-readable file, and set its digest as `gateway.principals.<name>.tokenSha256`. Grant `standard` and add `docker` only for authorized daemons. For a Standard-only installation, omit the Docker alias, backend and grants from the Gateway values.
+2. Install cert-manager for managed internal TLS. Set `internalTLS.issuerName` to the same dedicated private ClusterIssuer name in every release. Set root `internalTLS.bootstrap: true` in the shared installation file to have the Gateway create the issuer and its root. The helper emits this as `gateway.internalTLS.bootstrap` in per-release values. The Gateway needs access to cert-manager’s cluster resource namespace, which defaults to `cert-manager` and can be set with `internalTLS.clusterResourceNamespace` in shared values or `gateway.internalTLS.clusterResourceNamespace` in per-release values. Restrict issuance through the private issuer to this installation's operators and namespaces. In a shared cluster, use a managed issuer with issuance policy that reserves the Gateway DNS identity. Any client certificate issued with that identity by a trusted CA can act as the Gateway.
+3. Copy [the shared installation values](../config/installation-values.example.yaml) to `values.yaml`. Set the Gateway namespace, TLS Secret, state claim and principals at the root. Set each backend's namespace, workspace image, volume mappings and principal grants under `controllers.<id>`. The Gateway uses each controller key as its public execution ID by default. Set `alias` to retain a different public ID. The Gateway uses `profile.id` for the controller's grant and derives privilege from `profile.docker.enabled`. By default it routes to the Helm Service for the controller key in that controller's namespace. Set `url` when the release name differs or the controller uses a different HTTPS origin. Use the same dedicated DNS SAN for the root `clientIdentity` and each matching backend principal's `gatewayIdentity`. Grant public aliases in root `principals.<name>.profiles` and map controller keys to stable principal names in `backendPrincipals`. Grant the matching `profile.id` to that principal under the controller entry.
+4. Generate one token per Paseo daemon. Place the raw token in a daemon-readable file, and set its digest as `gateway.principals.<name>.tokenSha256`. Grant `standard` and add `docker` only for authorized daemons. For a Standard-only installation, omit the Docker controller and remove its alias and backend principal grants.
 
    ```sh
    # Run as the daemon OS user with TOKEN_FILE set to a new absolute path.
@@ -221,19 +224,31 @@ policy and identity details.
 5. From the release checkout, install each release with [the Helm helper](../scripts/helm-installation), which uses Mike Farah yq v4 to pass only the selected settings to Helm. The Gateway bootstraps the issuer before the controllers request their serving certificates. Keep release names and backend IDs stable.
 
    ```sh
-   chart=https://github.com/lerenn/paseo-kubernetes-sandboxes/releases/download/v0.6.12/paseo-sandbox-controller-0.6.12.tgz
-   scripts/helm-installation values.yaml gateway upgrade --install gateway "$chart" --version 0.6.12 -n paseo --wait
-   scripts/helm-installation values.yaml standard upgrade --install standard "$chart" --version 0.6.12 -n standard --wait
-   scripts/helm-installation values.yaml docker upgrade --install docker "$chart" --version 0.6.12 -n docker --wait
+   chart=https://github.com/lerenn/paseo-kubernetes-sandboxes/releases/download/v0.6.13/paseo-sandbox-controller-0.6.13.tgz
+   scripts/helm-installation values.yaml gateway upgrade --install gateway "$chart" --wait
+   scripts/helm-installation values.yaml standard upgrade --install standard "$chart" --wait
+   scripts/helm-installation values.yaml docker upgrade --install docker "$chart" --wait
    ```
 
-   For Argo or other GitOps renderers, run `scripts/helm-installation values.yaml <component>` to emit that component’s normal Helm values. Existing per-release Helm overrides still work. Backend values use `controller.profiles`, `controller.principals`, `controller.resources` and `controller.tlsSecretName`. The corresponding legacy root keys are fallback inputs. When you supply a controller map, it takes precedence over the whole legacy map.
+   The helper passes the selected `namespace.name` to Helm. A matching `-n` or `--namespace` is accepted. A conflicting namespace stops the command. Use the controller key as the Helm release name when relying on the generated Service URL.
 
-   The release archive works without registry credentials. The chart also publishes to `oci://ghcr.io/lerenn/paseo-kubernetes-sandboxes/charts/paseo-sandbox-controller` for OCI-based deployment.
+   For a source build, use `charts/paseo-sandboxes` as the chart and set the per-release root `image` to your controller build.
 
-   For a source build, use `charts/paseo-sandbox-controller` and set `image` to your build. Set `imagePullSecrets` for namespaces that need private registry access.
+   For GitOps or direct Helm rendering, run `scripts/helm-installation values.yaml <component>` to emit the per-release values and use that component's namespace as the release destination. Raw Helm and GitOps take the actual namespace from the release destination. The helper places Gateway settings under `gateway` and backend settings under `controller`. A shared controller's `image` maps to `controller.image` for the workspace. Its `deploymentImage` maps to the per-release root `image` for the controller Deployment and its MCP relay. Use `namespace.create` and `namespace.labels` on the release that owns each namespace.
 
-For image pulls, set `imagePullSecrets` for chart deployments and `controller.profiles.<id>.podSpec.imagePullSecrets` for workspaces. Each entry references an existing registry Secret by `name` in the namespace where the Pod runs. Use your secret manager to provision credentials and distribute only the Secret names in values.
+#### Migrate existing Helm values
+
+Preserve the owner of each Namespace before upgrading. For existing releases that use an externally managed Namespace, set `namespace.create: false` explicitly in raw Helm or GitOps values. The helper supplies the former `false` default when a legacy `releases` entry omits it. If the release already owns its Namespace, keep `namespace.create: true` and retain its labels. Render using the existing release name and namespace, and compare the Namespace manifests before upgrading.
+
+For a legacy bootstrapped issuer, keep the existing `internalTLS.issuerName` and issuer namespace. Raw Helm still accepts root `internalTLS.bootstrap` and `internalTLS.clusterResourceNamespace` and uses those legacy values when present. When rewriting per-release values, move both keys to `gateway.internalTLS` and remove the old keys. Check that the same Issuer, root Certificate and ClusterIssuer render before upgrading.
+
+The helper still reads legacy `shared` and `releases` files. The chart accepts a single-entry `controller.profiles` or root `profiles` map. To migrate, keep the former map key as `controller.profile.id`, move the image reference verbatim to `controller.image`, and copy the remaining profile fields into `controller.profile`. Keep controller principal names and their profile grants. The legacy profile's image takes precedence while the old field exists, preserving explicit references including Docker digests.
+
+Legacy `gateway.profiles` routes still render when each backend serves one controller profile. To migrate a route in per-release values, keep its backend key and move the public ID into that backend's `alias` when it differs from the key. Set the backend's `profile` to the controller ID when it differs from the public alias, and carry forward `privileged: true` for Docker. Remove the legacy map after rewriting all routes. Keep the Gateway state claim, URLs, public aliases, token digests and backend principal mappings stable. If a legacy backend serves several aliases for the same controller profile, keep the legacy route map to retain those aliases.
+
+If a legacy backend has multiple controller profiles, the chart requires a split. Inventory routes, grants and saved assignments, then drain sandboxes before moving their routes to separate backend releases. Preserve the existing release, backend key and URL for the profile that stays there. Provision separate releases and explicitly migrate each moved route and its grants. Compare the rendered Gateway and controller configurations with the inventory before cutover. When switching from legacy keys to the new ones, upgrade with a complete values file and `--reset-values` so Helm does not merge old routing or admission settings back in.
+
+For image pulls, set `imagePullSecrets` for chart deployments and `controller.profile.podSpec.imagePullSecrets` for workspaces. Each entry references an existing registry Secret by `name` in the namespace where the Pod runs. Use your secret manager to provision credentials and distribute only the Secret names in values.
 
 The Gateway uses a dedicated internal client certificate. Controllers verify its CA and configured DNS SAN before accepting the asserted backend principal, and the Gateway verifies the CA and hostname of each controller. Cert-manager issues 24-hour serving and client certificates, renews them with eight hours remaining and rotates their keys. The Gateway reads new client material on each connection, and the servers reload mounted TLS material for new connections. The bootstrapped root is renewed with the same trust key. For a root key rollover, use operator-managed overlapping CA bundles and renew leaves under the replacement issuer before removing the old CA.
 
@@ -270,7 +285,7 @@ controller:
 ```
 
 Configuring both settings enables the relay on all profiles on that backend. Set
-`controller.profiles.<id>.mcpRelayEnabled: false` to opt out of a specific profile.
+`controller.profile.mcpRelayEnabled: false` to opt out of a specific profile.
 Leaving both settings empty preserves the existing profiles and pod shape on upgrade.
 
 The relay uses the controller image and listens at `127.0.0.1:6767` inside each
@@ -293,11 +308,11 @@ relay values, and reconcile the matching Docker policy and backend before relaun
 
 The controller names and owns sandbox pods per release, principal and workspace. It deletes a pod when the workspace is archived or stopped. An idle pod is eligible for deletion after the profile's `idleMinutes` interval, measured from its last launch or command completion. Open terminals and active commands keep the pod alive. Set `idleMinutes: 0` to retain idle pods until explicitly deleted. The controller scans once a minute and restarts the idle clock on rollout. Deleting the Helm release's Service also garbage-collects its sandbox pods. PersistentVolumeClaims pre-exist the chart and retain the worktrees.
 
-Set `gateway.backends.<id>.clusterDisplayName` in the shared installation values to show that backend’s cluster in the Execution picker. Backends in the same cluster can share a name. The picker shows “Runs on a Kubernetes cluster” if the Gateway does not supply a name.
+Set `controllers.<id>.clusterDisplayName` in shared values or `gateway.backends.<id>.clusterDisplayName` in per-release values to show that backend’s cluster in the Execution picker. Backends in the same cluster can share a name. The picker shows “Runs on a Kubernetes cluster” if the Gateway does not supply a name.
 
 ## Paseo user setup
 
-1. Install on the daemon running Paseo 0.18.0 or later and Node.js 22 or later with `paseo plugin install git:lerenn/paseo-kubernetes-sandboxes:plugin --ref v0.6.12`.
+1. Install on the daemon running Paseo 0.18.0 or later and Node.js 22 or later with `paseo plugin install git:lerenn/paseo-kubernetes-sandboxes:plugin --ref v0.6.13`.
 2. Open **Kubernetes Sandbox → Gateway → Set up Gateway**. Enter the administrator's HTTPS URL and absolute token file path as seen from the daemon. Enter a CA file path if the Gateway uses a private CA. Select **Check connection**, then **Save Gateway**.
 3. In **New workspace**, choose the host and open **Execution**. Select **Local** where permitted, or choose a Gateway profile from the selected host. Choose **Docker** explicitly for workspaces that need its privileged container. The selected profile applies before setup or the first agent starts.
 4. To route an existing workspace, open **Kubernetes Sandbox → Workspaces** and save a profile. If the first agent failed, return to the same workspace draft and retry after the profile is saved. **Refresh status** shows the pod state. To change profiles, stop the sandbox and wait for **No sandbox**. A stop ends running sessions and discards ephemeral state. Shared files remain on the volume. Reopen agents and terminals to use the new route.

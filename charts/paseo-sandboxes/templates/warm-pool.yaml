@@ -1,8 +1,5 @@
-{{- if eq .Values.installation.role "backend" }}
-{{- $profiles := .Values.profiles }}
-{{- if kindIs "map" .Values.controller.profiles }}
-{{- $profiles = .Values.controller.profiles }}
-{{- end }}
+{{- if eq (include "sandbox.installationRole" .) "backend" }}
+{{- $profiles := include "sandbox.rawWorkspaceProfiles" . | fromJson }}
 {{- $resolved := include "sandbox.workspaceProfiles" . | fromJson }}
 {{- $relayShape := .Files.Get "files/mcp-relay.json" | fromJson }}
 {{- range $profileName, $profile := $profiles }}

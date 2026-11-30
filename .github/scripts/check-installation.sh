@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+chart=charts/paseo-sandboxes
+values=config/installation-values.example.yaml
+helper=scripts/helm-installation
+dir=$(mktemp -d)
+trap 'rm -rf -- "$dir"' EXIT
+
+config() {
+  yq -r 'select(.kind == "ConfigMap").data."config.json"' "$1" | jq -cS .
+}
+
+reject() {
+  local expected=$1
+  shift
+  if "$@" > "$dir/error" 2>&1; then
+    echo "Unexpectedly accepted input. Expected: $expected" >&2
+    exit 1
+  fi
+  grep -F "$expected" "$dir/error"
+}
+
+for id in gateway standard docker; do
+  "$helper" "$values" "$id" template "$id" "$chart" > "$dir/$id.yaml"
+done
+for id in standard docker; do
+  if grep -Eq '^kind: (Namespace|Issuer|ClusterIssuer)$' "$dir/$id.yaml"; then
+    echo "Backend $id must leave its pre-existing Namespace and the Gateway issuer alone." >&2
+    exit 1
+  fi
+done
+"$helper" "$values" gateway > "$dir/gateway-values.yaml"
+yq -e '.gateway.internalTLS.bootstrap == true and
+  .gateway.internalTLS.clusterResourceNamespace == "cert-manager" and
+  .internalTLS.issuerName == "paseo-sandbox-internal" and .internalTLS.bootstrap == null' "$dir/gateway-values.yaml"
+
+yq '.gateway.internalTLS.clusterResourceNamespace = "pki-system"' "$dir/gateway-values.yaml" > "$dir/tls.yaml"
+yq '.internalTLS = (.internalTLS * .gateway.internalTLS) | del(.gateway.internalTLS)' "$dir/tls.yaml" > "$dir/legacy-tls.yaml"
+helm template gateway "$chart" -n paseo-sandboxes -f "$dir/tls.yaml" > "$dir/tls-render.yaml"
+helm template gateway "$chart" -n paseo-sandboxes -f "$dir/legacy-tls.yaml" > "$dir/legacy-tls-render.yaml"
+diff "$dir/tls-render.yaml" "$dir/legacy-tls-render.yaml"
+yq -r 'select(.kind == "Issuer").metadata.namespace' "$dir/tls-render.yaml" | grep -Fx pki-system
+helm template gateway "$chart" -n paseo-sandboxes -f "$dir/tls.yaml" --set gateway.internalTLS.bootstrap=false > "$dir/unmanaged-tls.yaml"
+if grep -Eq '^kind: (Issuer|ClusterIssuer)$' "$dir/unmanaged-tls.yaml"; then
+  exit 1
+fi
+
+config "$dir/gateway.yaml" | jq -e '
+  .backends.standard.url == "https://standard-sandbox-controller.standard.svc" and
+  .backends.docker.url == "https://docker-sandbox-controller.docker.svc" and
+  .profiles == {
+    standard: {backend: "standard", profile: "standard", privileged: false},
+    docker: {backend: "docker", profile: "docker", privileged: true}
+  } and
+  .principals["paseo-daemon"].profiles == ["standard", "docker"]
+'
+config "$dir/standard.yaml" | jq -e '
+  (.profiles | keys) == ["standard"] and
+  .profiles.standard.container.resources.requests == {cpu: "250m", memory: "256Mi"}
+'
+config "$dir/docker.yaml" | jq -e '
+  (.profiles | keys) == ["docker"] and
+  .profiles.docker.container.resources.requests == {cpu: "500m", memory: "512Mi"} and
+  .profiles.docker.docker.resources.requests == {cpu: "500m", memory: "512Mi"}
+'
+
+yq '
+  .controllers.old-standard = .controllers.standard |
+  .controllers.old-standard.alias = "standard" |
+  .controllers.old-standard.profile.id = "internal-standard" |
+  .controllers.old-standard.principals.paseo-daemon.profiles = ["internal-standard"] |
+  .controllers.old-standard.principals.standard-only = .controllers.old-standard.principals.paseo-daemon |
+  .controllers.old-standard.url = "https://legacy.example.test" |
+  .principals.paseo-daemon.backendPrincipals.old-standard = .principals.paseo-daemon.backendPrincipals.standard |
+  del(.controllers.standard, .principals.paseo-daemon.backendPrincipals.standard) |
+  .principals.standard-only = {"tokenSha256": "example", "profiles": ["standard"], "backendPrincipals": {"old-standard": "standard-only"}}
+' "$values" > "$dir/alias.yaml"
+"$helper" "$dir/alias.yaml" gateway template gateway "$chart" > "$dir/canonical-gateway.yaml"
+"$helper" "$dir/alias.yaml" old-standard template standard "$chart" > "$dir/canonical-controller.yaml"
+config "$dir/canonical-gateway.yaml" | jq -e '
+  .backends["old-standard"].url == "https://legacy.example.test" and
+  .profiles.standard == {backend: "old-standard", profile: "internal-standard", privileged: false} and
+  .principals["standard-only"].profiles == ["standard"] and
+  .principals["standard-only"].backendPrincipals == {"old-standard": "standard-only"}
+'
+config "$dir/canonical-controller.yaml" | jq -e '
+  (.profiles | keys) == ["internal-standard"] and
+  .principals["paseo-daemon"].profiles == ["internal-standard"]
+'
+
+"$helper" "$dir/alias.yaml" gateway | yq -o=json | jq '
+  .gateway.profiles = {
+    standard: {backend: "old-standard", profile: "internal-standard", privileged: false},
+    docker: {backend: "docker", profile: "docker", privileged: true}
+  } |
+  del(.gateway.backends[].alias, .gateway.backends[].profile, .gateway.backends[].privileged) |
+  del(.namespace.create) |
+  {releases: {gateway: .}}
+' > "$dir/legacy-gateway.yaml"
+"$helper" "$dir/legacy-gateway.yaml" gateway template gateway "$chart" > "$dir/legacy-render.yaml"
+diff "$dir/canonical-gateway.yaml" "$dir/legacy-render.yaml"
+reject 'routes to multiple controller profiles' "$helper" "$dir/legacy-gateway.yaml" gateway template gateway "$chart" \
+  --set-json 'gateway.profiles.other={"backend":"old-standard","profile":"other","privileged":false}'
+reject 'grants unknown profile alias' "$helper" "$values" gateway template gateway "$chart" \
+  --set 'gateway.principals.paseo-daemon.profiles={standard,missing}'
+reject 'which is unavailable on this backend' "$helper" "$values" standard template standard "$chart" \
+  --set 'controller.principals.paseo-daemon.profiles={docker}'
+
+yq '.controllers.standard.namespace.create = true | .controllers.standard.namespace.labels.team = "sandboxes"' "$values" > "$dir/namespace.yaml"
+"$helper" "$dir/namespace.yaml" standard template standard "$chart" --namespace=standard > "$dir/namespace-render.yaml"
+yq -r 'select(.kind == "Namespace") | .metadata.name + ":" + .metadata.labels.team' "$dir/namespace-render.yaml" | grep -Fx 'standard:sandboxes'
+reject 'conflicts with standard namespace' "$helper" "$dir/namespace.yaml" standard template standard "$chart" -n wrong
+"$helper" "$dir/namespace.yaml" standard > "$dir/backend-values.yaml"
+helm template standard "$chart" -n legacy-standard -f "$dir/backend-values.yaml" > "$dir/raw-render.yaml"
+yq -r 'select(.kind == "Namespace").metadata.name' "$dir/raw-render.yaml" | grep -Fx 'legacy-standard'
+"$helper" "$dir/legacy-gateway.yaml" gateway template gateway "$chart" --set namespace.create=true > "$dir/owned-legacy.yaml"
+yq -r 'select(.kind == "Namespace").metadata.name' "$dir/owned-legacy.yaml" | grep -Fx paseo-sandboxes
