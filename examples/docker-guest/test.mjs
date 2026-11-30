@@ -31,6 +31,20 @@ function kubectl(args, { input, denied } = {}) {
   return result.stdout;
 }
 
+// Applying and deleting admission resources can return before the evaluator sees the change.
+async function eventually(check) {
+  const deadline = Date.now() + 10_000;
+  for (;;) {
+    try {
+      check();
+      return;
+    } catch (error) {
+      if (Date.now() >= deadline) throw error;
+      await setTimeout(250);
+    }
+  }
+}
+
 const image = (name, digit) => `registry.example.invalid/${name}@sha256:${digit.repeat(64)}`;
 const profile = {
   image: image("paseo-workspace", "2"),
@@ -146,7 +160,7 @@ const ordinary = { apiVersion: "v1", kind: "Pod", metadata: { name: "ordinary" }
   spec: { containers: [{ name: "main", image: "registry.example.invalid/ordinary:1" }] } };
 const policyDenial = /The Docker guest admits only/;
 dryRun(controllerPod, { user: replicasetController });
-dryRun(ordinary, { user: "test-author", denied: policyDenial });
+await eventually(() => dryRun(ordinary, { user: "test-author", denied: policyDenial }));
 dryRun(pod(), { denied: /violates PodSecurity/ });
 kubectl(["label", "namespace", guest, "pod-security.kubernetes.io/enforce=privileged", "--overwrite"]);
 dryRun(pod());
@@ -227,17 +241,7 @@ if (generated) {
 } else {
   kubectl(["apply", "-f", "-"], { input: admission });
 }
-// A successful apply can return before the admission evaluator sees the update.
-const admissionDeadline = Date.now() + 10_000;
-for (;;) {
-  try {
-    dryRun(withHome());
-    break;
-  } catch (error) {
-    if (!policyDenial.test(error.message) || Date.now() >= admissionDeadline) throw error;
-    await setTimeout(250);
-  }
-}
+await eventually(() => dryRun(withHome()));
 for (const change of [
   (p) => delete p.spec.containers[0].volumeMounts.find((m) => m.name === "shared-home").subPath,
   (p) => p.spec.containers[0].volumeMounts.find((m) => m.name === "shared-home").readOnly = false,
@@ -256,20 +260,11 @@ if (!generated) {
   const newPolicy = staged.match(/validatingadmissionpolicy.admissionregistration.k8s.io\/([^ ]+)/)[1];
   const alteredController = structuredClone(controllerPod);
   alteredController.spec.containers[0].env = [];
-  const deadline = Date.now() + 10_000;
-  for (;;) {
-    try {
-      dryRun(alteredController, { user: replicasetController, denied: new RegExp(newPolicy) });
-      break;
-    } catch (error) {
-      if (Date.now() >= deadline) throw error;
-      await setTimeout(250);
-    }
-  }
+  await eventually(() => dryRun(alteredController, { user: replicasetController, denied: new RegExp(newPolicy) }));
   dryRun(withHome());
   dryRun(controllerPod, { user: replicasetController });
   kubectl(["delete", "validatingadmissionpolicybinding", policyName]);
-  dryRun(ordinary, { user: "test-author", denied: new RegExp(newPolicy) });
+  await eventually(() => dryRun(ordinary, { user: "test-author", denied: new RegExp(newPolicy) }));
   dryRun(withHome());
 }
 console.log("Docker guest allowed and denied admission cases passed with server-side dry-run.");
