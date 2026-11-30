@@ -38,8 +38,8 @@ export default function contribute(server: PluginServerContext) {
       }
       const config = await configuration();
       const poolRevision: NonNullable<Parameters<typeof wrapFor>[0]["poolRevision"]> =
-        (connection, profile, timeoutMs, { root, gitDir }) =>
-          warmPool.forLaunch(connection, profile, timeoutMs, paseo, root, gitDir);
+        (connection, profile, { root, gitDir }) =>
+          warmPool.forLaunch(connection, profile, paseo, root, gitDir);
       const id = input.workspaceId;
       if (config.workspaces.some((workspace) => workspace.id === id) || config.localWorkspaces.includes(id)) {
         return await wrapFor({ configuration: async () => config, poolRevision }, input);

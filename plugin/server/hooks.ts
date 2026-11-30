@@ -9,7 +9,7 @@ export type HookDeps = {
   ensure?: typeof ensureSandbox;
   status?: typeof getSandbox;
   profiles?: typeof profiles;
-  poolRevision?(connection: NamedConnection, profile: string, timeoutMs: number, repo: RepoInfo): Promise<string | undefined>;
+  poolRevision?(connection: NamedConnection, profile: string, repo: RepoInfo): Promise<string | undefined>;
   // Paseo gives hooks 30 seconds; stop waiting for a starting sandbox before that.
   startTimeoutMs?: number;
 };
@@ -50,9 +50,11 @@ export async function wrapFor(deps: HookDeps, input: LaunchInput): Promise<Wrap 
     throw new Error(`Kubernetes Sandbox could not read the workspace repository: ${e instanceof Error ? e.message : "unknown error"}`);
   }
   try {
-    if (workspace.privileged !== undefined || config.requireSandboxProfile) {
-      const allowed = (await (deps.profiles ?? profiles)(connection, Math.min(5_000, Math.max(1, deadline - Date.now())))).find(({ id }) => id === workspace.profile);
-      if (!allowed || allowed.privileged !== (workspace.privileged ?? false)) {
+    let allowed;
+    const verifyPrivilege = workspace.privileged !== undefined || config.requireSandboxProfile;
+    if (verifyPrivilege || (deps.poolRevision && !input.reuseOnly)) {
+      allowed = (await (deps.profiles ?? profiles)(connection, Math.min(5_000, Math.max(1, deadline - Date.now())))).find(({ id }) => id === workspace.profile);
+      if (verifyPrivilege && (!allowed || allowed.privileged !== (workspace.privileged ?? false))) {
         throw new Error("The saved profile is unavailable or its privilege level changed. Select an authorized profile in Kubernetes Sandbox → Workspaces.");
       }
     }
@@ -61,7 +63,7 @@ export async function wrapFor(deps: HookDeps, input: LaunchInput): Promise<Wrap 
       if (!sandbox?.ready || sandbox.deleting || sandbox.profile !== workspace.profile) return undefined;
     } else {
       const target = { ...connection, profile: workspace.profile };
-      const poolRevision = await deps.poolRevision?.(connection, workspace.profile, deadline - Date.now(), repo);
+      const poolRevision = allowed?.trustedSharedProjects ? await deps.poolRevision?.(connection, workspace.profile, repo) : undefined;
       await (deps.ensure ?? ensureSandbox)(
         privileged === undefined ? target : { ...target, privileged },
         input.workspaceId, { root: repo.root, gitDir: repo.gitDir }, { timeoutMs: deadline - Date.now(), ...(poolRevision && { poolRevision }) },

@@ -11,6 +11,8 @@ export const kubernetesIcon = {
   svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 20 6 22 15 16.5 22h-9L2 15l2-9z"/><circle cx="12" cy="12" r="5"/><path d="M12 12V5m0 7 5.5-4.4M12 12l6.8 1.6M12 12l3 6.3M12 12l-3 6.3M12 12l-6.8 1.6M12 12 6.5 7.6"/></svg>',
 };
 
+const profileBadgeIcon = { svg: kubernetesIcon.svg.replace('stroke="currentColor"', 'stroke="#326CE5"') };
+
 export function SandboxWorkspaceBadge({ host, workspaceId }: PluginWorkspaceRowBadgeItemProps) {
   const settings = useSettings(sandboxSettings);
   const paseo = usePaseo();
@@ -57,5 +59,5 @@ export function SandboxWorkspaceBadge({ host, workspaceId }: PluginWorkspaceRowB
 
   if (!profileId) return null;
   const text = label?.key === key ? label.value : profileId;
-  return <WorkspaceRowBadge icon={kubernetesIcon} label={text} accessibilityLabel={`Kubernetes profile: ${text}`} />;
+  return <WorkspaceRowBadge icon={profileBadgeIcon} label={text} accessibilityLabel={`Kubernetes profile: ${text}`} />;
 }

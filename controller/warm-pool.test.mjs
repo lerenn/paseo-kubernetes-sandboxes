@@ -58,6 +58,10 @@ test("claims the same Ready UID once, replenishes, and retains assignments acros
   const requested = buildPod("assignment", "daemon", "standard", profile, { root: project.root }, owner, []);
   await pool.tick();
   const [standby] = pods.values();
+  assert.match(standby.metadata.name, /^sbx-[0-9a-f]{32}$/);
+  pods.delete(standby.metadata.name);
+  standby.metadata.name = "sbx-warm-legacy";
+  pods.set(standby.metadata.name, standby);
   assert.equal(await pool.claim("daemon", "standard", "assignment", requested, revision), null);
   ready(standby);
   const [first, retry, other] = await Promise.all([
@@ -72,6 +76,7 @@ test("claims the same Ready UID once, replenishes, and retains assignments acros
   await pool.tick();
   const replenished = [...pods.values()].find((p) => !p.metadata.labels[label.assignment]);
   assert.ok(replenished);
+  assert.match(replenished.metadata.name, /^sbx-[0-9a-f]{32}$/);
   ready(replenished);
 
   pool = create();

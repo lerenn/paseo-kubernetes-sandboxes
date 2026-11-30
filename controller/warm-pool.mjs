@@ -63,7 +63,7 @@ export function createWarmPool({ kube, owner, selector, owns }) {
     }
     if (current.validUntil <= Date.now()) return;
     for (; count < profile.warmPoolCount; count++) {
-      const name = `sbx-warm-${randomUUID()}`;
+      const name = `sbx-${randomUUID().replaceAll("-", "")}`;
       const pod = buildPod(name, principal, profileName, profile, { root: "/" }, owner, current.mounts);
       pod.metadata.labels[label.pool] = profileName;
       pod.metadata.annotations["paseo.dev/pool-revision"] = current.revision;
