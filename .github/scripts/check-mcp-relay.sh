@@ -23,3 +23,10 @@ done
 if helm template standard "$chart" -f "$RUNNER_TEMP/standard-values.yaml" --set "$relay.upstreamURL=$endpoint"; then
   exit 1
 fi
+
+helm template standard "$chart" -f "$RUNNER_TEMP/standard-values.yaml" \
+  --set "$relay.upstreamURL=$endpoint,$relay.caSecretName=paseo-mcp-ca,controller.profiles.standard.warmPoolCount=1" |
+  yq -e 'select(.kind == "Deployment" and .metadata.annotations."paseo.dev/profile") |
+    .spec.template.spec | (.containers[1].name == "mcp-relay" and
+    .containers[1].readinessProbe.exec.command[2] == "--probe" and
+    .volumes[0].secret.secretName == "paseo-mcp-ca")' | grep -qx true

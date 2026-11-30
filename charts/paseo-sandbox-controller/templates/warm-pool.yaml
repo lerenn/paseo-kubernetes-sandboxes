@@ -3,6 +3,8 @@
 {{- if kindIs "map" .Values.controller.profiles }}
 {{- $profiles = .Values.controller.profiles }}
 {{- end }}
+{{- $resolved := include "sandbox.workspaceProfiles" . | fromJson }}
+{{- $relayShape := .Files.Get "files/mcp-relay.json" | fromJson }}
 {{- range $profileName, $profile := $profiles }}
 {{- if hasKey $profile "warmPoolCount" }}
 {{- $count := toJson $profile.warmPoolCount }}
@@ -14,6 +16,7 @@
 {{- $name := printf "sbx-warm-%s-%s" ($.Release.Name | trunc 20 | trimSuffix "-") ($identity | sha256sum | trunc 16) }}
 {{- $pod := default dict $profile.podSpec }}
 {{- $container := default dict $profile.container }}
+{{- $relay := (index $resolved $profileName).mcpRelay }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -55,6 +58,42 @@ spec:
               drop: ["ALL"]
             seccompProfile:
               type: RuntimeDefault
+      {{- if $relay }}
+        - name: {{ $relayShape.name }}
+          image: {{ $relay.image | quote }}
+          command: {{ $relayShape.command | toJson }}
+          env:
+            - name: MCP_RELAY_UPSTREAM
+              value: {{ $relay.upstreamURL | quote }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            allowPrivilegeEscalation: false
+            privileged: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: {{ $relayShape.name }}
+              mountPath: {{ $relayShape.caPath }}
+              readOnly: true
+          readinessProbe:
+            exec:
+              command: {{ append $relayShape.command "--probe" | toJson }}
+            periodSeconds: {{ $relayShape.probePeriodSeconds }}
+            timeoutSeconds: {{ $relayShape.probeTimeoutSeconds }}
+          resources:
+            {{- toYaml $relayShape.resources | nindent 12 }}
+      volumes:
+        - name: {{ $relayShape.name }}
+          secret:
+            secretName: {{ $relay.caSecretName | quote }}
+            items:
+              - key: ca.crt
+                path: ca.crt
+      {{- end }}
 {{- end }}
 {{- end }}
 {{- end }}

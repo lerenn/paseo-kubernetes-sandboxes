@@ -274,7 +274,7 @@ Configuring both settings enables the relay on all profiles on that backend. Set
 Leaving both settings empty preserves the existing profiles and pod shape on upgrade.
 
 The relay uses the controller image and listens at `127.0.0.1:6767` inside each
-workspace pod, including claimable trusted Standard standby pods. It accepts only
+workspace and standby pod, including claimable trusted Standard standby pods. It accepts only
 `/mcp/agents` and streams MCP requests and responses. Paseo still authenticates requests
 and uses the caller ID supplied by its existing provider configuration. The relay
 requires no new token or provider configuration. A pod becomes Ready when a probe
