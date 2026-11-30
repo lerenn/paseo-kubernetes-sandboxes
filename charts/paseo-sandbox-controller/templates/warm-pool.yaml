@@ -11,7 +11,7 @@
 {{- end }}
 {{- if ne $count "0" }}
 {{- $identity := printf "%s/%s" $.Release.Name $profileName }}
-{{- $name := printf "%s-warm-%s" ($.Release.Name | trunc 40 | trimSuffix "-") ($identity | sha256sum | trunc 16) }}
+{{- $name := printf "sbx-warm-%s-%s" ($.Release.Name | trunc 20 | trimSuffix "-") ($identity | sha256sum | trunc 16) }}
 {{- $pod := default dict $profile.podSpec }}
 {{- $container := default dict $profile.container }}
 ---
@@ -30,6 +30,7 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: {{ $name }}
+        app.kubernetes.io/component: image-warmer
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
