@@ -1,3 +1,4 @@
+import { parseUpstream, relayShape } from "./mcp-relay.mjs";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { posix } from "node:path";
 
@@ -113,6 +114,17 @@ function validateProfile(name, profile) {
   if (pod?.hostNetwork || pod?.hostPID || pod?.hostIPC || pod?.volumes?.some(({ hostPath }) => hostPath)) {
     throw new Error("Sandbox profiles cannot use host namespaces or hostPath volumes.");
   }
+  if (profile.mcpRelay !== undefined) {
+    const relay = profile.mcpRelay;
+    parseUpstream(relay?.upstreamURL);
+    if (!identifier.test(relay.caSecretName ?? "") || typeof relay.image !== "string" || !relay.image ||
+        pod?.shareProcessNamespace || pod?.volumes?.some(({ name }) => name === relayShape.name) ||
+        [profile.container, ...(profile.sidecars ?? []), ...(pod?.initContainers ?? [])].some((container) =>
+          container?.name === relayShape.name || container?.volumeMounts?.some(({ name }) => name === relayShape.name) ||
+          container?.volumeDevices?.some(({ name }) => name === relayShape.name))) {
+      throw new Error("MCP relay requires a dedicated CA Secret, image and isolated container.");
+    }
+  }
   for (const container of [profile.container, ...(profile.sidecars ?? []), ...(pod?.initContainers ?? [])]) {
     const security = container?.securityContext;
     if (security?.privileged || security?.allowPrivilegeEscalation || security?.capabilities?.add?.length) {
@@ -152,6 +164,7 @@ function profileInfo(id, profile) {
       containerResources("main", "main", profile.container?.resources),
       ...(profile.sidecars ?? []).map(({ name, resources }) => containerResources("sidecar", name, resources)),
       ...(privileged ? [containerResources("sidecar", "docker", profile.docker.resources)] : []),
+      ...(profile.mcpRelay ? [containerResources("sidecar", relayShape.name, relayShape.resources)] : []),
       ...(profile.podSpec?.initContainers ?? []).map(({ name, resources }) => containerResources("init", name, resources)),
     ],
   };

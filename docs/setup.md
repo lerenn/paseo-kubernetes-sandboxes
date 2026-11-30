@@ -221,10 +221,10 @@ policy and identity details.
 5. From the release checkout, install each release with [the Helm helper](../scripts/helm-installation), which uses Mike Farah yq v4 to pass only the selected settings to Helm. The Gateway bootstraps the issuer before the controllers request their serving certificates. Keep release names and backend IDs stable.
 
    ```sh
-   chart=https://github.com/lerenn/paseo-kubernetes-sandboxes/releases/download/v0.6.11/paseo-sandbox-controller-0.6.11.tgz
-   scripts/helm-installation values.yaml gateway upgrade --install gateway "$chart" --version 0.6.11 -n paseo --wait
-   scripts/helm-installation values.yaml standard upgrade --install standard "$chart" --version 0.6.11 -n standard --wait
-   scripts/helm-installation values.yaml docker upgrade --install docker "$chart" --version 0.6.11 -n docker --wait
+   chart=https://github.com/lerenn/paseo-kubernetes-sandboxes/releases/download/v0.6.12/paseo-sandbox-controller-0.6.12.tgz
+   scripts/helm-installation values.yaml gateway upgrade --install gateway "$chart" --version 0.6.12 -n paseo --wait
+   scripts/helm-installation values.yaml standard upgrade --install standard "$chart" --version 0.6.12 -n standard --wait
+   scripts/helm-installation values.yaml docker upgrade --install docker "$chart" --version 0.6.12 -n docker --wait
    ```
 
    For Argo or other GitOps renderers, run `scripts/helm-installation values.yaml <component>` to emit that component’s normal Helm values. Existing per-release Helm overrides still work. Backend values use `controller.profiles`, `controller.principals`, `controller.resources` and `controller.tlsSecretName`. The corresponding legacy root keys are fallback inputs. When you supply a controller map, it takes precedence over the whole legacy map.
@@ -249,6 +249,46 @@ curl --fail --http2 --write-out '\nHTTP/%{http_version}\n' \
 
 Create `gateway-auth-header.txt` with mode 0600 and the line `Authorization: Bearer <gateway token>`. Remove it after verification. A Standard-only credential should see only `standard`; a dual-profile credential should see `standard` and `docker`. Rotate a Paseo token with a Gateway values update and replacement daemon token file at the same path. Keep Gateway and backend principal names to retain ownership.
 
+### Paseo MCP tools in sandboxes
+
+On each Standard or Docker backend that should reach its Paseo daemon, configure a private
+HTTPS route to the daemon's agent MCP endpoint. The HTTPS hostname must match the certificate
+and the frontend must forward `/mcp/agents`, the query string and the Authorization header
+to Paseo. If the frontend preserves its public-facing Host header, allow that hostname in
+Paseo's HTTP host configuration. Limit network access to the intended daemon and private frontend.
+Use this configuration only where the sandbox workloads are trusted to hold the daemon's
+existing shared MCP capability and caller semantics.
+
+For each backend release, create an existing Secret in its namespace with
+the upstream trust bundle in `ca.crt`, then configure these Helm values.
+
+```yaml
+controller:
+  mcpRelay:
+    upstreamURL: https://paseo-mcp.example.internal/mcp/agents
+    caSecretName: paseo-mcp-ca
+```
+
+Configuring both settings enables the relay on all profiles on that backend. Set
+`controller.profiles.<id>.mcpRelayEnabled: false` to opt out of a specific profile.
+Leaving both settings empty preserves the existing profiles and pod shape on upgrade.
+
+The relay uses the controller image and listens at `127.0.0.1:6767` inside each
+workspace pod, including claimable trusted Standard standby pods. It accepts only
+`/mcp/agents` and streams MCP requests and responses. Paseo still authenticates requests
+and uses the caller ID supplied by its existing provider configuration. The relay
+requires no new token or provider configuration. A pod becomes Ready when a probe
+through the relay reaches the verified upstream and gets Paseo's expected HTTP 401
+for an unauthenticated request.
+
+Pause launches, verify the private route and trust bundle, and stop affected sandboxes
+before enabling or changing the relay. In a Docker guest, render the new Deny policy
+with the digest-pinned controller, workspace and Docker images, then follow the
+[guard migration procedure](#optional-docker-profile-for-trusted-workspaces) for the updated pod shape before
+resuming launches. Test Ready status and a Paseo tool call in a fresh Claude and Codex
+agent. To roll back the feature, pause launches, stop affected sandboxes, remove the
+relay values, and reconcile the matching Docker policy and backend before relaunching.
+
 ### Lifecycle
 
 The controller names and owns sandbox pods per release, principal and workspace. It deletes a pod when the workspace is archived or stopped. An idle pod is eligible for deletion after the profile's `idleMinutes` interval, measured from its last launch or command completion. Open terminals and active commands keep the pod alive. Set `idleMinutes: 0` to retain idle pods until explicitly deleted. The controller scans once a minute and restarts the idle clock on rollout. Deleting the Helm release's Service also garbage-collects its sandbox pods. PersistentVolumeClaims pre-exist the chart and retain the worktrees.
@@ -257,7 +297,7 @@ Set `gateway.backends.<id>.clusterDisplayName` in the shared installation values
 
 ## Paseo user setup
 
-1. Install on the daemon running Paseo 0.18.0 or later and Node.js 22 or later with `paseo plugin install git:lerenn/paseo-kubernetes-sandboxes:plugin --ref v0.6.11`.
+1. Install on the daemon running Paseo 0.18.0 or later and Node.js 22 or later with `paseo plugin install git:lerenn/paseo-kubernetes-sandboxes:plugin --ref v0.6.12`.
 2. Open **Kubernetes Sandbox → Gateway → Set up Gateway**. Enter the administrator's HTTPS URL and absolute token file path as seen from the daemon. Enter a CA file path if the Gateway uses a private CA. Select **Check connection**, then **Save Gateway**.
 3. In **New workspace**, choose the host and open **Execution**. Select **Local** where permitted, or choose a Gateway profile from the selected host. Choose **Docker** explicitly for workspaces that need its privileged container. The selected profile applies before setup or the first agent starts.
 4. To route an existing workspace, open **Kubernetes Sandbox → Workspaces** and save a profile. If the first agent failed, return to the same workspace draft and retry after the profile is saved. **Refresh status** shows the pod state. To change profiles, stop the sandbox and wait for **No sandbox**. A stop ends running sessions and discards ephemeral state. Shared files remain on the volume. Reopen agents and terminals to use the new route.

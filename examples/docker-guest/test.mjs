@@ -128,8 +128,8 @@ function helm(profile, ...args) {
   return rendered;
 }
 
-function installChart(profile) {
-  const rendered = helm(profile, "--show-only", "templates/docker-admission.yaml");
+function installChart(profile, ...args) {
+  const rendered = helm(profile, "--show-only", "templates/docker-admission.yaml", ...args);
   assert.equal(rendered.status, 0, rendered.stderr);
   return kubectl(["apply", "-f", "-"], { input: rendered.stdout });
 }
@@ -266,5 +266,32 @@ if (!generated) {
   kubectl(["delete", "validatingadmissionpolicybinding", policyName]);
   await eventually(() => dryRun(ordinary, { user: "test-author", denied: new RegExp(newPolicy) }));
   dryRun(withHome());
+}
+if (generated) {
+  const mcpRelay = {
+    upstreamURL: "https://mcp.internal.example/mcp/agents", caSecretName: "paseo-mcp-ca",
+    image: image("paseo-controller", "1"),
+  };
+  const relayArgs = ["--set", `controller.mcpRelay.upstreamURL=${mcpRelay.upstreamURL},controller.mcpRelay.caSecretName=${mcpRelay.caSecretName}`];
+  const relayed = () => pod(gitPath, { ...optedIn, mcpRelay });
+  dryRun(relayed(), { denied: policyDenial });
+  installChart(optedIn, ...relayArgs);
+  await eventually(() => dryRun(relayed()));
+  dryRun(withHome(), { denied: policyDenial });
+  for (const change of [
+    (p) => p.spec.containers[2].image = "registry.example.invalid/relay:latest",
+    (p) => p.spec.containers[2].env[0].value = "https://other.internal/mcp/agents",
+    (p) => p.spec.containers[2].volumeMounts[0].readOnly = false,
+    (p) => p.spec.volumes.at(-1).secret.secretName = "other-ca",
+    (p) => p.spec.containers[2].securityContext.privileged = true,
+    (p) => p.spec.containers[2].command = ["/bin/sh"],
+  ]) {
+    const altered = relayed();
+    change(altered);
+    dryRun(altered, { denied: policyDenial });
+  }
+  installChart({ ...optedIn, mcpRelayEnabled: false }, ...relayArgs);
+  await eventually(() => dryRun(withHome()));
+  dryRun(relayed(), { denied: policyDenial });
 }
 console.log("Docker guest allowed and denied admission cases passed with server-side dry-run.");

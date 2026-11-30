@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { relayShape } from "./mcp-relay.mjs";
 import { profileRevision, sharedHomeVolume, volumeSubPath } from "./policy.mjs";
 
 const dockerShape = JSON.parse(readFileSync(new URL(
@@ -55,6 +56,25 @@ function addDocker(docker, worktree, main, sidecars, volumes) {
   });
 }
 
+function addMcpRelay(relay, sidecars, volumes) {
+  const { name, command, caPath, probePeriodSeconds, probeTimeoutSeconds, resources } = relayShape;
+  volumes.push({ name, secret: { secretName: relay.caSecretName, items: [{ key: "ca.crt", path: "ca.crt" }] } });
+  sidecars.push(restrictedContainer({
+    name,
+    image: relay.image,
+    command,
+    env: [{ name: "MCP_RELAY_UPSTREAM", value: relay.upstreamURL }],
+    volumeMounts: [{ name, mountPath: caPath, readOnly: true }],
+    securityContext: { readOnlyRootFilesystem: true, runAsNonRoot: true, runAsUser: 1000 },
+    readinessProbe: {
+      exec: { command: [...command, "--probe"] },
+      periodSeconds: probePeriodSeconds,
+      timeoutSeconds: probeTimeoutSeconds,
+    },
+    resources,
+  }));
+}
+
 export function buildPod(name, principal, profileName, profile, { root, gitDir }, owner, trustedMounts) {
   const volumes = [];
   const volumeMounts = [];
@@ -97,6 +117,8 @@ export function buildPod(name, principal, profileName, profile, { root, gitDir }
   });
   const sidecars = (profile.sidecars ?? []).map(restrictedContainer);
   if (profile.docker?.enabled) addDocker(profile.docker, worktreeMount, main, sidecars, volumes);
+
+  if (profile.mcpRelay) addMcpRelay(profile.mcpRelay, sidecars, volumes);
 
   return {
     apiVersion: "v1",

@@ -98,6 +98,7 @@ jobs:
             exit 1
           fi
           bash .github/scripts/check-warm-pool.sh "$RUNNER_TEMP/standard-values.yaml"
+          bash .github/scripts/check-mcp-relay.sh
           helm package charts/paseo-sandbox-controller --destination "$RUNNER_TEMP"
       - name: Render and validate opt-in shared home for both backend profiles
         run: |
