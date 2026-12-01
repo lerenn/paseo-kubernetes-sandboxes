@@ -11,7 +11,7 @@ export function podReady(pod) {
     pod.status?.conditions?.some(({ type, status }) => type === "Ready" && status === "True");
 }
 
-export function createWarmPool({ kube, owner, selector, owns, effectiveMounts = () => [] }) {
+export function createWarmPool({ kube, owner, selector, owns, storage, effectiveMounts = () => [] }) {
   const inventory = new Map();
   const startupGrace = Date.now() + 30_000;
   const operations = new Map();
@@ -74,7 +74,15 @@ export function createWarmPool({ kube, owner, selector, owns, effectiveMounts = 
       const pod = buildPod(name, principal, profileName, profile, { root: "/" }, owner, current.mounts, optional);
       pod.metadata.labels[label.pool] = profileName;
       pod.metadata.annotations["paseo.dev/pool-revision"] = revision;
-      await kube.createPod(pod);
+      if (profile.sessionPersistence) await storage.prepareStandby(name);
+      try {
+        await kube.createPod(pod);
+      } catch (error) {
+        if (profile.sessionPersistence && error instanceof KubernetesError && [400, 403, 422].includes(error.status)) {
+          await storage.retire(name);
+        }
+        throw error;
+      }
     }
   }
 

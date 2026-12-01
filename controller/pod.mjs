@@ -1,3 +1,4 @@
+import { sessionFinalizer, sessionMount, sessionVolume } from "./session-storage.mjs";
 import { readFileSync } from "node:fs";
 import { mountMappings } from "./profile-mounts.mjs";
 import { relayShape } from "./mcp-relay.mjs";
@@ -114,6 +115,15 @@ export function buildPod(name, principal, profileName, profile, { root, gitDir }
     volumes.push({ name, persistentVolumeClaim: { claimName, readOnly } });
     volumeMounts.push({ name, mountPath, subPath, readOnly });
   }
+  const storage = profile.sessionPersistence;
+  if (storage) {
+    volumes.push({ name: sessionVolume, persistentVolumeClaim: { claimName: storage.claimName } });
+    volumeMounts.push({
+      name: sessionVolume,
+      mountPath: sessionMount,
+      subPath: "slots/" + name,
+    });
+  }
   const main = restrictedContainer({
     ...profile.container,
     name: "main",
@@ -132,6 +142,7 @@ export function buildPod(name, principal, profileName, profile, { root, gitDir }
     kind: "Pod",
     metadata: {
       name,
+      ...(storage && { finalizers: [sessionFinalizer] }),
       labels: { [label.managed]: managedBy, [label.principal]: principal, [label.instance]: owner.name },
       ownerReferences: [owner],
       annotations: {

@@ -1,3 +1,4 @@
+import { sessionControllerUID, sessionFinalizer, sessionMappings, sessionStorageRoot, sessionStorage, sessionWriterStopped } from "./session-storage.mjs";
 import { readFileSync } from "node:fs";
 import { createSecureServer } from "node:http2";
 import { kubeOpener, serveExec } from "./exec.mjs";
@@ -54,7 +55,16 @@ const mounts = await createMountSelections({
     mountRecord = await kube.saveConfigMapData(mountRecord, { "selections.json": JSON.stringify(next) });
   },
 });
-const warmPool = createWarmPool({ kube, owner, selector, owns, effectiveMounts: mounts.effective });
+const persistenceProfiles = Object.values(config.profiles).flatMap(({ sessionPersistence }) =>
+  sessionPersistence ? [sessionPersistence] : []);
+if (persistenceProfiles.some(({ claimName, gid }) =>
+  claimName !== persistenceProfiles[0].claimName || gid !== persistenceProfiles[0].gid)) {
+  throw new Error("Profiles on the same controller must share session storage and GID.");
+}
+const storage = persistenceProfiles.length ? await sessionStorage(sessionStorageRoot, {
+  uid: sessionControllerUID, gid: persistenceProfiles[0].gid,
+}) : undefined;
+const warmPool = createWarmPool({ kube, owner, selector, owns, storage, effectiveMounts: mounts.effective });
 const hasWarmPools = Object.values(config.profiles).some((profile) => profile.trustedSharedProjects && profile.warmPoolCount);
 
 // Activity of each sandbox, in memory: a sandbox with no running command for its profile's idle time is deleted.
@@ -196,6 +206,7 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
         if (body.privileged !== undefined && body.privileged !== Boolean(profile.docker?.enabled)) {
           return send(response, 409, { error: "Sandbox profile privilege changed. Select the profile again in Paseo." });
         }
+        desiredProfile = profile;
         usesPool = Boolean(profile.trustedSharedProjects && profile.warmPoolCount);
         if (usesPool && (!absolutePath(body.root) || (body.gitDir !== undefined &&
             (!absolutePath(body.gitDir) || !body.gitDir.endsWith("/.git") || pathsOverlap(body.root, body.gitDir))))) {
@@ -236,11 +247,16 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
           return send(response, 409, { error: "Profile settings changed. Stop the sandbox and launch again." });
         }
         if (response.destroyed) return;
+        const standby = Boolean(pod.metadata.labels[label.pool]);
+        if (profile.sessionPersistence && standby) await storage.activate(pod.metadata.name, name, sessionMappings(profile.sessionPersistence));
         touch(name, 1);
         response.once("close", () => touch(name, -1));
         return serveExec(request, response, {
           root: pod.metadata.annotations["paseo.dev/worktree"], namespace, pod: pod.metadata.name, open: openExec,
           keepEnvironment: profile.docker?.enabled ? ["DOCKER_HOST", "DOCKER_CONTEXT"] : [],
+          ...(profile.sessionPersistence && {
+            sessions: { mappings: sessionMappings(profile.sessionPersistence), workspace: name, standby },
+          }),
         });
       }
       if (request.method === "GET") return send(response, 200, { sandbox: status(pod) });
@@ -256,6 +272,7 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
       if (!pod) {
         try {
           const optional = mounts.effective(principal, body.profile);
+          if (desiredProfile.sessionPersistence) await storage.prepareCold(name, sessionMappings(desiredProfile.sessionPersistence));
           pod = await kube.createPod(optional.length
             ? buildPod(name, principal, body.profile, desiredProfile, body, owner, undefined, optional)
             : desired);
@@ -267,6 +284,9 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
       }
       if (Object.entries(desired.metadata.annotations).some(([key, value]) => pod.metadata.annotations?.[key] !== value) || !owns(pod, principal)) {
         return send(response, 409, { error: "Remove the existing sandbox before changing its profile or workspace paths." });
+      }
+      if (desiredProfile.sessionPersistence && usesPool && !pod.metadata.deletionTimestamp) {
+        await storage.activate(pod.metadata.name, name, sessionMappings(desiredProfile.sessionPersistence));
       }
       touch(name);
       return send(response, 200, { sandbox: status(pod) });
@@ -299,3 +319,35 @@ async function schedulePools() {
   setTimeout(schedulePools, hasWarmPools ? 1000 : 60_000).unref();
 }
 void schedulePools();
+
+function canRetireStorage(pod) {
+  return pod.metadata.deletionTimestamp && pod.metadata.finalizers?.includes(sessionFinalizer) &&
+    ((pod.metadata.labels[label.pool] && !pod.metadata.labels[label.assignment]) || sessionWriterStopped(pod));
+}
+
+async function scheduleSessionRetirement() {
+  try {
+    for await (const candidate of kube.listPods(selector)) {
+      if (!canRetireStorage(candidate)) continue;
+      const name = candidate.metadata.labels[label.assignment] ?? candidate.metadata.name;
+      try {
+        await withSandbox(name, async () => {
+          const pod = await kube.getPod(candidate.metadata.name);
+          if (!pod || pod.metadata.uid !== candidate.metadata.uid ||
+              !owns(pod, pod.metadata.labels?.[label.principal]) ||
+              !canRetireStorage(pod)) return;
+          if (pod.metadata.labels[label.pool]) {
+            await storage.retire(pod.metadata.name, pod.metadata.labels[label.assignment]);
+          }
+          await kube.removeFinalizer(pod, sessionFinalizer);
+        });
+      } catch (error) {
+        console.error("Could not retire sandbox session storage:", candidate.metadata.name, error.message);
+      }
+    }
+  } catch (error) {
+    console.error("Session storage retirement failed.", error.message);
+  }
+  setTimeout(scheduleSessionRetirement, 1000).unref();
+}
+if (storage) void scheduleSessionRetirement();

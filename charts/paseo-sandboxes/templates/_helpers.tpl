@@ -120,6 +120,17 @@
     {{- $_ := set $profile.sharedHome "mounts" $mounts -}}
     {{- $_ := unset $profile.sharedHome "providers" -}}
   {{- end -}}
+  {{- if hasKey $profile "sessionPersistence" -}}
+    {{- $sessions := $profile.sessionPersistence -}}
+    {{- if not (and (kindIs "map" $sessions) (kindIs "string" $sessions.claimName) (regexMatch (include "sandbox.profileIDPattern" $) $sessions.claimName) (regexMatch "^[1-9][0-9]*$" (toString $sessions.gid)) (kindIs "map" $sessions.harnesses) $sessions.harnesses) -}}
+      {{- fail "sessionPersistence requires a dedicated PVC claimName, numeric sandbox gid and harnesses map." -}}
+    {{- end -}}
+    {{- range $harness, $mapping := $sessions.harnesses -}}
+      {{- if not (and (has $harness (list "claude" "codex")) (kindIs "map" $mapping) (kindIs "string" $mapping.configDir) (hasPrefix "/" $mapping.configDir)) -}}
+        {{- fail "sessionPersistence.harnesses requires a claude or codex mapping with absolute configDir." -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
   {{- $_ := set $resolved $name $profile -}}
 {{- end -}}
 {{- $resolved | toJson -}}

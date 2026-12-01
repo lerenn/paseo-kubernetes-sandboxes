@@ -360,5 +360,36 @@ if (generated) {
   installChart({ ...optedIn, mcpRelayEnabled: false }, ...relayArgs);
   await eventually(() => dryRun(withHome()));
   dryRun(relayed(), { denied: policyDenial });
+
+  const withTranscripts = {
+    ...optedIn,
+    container: { securityContext: { runAsUser: 1000, runAsGroup: 1000 } },
+    sessionPersistence: { claimName: "paseo-transcripts", gid: 1000, harnesses: { claude: { configDir: "/home/paseo/.claude" }, codex: { configDir: "/home/paseo/.codex" } } },
+  };
+  const transcriptPod = () => pod(gitPath, withTranscripts);
+  const controllerWithTranscripts = structuredClone(controllerPod);
+  controllerWithTranscripts.spec.containers[0].securityContext.runAsUser = 10001;
+  controllerWithTranscripts.spec.containers[0].securityContext.runAsGroup = 1000;
+  controllerWithTranscripts.spec.containers[0].volumeMounts.push({
+    name: "session-storage", mountPath: "/sessions",
+  });
+  controllerWithTranscripts.spec.volumes.push({
+    name: "session-storage", persistentVolumeClaim: { claimName: "paseo-transcripts" },
+  });
+  installChart(withTranscripts);
+  await eventually(() => dryRun(transcriptPod()));
+  dryRun(controllerWithTranscripts, { user: replicasetController });
+  for (const change of [
+    (p) => delete p.spec.containers[0].volumeMounts.find((m) => m.name === "session-storage").subPath,
+    (p) => p.spec.containers[0].volumeMounts.find((m) => m.name === "session-storage").subPath = "workspaces/sbx-" + "1".repeat(32),
+    (p) => p.spec.containers[0].volumeMounts.find((m) => m.name === "session-storage").mountPath = "/home/paseo/.claude",
+    (p) => p.spec.volumes.find((v) => v.name === "session-storage").persistentVolumeClaim.claimName = "other",
+    (p) => p.spec.containers[1].volumeMounts.push(
+      p.spec.containers[0].volumeMounts.find((m) => m.name === "session-storage")),
+  ]) {
+    const changed = transcriptPod();
+    change(changed);
+    dryRun(changed, { denied: policyDenial });
+  }
 }
 console.log("Docker guest allowed and denied admission cases passed with server-side dry-run.");

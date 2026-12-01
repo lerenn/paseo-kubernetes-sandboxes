@@ -58,6 +58,7 @@ spec:
 {{- $workspaceProfiles := include "sandbox.workspaceProfiles" . | fromJson }}
 {{- $mountSelections := false }}
 {{- $mountsName := printf "%s-mounts" ($name | trunc 56 | trimSuffix "-") }}
+{{- $sessions := (first (values $workspaceProfiles)).sessionPersistence }}
 {{- range $profile := $workspaceProfiles }}
 {{- if $profile.optionalMounts }}
 {{- $mountSelections = true }}
@@ -180,7 +181,10 @@ spec:
               port: https
           securityContext:
             runAsNonRoot: true
-            runAsUser: 1000
+            runAsUser: {{ if $sessions }}10001{{ else }}1000{{ end }}
+            {{- if $sessions }}
+            runAsGroup: {{ int $sessions.gid }}
+            {{- end }}
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities:
@@ -201,7 +205,16 @@ spec:
               readOnly: true
             - name: tmp
               mountPath: /tmp
+            {{- if $sessions }}
+            - name: session-storage
+              mountPath: /sessions
+            {{- end }}
       volumes:
+        {{- if $sessions }}
+        - name: session-storage
+          persistentVolumeClaim:
+            claimName: {{ $sessions.claimName | quote }}
+        {{- end }}
         - name: config
           configMap:
             name: {{ $name }}
