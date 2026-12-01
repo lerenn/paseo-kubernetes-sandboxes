@@ -1,3 +1,4 @@
+import { IncompatibleSandboxApi, negotiateSandboxApi, refusal, sandboxApiHeader, sandboxApiSupported, sandboxApiSupportedHeader } from "./sandbox-api.mjs";
 import { directorySyncMode, storageMount, sessionControllerUID, sessionFinalizer, sessionMappings, sessionStorageRoot, sessionStorage, sessionWriterStopped } from "./session-storage.mjs";
 import { readFileSync } from "node:fs";
 import { createSecureServer } from "node:http2";
@@ -7,7 +8,7 @@ import { createPolicy, podProfileRevision, sandboxName } from "./policy.mjs";
 import { readTLS, reloadTLS } from "./tls.mjs";
 import { createMountSelections, MountUpdateError } from "./profile-mounts.mjs";
 import { buildPod, label, managedBy, requiredProfileMounts } from "./pod.mjs";
-import { createWarmPool, createWithSlot } from "./warm-pool.mjs";
+import { claimOrCold, createWarmPool, createWithSlot, strandedClaims } from "./warm-pool.mjs";
 
 const config = JSON.parse(readFileSync(process.env.CONTROLLER_CONFIG, "utf8"));
 const policy = createPolicy(config);
@@ -85,8 +86,18 @@ const touch = (name, delta = 0) => {
 };
 async function sweep() {
   const names = new Set();
-  for await (const pod of kube.listPods(selector)) {
+  const pods = [];
+  for await (const pod of kube.listPods(selector)) pods.push(pod);
+  const stranded = new Set(strandedClaims(pods));
+  for (const pod of pods) {
     if (pod.metadata.labels?.[label.pool] && !pod.metadata.labels?.[label.assignment]) continue;
+    if (stranded.has(pod)) {
+      const assignment = pod.metadata.labels[label.assignment];
+      await withSandbox(assignment, async () => {
+        if (owns(pod, pod.metadata.labels?.[label.principal])) await kube.deletePod(pod);
+      });
+      continue;
+    }
     const name = pod.metadata.labels?.[label.assignment] ?? pod.metadata.name;
     names.add(name);
     await withSandbox(name, async () => {
@@ -140,7 +151,17 @@ const tlsOptions = () => ({
 });
 const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (request, response) => {
   const path = request.url;
+  response.setHeader(sandboxApiSupportedHeader, sandboxApiSupported);
   if (request.method === "GET" && path === "/healthz") return send(response, 200, { ok: true, type: "controller" });
+  // Serve the level the Gateway's request is written in and echo it on every response, including
+  // command streams. Refuse before acting otherwise.
+  const served = negotiateSandboxApi(request.headers[sandboxApiHeader]);
+  if (served === undefined) {
+    const error = new IncompatibleSandboxApi("Gateway", request.headers[sandboxApiHeader], "controller");
+    console.error(error.message);
+    return send(response, 409, refusal(error));
+  }
+  response.setHeader(sandboxApiHeader, String(served));
   const asserted = request.headers["x-paseo-backend-principal"];
   const principal = asserted === undefined
     ? policy.authenticateDirect(request.headers.authorization)
@@ -268,7 +289,7 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
       }
       if (!pod) await storage.requireUnbound(name);
       if (!pod && desiredProfile.warmPoolCount > 0) {
-        pod = await warmPool.claim(principal, body.profile, name, { root: body.root, gitDir: body.gitDir });
+        pod = await claimOrCold(warmPool, principal, body.profile, name, { root: body.root, gitDir: body.gitDir });
       }
       if (!pod) {
         try {

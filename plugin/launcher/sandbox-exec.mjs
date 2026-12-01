@@ -17,6 +17,9 @@ import { connect } from "node:http2";
 
 const REQUEST = { START: 0, STDIN: 1, RESIZE: 2, EOF: 3, SIGNAL: 4 };
 const RESPONSE = { STDOUT: 1, STDERR: 2, EXIT: 3 };
+// Mirrors controller/sandbox-api.mjs: name the level the request is written in and check the echo.
+const supportedSandboxApis = [2];
+const sandboxApi = 2;
 const fail = (message, code = 64) => {
   process.stderr.write(`sandbox-exec: ${message}\n`);
   process.exit(code);
@@ -109,6 +112,7 @@ try {
   fail("the HTTPS endpoint did not verify as a Sandbox Gateway", 77);
 }
 const stream = session.request({
+  "x-paseo-sandbox-api": String(sandboxApi),
   ":method": "POST",
   ...(options.privileged === undefined ? {} : { "x-paseo-sandbox-privileged": options.privileged }),
   ...(options.profile ? { "x-paseo-sandbox-profile": options.profile } : {}),
@@ -147,6 +151,13 @@ function leave(code) {
 
 stream.on("response", (headers) => {
   clearTimeout(responseTimer);
+  const served = headers["x-paseo-sandbox-api"];
+  if (served !== undefined && !(/^[1-9][0-9]{0,3}$/.test(served) && supportedSandboxApis.includes(Number(served)))) {
+    process.stderr.write(`sandbox-exec: the Gateway speaks sandbox API ${served}, but this plugin supports ` +
+      `${supportedSandboxApis.join(", ")}. Install the plugin release that matches the Gateway.\n`);
+    stream.close();
+    return leave(125);
+  }
   httpStatus = headers[":status"];
   if (httpStatus === 200) {
     if (tty) process.stdin.setRawMode(true);

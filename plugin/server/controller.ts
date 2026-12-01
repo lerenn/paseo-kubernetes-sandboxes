@@ -1,7 +1,12 @@
 import { readFileSync } from "node:fs";
 import { request as httpsRequest } from "node:https";
 import { z } from "zod";
-import { sandboxProfile } from "../shared/contracts.js";
+import { compatibleSandboxApi, initialSandboxApi, levelForPeer, sandboxApiHeader, sandboxApiSupportedHeader, sandboxProfile,
+  supportedSandboxApis } from "../shared/contracts.js";
+
+// The level to write each Gateway's requests at: the oldest level until the Gateway advertises
+// its levels, then the highest shared one.
+const gatewayLevels = new Map<string, number>();
 import type { Connection } from "../shared/settings.js";
 
 export class ControllerError extends Error {
@@ -23,7 +28,8 @@ const statusResponse = z.object({ sandbox: sandboxStatus });
 export type SandboxStatus = z.infer<typeof sandboxStatus>;
 
 // One JSON request to the Gateway. The token is read per call (a rotated file is picked up) and never logged.
-export function call<T>(c: Connection, method: string, path: string, body?: unknown, timeoutMs = 15_000): Promise<T> {
+export function call<T>(c: Connection, method: string, path: string, body?: unknown, timeoutMs = 15_000, retried = false): Promise<T> {
+  const level = gatewayLevels.get(c.controllerUrl) ?? initialSandboxApi;
   return new Promise((resolve, reject) => {
     let token = "";
     let ca: Buffer | undefined;
@@ -43,6 +49,7 @@ export function call<T>(c: Connection, method: string, path: string, body?: unkn
         rejectUnauthorized: true,
         timeout: timeoutMs,
         headers: {
+          [sandboxApiHeader]: String(level),
           ...(token ? { authorization: `Bearer ${token}` } : {}),
           ...(payload ? { "content-type": "application/json", "content-length": Buffer.byteLength(payload) } : {}),
         },
@@ -58,11 +65,22 @@ export function call<T>(c: Connection, method: string, path: string, body?: unkn
         });
         res.on("end", () => {
           const status = res.statusCode ?? 0;
+          const next = levelForPeer(res.headers[sandboxApiSupportedHeader]);
+          if (next !== undefined) gatewayLevels.set(c.controllerUrl, next);
+          if (status !== 409 && !compatibleSandboxApi(res.headers[sandboxApiHeader])) {
+            return reject(new ControllerError(status, `The Gateway speaks sandbox API ${String(res.headers[sandboxApiHeader])}, ` +
+              `but this plugin supports ${supportedSandboxApis.join(", ")}. Install the plugin release that matches the Gateway.`));
+          }
           let parsed;
           try {
             parsed = JSON.parse(Buffer.concat(chunks).toString());
           } catch {
             return reject(new ControllerError(status, "The Gateway returned an invalid response."));
+          }
+          // A refused request was never acted on, so it is safe to resend at the level the Gateway serves.
+          // The body is the same at every level today; see controller/sandbox-api.mjs before adding a level.
+          if (status === 409 && parsed?.sandboxApi && next !== undefined && next !== level && !retried) {
+            return void call<T>(c, method, path, body, timeoutMs, true).then(resolve, reject);
           }
           if (status >= 200 && status < 300) resolve(parsed as T);
           else reject(new ControllerError(status, String(parsed?.error ?? `The Gateway answered ${status}.`)));

@@ -128,3 +128,26 @@ export const setProfileMount = defineRpc({
   input: mountTarget.extend({ id: profileId, enabled: z.boolean(), revision: mountRevision }),
   output: profileMounts,
 });
+
+// The sandbox API levels this plugin speaks to the Gateway, mirrored from controller/sandbox-api.mjs.
+// Requests name the level they are written in; the Gateway echoes it. A missing header means a
+// Gateway from before v0.8.3, which speaks level 2.
+export const sandboxApiHeader = "x-paseo-sandbox-api";
+export const supportedSandboxApis: readonly number[] = [2];
+export const sandboxApi = Math.max(...supportedSandboxApis);
+export const sandboxApiSupportedHeader = "x-paseo-sandbox-api-supported";
+export const initialSandboxApi = Math.min(...supportedSandboxApis);
+
+// The level to write the next request at, given the levels the Gateway advertised. A Gateway
+// without the supported header predates v0.8.3 and reads only level 2.
+export function levelForPeer(advertised: string | string[] | undefined): number | undefined {
+  if (Array.isArray(advertised)) return undefined;
+  const peer = advertised === undefined ? [2]
+    : advertised.split(",").map((part) => part.trim()).filter((part) => /^[1-9][0-9]{0,3}$/.test(part)).map(Number);
+  const shared = peer.filter((value) => supportedSandboxApis.includes(value));
+  return shared.length ? Math.max(...shared) : undefined;
+}
+export function compatibleSandboxApi(value: string | string[] | undefined): boolean {
+  if (value === undefined) return true;
+  return typeof value === "string" && /^[1-9][0-9]{0,3}$/.test(value) && supportedSandboxApis.includes(Number(value));
+}

@@ -26,6 +26,28 @@ export async function createWithSlot(kube, storage, pod) {
   }
 }
 
+// A warm pod is an optimization. If a claim fails, the caller starts a cold pod, unless the
+// claim landed before the error, in which case the claimed pod is kept.
+export async function claimOrCold(pool, principal, profileName, workspace, paths, log = console.error) {
+  try {
+    return await pool.claim(principal, profileName, workspace, paths);
+  } catch (error) {
+    log("Warm claim failed; starting a cold sandbox.", error.message);
+    return pool.assigned(principal, workspace);
+  }
+}
+
+// Warm pods whose claim landed after the controller had already started the workspace's own
+// cold pod, for example when the claim's request timed out on the client. They are never used.
+export function strandedClaims(pods) {
+  const names = new Set(pods.map(({ metadata }) => metadata.name));
+  return pods.filter(({ metadata }) => {
+    const assignment = metadata.labels?.[label.assignment];
+    return assignment && metadata.labels?.[label.pool] && metadata.name !== assignment &&
+      names.has(assignment) && !metadata.deletionTimestamp;
+  });
+}
+
 export function podReady(pod) {
   return !pod.metadata.deletionTimestamp &&
     pod.status?.conditions?.some(({ type, status }) => type === "Ready" && status === "True");

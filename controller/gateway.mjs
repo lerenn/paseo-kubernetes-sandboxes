@@ -1,3 +1,23 @@
+import { compatibleSandboxApi, IncompatibleSandboxApi, initialSandboxApi, levelForPeer, negotiateSandboxApi, refusal,
+  sandboxApiHeader, sandboxApiSupported, sandboxApiSupportedHeader } from "./sandbox-api.mjs";
+
+// The level to write each backend's requests at: the oldest level until the backend advertises
+// its supported levels, then the highest shared one.
+const backendLevels = new Map();
+const levelFor = (route) => backendLevels.get(route.backend) ?? initialSandboxApi;
+// Learn from a controller response; returns whether the level to use changed.
+function recordLevel(route, headers) {
+  const before = levelFor(route);
+  if (!compatibleSandboxApi(headers[sandboxApiHeader]) && headers[":status"] !== 409) {
+    throw new IncompatibleSandboxApi(`controller for backend ${route.backend}`, headers[sandboxApiHeader]);
+  }
+  const next = levelForPeer(headers[sandboxApiSupportedHeader]);
+  if (next === undefined) {
+    throw new IncompatibleSandboxApi(`controller for backend ${route.backend}`, headers[sandboxApiSupportedHeader]);
+  }
+  backendLevels.set(route.backend, next);
+  return next !== before;
+}
 import { createHash, timingSafeEqual, X509Certificate } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { open, readFile, rename } from "node:fs/promises";
@@ -104,26 +124,39 @@ function upstream(load, route, method, path, headers = {}) {
     minVersion: "TLSv1.2",
   });
   session.on("error", () => {});
-  const stream = session.request({ ":method": method, ":path": path, "x-paseo-backend-principal": route.principal, ...headers });
+  const stream = session.request({
+    ":method": method, ":path": path, "x-paseo-backend-principal": route.principal,
+    [sandboxApiHeader]: String(levelFor(route)), ...headers,
+  });
   stream.on("error", () => {});
   stream.once("close", () => session.destroy());
   return stream;
 }
 
-async function backendJson(load, route, method, path, data) {
+async function backendJson(load, route, method, path, data, retried = false) {
   const stream = upstream(load, route, method, path, data ? { "content-type": "application/json" } : {});
   const timer = setTimeout(() => stream.destroy(new Error("Controller request timed out.")), 12_000).unref();
-  let status;
-  stream.on("response", (headers) => { status = headers[":status"]; });
+  let response;
+  stream.on("response", (headers) => { response = headers; });
   stream.end(data ? JSON.stringify(data) : undefined);
+  let status;
+  let result;
+  let changed;
   try {
-    const result = await body(stream, 256 * 1024);
-    if (status === undefined) throw new Error("Missing controller response.");
-    return { status, result };
+    result = await body(stream, 256 * 1024);
+    if (response === undefined) throw new Error("Missing controller response.");
+    status = response[":status"];
+    changed = recordLevel(route, response);
   } finally {
     clearTimeout(timer);
     stream.destroy();
   }
+  // A refused request was never acted on, so it is safe to resend at the level the controller serves.
+  // The body is the same at every level today; see sandbox-api.mjs before adding a level.
+  if (status === 409 && Array.isArray(result?.sandboxApi?.supported) && changed && !retried) {
+    return backendJson(load, route, method, path, data, true);
+  }
+  return { status, result };
 }
 
 function send(response, status, body) {
@@ -140,6 +173,7 @@ function relayExec(request, response, load, route, path) {
     "x-paseo-sandbox-privileged": String(route.privileged),
   });
   const timer = setTimeout(() => stream.destroy(new Error("Controller response timed out.")), 30_000).unref();
+  let rejected = false;
   response.once("close", () => {
     request.unpipe(stream);
     stream.close(constants.NGHTTP2_CANCEL);
@@ -147,6 +181,13 @@ function relayExec(request, response, load, route, path) {
   stream.once("response", (headers) => {
     clearTimeout(timer);
     if (response.destroyed) return;
+    try { recordLevel(route, headers); } catch (error) {
+      console.error(error.message);
+      rejected = true;
+      send(response, 502, { error: error.message });
+      stream.close(constants.NGHTTP2_CANCEL);
+      return;
+    }
     response.writeHead(headers[":status"], {
       "content-type": headers["content-type"] ?? "application/json",
       "cache-control": "no-store",
@@ -156,6 +197,7 @@ function relayExec(request, response, load, route, path) {
   });
   stream.once("close", () => {
     clearTimeout(timer);
+    if (rejected) return;
     if (!response.headersSent) send(response, 503, { error: "Controller stream unavailable." });
     else if (!stream.readableEnded && !response.destroyed) response.stream.close(constants.NGHTTP2_INTERNAL_ERROR);
   });
@@ -197,6 +239,9 @@ export function createGateway({ config, state, tls, load = readFileSync }) {
   async function authorizedProfiles(route) {
     const { status, result } = await backendJson(load, route, "GET", "/v1/profiles");
     if (status === 401 || status === 403) return [];
+    if (status === 409 && typeof result?.error === "string" && Array.isArray(result.sandboxApi?.supported)) {
+      throw Object.assign(new IncompatibleSandboxApi(`controller for backend ${route.backend}`, undefined), { message: result.error });
+    }
     if (status !== 200 || !Array.isArray(result.profiles)) throw new Error("Invalid controller profile response.");
     return result.profiles;
   }
@@ -207,7 +252,14 @@ export function createGateway({ config, state, tls, load = readFileSync }) {
   return createSecureServer({ ...tls, allowHTTP1: true, minVersion: "TLSv1.2" }, async (request, response) => {
     const { method } = request;
     const url = request.url?.replace(/^\/v1\/gateway(?=\/)/, "/v1");
+    response.setHeader(sandboxApiSupportedHeader, sandboxApiSupported);
     if (method === "GET" && (url === "/healthz" || request.url === "/v1/gateway/healthz")) return send(response, 200, { ok: true, type: "gateway" });
+    // Serve the level the plugin's request is written in, and refuse before acting otherwise.
+    const served = negotiateSandboxApi(request.headers[sandboxApiHeader]);
+    if (served === undefined) {
+      return send(response, 409, refusal(new IncompatibleSandboxApi("Paseo plugin", request.headers[sandboxApiHeader])));
+    }
+    response.setHeader(sandboxApiHeader, String(served));
     const principal = authenticate(request.headers.authorization);
     if (!principal) return send(response, 401, { error: "Authentication required." });
 
@@ -220,7 +272,14 @@ export function createGateway({ config, state, tls, load = readFileSync }) {
         const results = new Map();
         const settled = await Promise.allSettled([...discoveries].map(async ([backend, profiles]) =>
           results.set(backend, await profiles)));
-        if (settled.every(({ status }) => status === "rejected")) throw new Error("Controller discovery failed.");
+        for (const { status, reason } of settled) {
+          if (status === "rejected" && reason instanceof IncompatibleSandboxApi) console.error(reason.message);
+        }
+        if (settled.every(({ status }) => status === "rejected")) {
+          const skew = settled.find(({ reason }) => reason instanceof IncompatibleSandboxApi);
+          if (skew) return send(response, 502, { error: skew.reason.message });
+          throw new Error("Controller discovery failed.");
+        }
         const profiles = [];
         for (const route of principal.allowed.values()) {
           const profile = listed(results.get(route.backend) ?? [], route);
@@ -351,7 +410,11 @@ export function createGateway({ config, state, tls, load = readFileSync }) {
         if (locks.get(key) === current) locks.delete(key);
         unlock();
       }
-    } catch {
+    } catch (error) {
+      if (error instanceof IncompatibleSandboxApi) {
+        console.error(error.message);
+        return send(response, 502, { error: error.message });
+      }
       return send(response, 503, { error: "Sandbox gateway operation failed. Check backend and storage availability." });
     }
   });

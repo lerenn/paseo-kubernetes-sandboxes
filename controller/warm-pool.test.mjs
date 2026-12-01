@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { KubernetesError } from "./kubernetes.mjs";
 import { buildPod, label } from "./pod.mjs";
-import { createWarmPool, parseReservations } from "./warm-pool.mjs";
+import { claimOrCold, createWarmPool, strandedClaims, parseReservations } from "./warm-pool.mjs";
 
 const owner = { name: "controller", uid: "owner" };
 const worktree = { claimName: "data", basePath: "/home/paseo/.paseo/worktrees", subPath: "worktrees", pathDepth: 2 };
@@ -200,4 +200,33 @@ test("a Kubernetes failure while creating keeps the valid inventory and the pods
   ready(kube, first);
   const claimed = await pool.claim("daemon", "standard", "ws", { root: first.metadata.annotations["paseo.dev/worktree"], gitDir: reservation(1).gitDir });
   assert.equal(claimed.metadata.uid, first.metadata.uid);
+});
+
+test("a failed warm claim falls back to a cold start unless the claim already landed", async () => {
+  const logs = [];
+  const log = (...args) => logs.push(args.join(" "));
+  const failing = (assigned) => ({
+    async claim() { throw new Error("API server unavailable"); },
+    async assigned() { return assigned; },
+  });
+  assert.equal(await claimOrCold(failing(null), "daemon", "standard", "sbx-a", {}, log), null);
+  const landed = { metadata: { name: "sbx-" + "1".repeat(32) } };
+  assert.equal(await claimOrCold(failing(landed), "daemon", "standard", "sbx-a", {}, log), landed);
+  assert.match(logs[0], /Warm claim failed; starting a cold sandbox\. API server unavailable/);
+  const warm = { metadata: { name: "sbx-" + "2".repeat(32) } };
+  assert.equal(await claimOrCold({ async claim() { return warm; } }, "daemon", "standard", "sbx-a", {}, log), warm);
+  await assert.rejects(claimOrCold({ async claim() { throw new Error("x"); }, async assigned() { throw new Error("down"); } },
+    "daemon", "standard", "sbx-a", {}, log), /down/);
+});
+
+test("a warm pod claimed after its workspace's cold pod started is stranded and only that pod", () => {
+  const pod = (name, labels = {}, extra = {}) => ({ metadata: { name, labels, ...extra } });
+  const workspace = "sbx-" + "a".repeat(32);
+  const cold = pod(workspace);
+  const stranded = pod("sbx-" + "1".repeat(32), { [label.pool]: "standard", [label.assignment]: workspace });
+  const inUse = pod("sbx-" + "2".repeat(32), { [label.pool]: "standard", [label.assignment]: "sbx-" + "b".repeat(32) });
+  const unclaimed = pod("sbx-" + "3".repeat(32), { [label.pool]: "standard" });
+  const leaving = pod("sbx-" + "4".repeat(32), { [label.pool]: "standard", [label.assignment]: workspace }, { deletionTimestamp: "now" });
+  assert.deepEqual(strandedClaims([cold, stranded, inUse, unclaimed, leaving]), [stranded]);
+  assert.deepEqual(strandedClaims([stranded, inUse]), []);
 });

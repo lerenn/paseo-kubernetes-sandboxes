@@ -24,7 +24,7 @@ async function listen(server) {
   return `https://127.0.0.1:${server.address().port}`;
 }
 
-async function fixture(t, { commandFixture = false, launchFailure } = {}) {
+async function fixture(t, { commandFixture = false, launchFailure, controllerApi, controllerSupported, refuseApi = false } = {}) {
   const state = mkdtempSync(join(tmpdir(), "paseo-gateway-"));
   t.after(() => rmSync(state, { recursive: true, force: true }));
   const openssl = (...args) => execFileSync("openssl", args, { cwd: state, stdio: "ignore" });
@@ -64,6 +64,14 @@ async function fixture(t, { commandFixture = false, launchFailure } = {}) {
       assert.equal(req.headers.authorization, undefined);
       const owner = policy.authenticateGateway(req.socket, req.headers["x-paseo-backend-principal"]);
       accesses.push([name, req.method, req.url, owner]);
+      assert.equal(req.headers["x-paseo-sandbox-api"], "2");
+      const api = typeof controllerApi === "function" ? controllerApi(req) : controllerApi;
+      if (api !== undefined) res.setHeader("x-paseo-sandbox-api", api);
+      if (controllerSupported !== undefined) res.setHeader("x-paseo-sandbox-api-supported", controllerSupported);
+      if (refuseApi) {
+        res.writeHead(409, { "content-type": "application/json" });
+        return res.end(JSON.stringify({ error: "The Gateway speaks sandbox API 2, but this controller supports 3. Upgrade the Gateway, every backend and the Paseo plugin to the same release.", sandboxApi: { supported: [3] } }));
+      }
       const reply = (status, data) => {
         res.writeHead(status, { "content-type": "application/json" });
         res.end(JSON.stringify(data));
@@ -143,14 +151,14 @@ async function fixture(t, { commandFixture = false, launchFailure } = {}) {
   }
   await start();
   t.after(stop);
-  function call(method, path, user, data) {
+  function call(method, path, user, data, headers = {}) {
     return new Promise((resolve, reject) => {
       const req = request(url + path, { method, ca, agent: false, headers: {
-        ...auth(token(user)), ...(data ? { "content-type": "application/json" } : {}),
+        ...auth(token(user)), ...(data ? { "content-type": "application/json" } : {}), ...headers,
       } }, async (res) => {
         const chunks = [];
         for await (const chunk of res) chunks.push(chunk);
-        resolve([res.statusCode, JSON.parse(Buffer.concat(chunks))]);
+        resolve(Object.defineProperty([res.statusCode, JSON.parse(Buffer.concat(chunks))], "headers", { value: res.headers }));
       });
       req.on("error", reject);
       req.end(data ? JSON.stringify(data) : undefined);
@@ -299,4 +307,66 @@ test("gateway scopes mount reads and edits to authorized aliases and forwards on
   assert.ok(accesses.some(([backend, method, path, owner]) =>
     backend === "safe" && method === "PUT" && path === "/v1/profiles/shared/mounts" && owner === "alice"));
   assert.ok(!readdirSync(state).some((file) => file.endsWith(".json")));
+});
+
+test("gateway and controllers refuse an unsupported sandbox API level loudly and accept older peers", { timeout: 10000 }, async (t) => {
+  const current = await fixture(t, { controllerApi: "2" });
+  const launch = { profile: "standard", root: "/workspace/example" };
+  const response = await current.call("PUT", path, "A", launch);
+  const [status] = response;
+  const { headers } = response;
+  assert.equal(status, 200);
+  assert.equal(headers["x-paseo-sandbox-api"], "2");
+  // A plugin from before the handshake sends no header; a future plugin is told what to install.
+  assert.equal((await current.call("GET", "/v1/profiles", "A"))[0], 200);
+  const [refused, refusal] = await current.call("GET", "/v1/profiles", "A", undefined, { "x-paseo-sandbox-api": "3" });
+  assert.equal(refused, 409);
+  assert.match(refusal.error, /Paseo plugin speaks sandbox API 3, but this Gateway supports 2/);
+
+  // A controller on an unsupported level fails every operation with its backend and both levels named.
+  const skewed = await fixture(t, { controllerApi: "3" });
+  for (const [method, target, data] of [["GET", "/v1/profiles"], ["PUT", path, launch]]) {
+    const [code, body] = await skewed.call(method, target, "A", data);
+    assert.equal(code, 502, method + " " + target);
+    assert.match(body.error, /controller for backend safe speaks sandbox API 3, but this Gateway supports 2\. Upgrade the Gateway, every backend and the Paseo plugin/);
+  }
+  // The refused launch saved no route, so the Gateway reports no sandbox without contacting the controller.
+  assert.deepEqual(await skewed.call("GET", path, "A"), [200, { sandbox: null }]);
+
+  // A request is served at the level it names, and the health check answers any prober.
+  const named = await current.call("GET", "/v1/profiles", "A", undefined, { "x-paseo-sandbox-api": "2" });
+  assert.equal(named[0], 200);
+  assert.equal(named.headers["x-paseo-sandbox-api"], "2");
+  const [offered, offerRefusal] = await current.call("GET", "/v1/profiles", "A", undefined, { "x-paseo-sandbox-api": "2,3" });
+  assert.equal(offered, 409);
+  assert.deepEqual(offerRefusal.sandboxApi, { supported: [2] });
+  assert.equal((await current.call("GET", "/healthz", "X", undefined, { "x-paseo-sandbox-api": "9" }))[0], 200);
+
+  // A newer controller that still serves level 2 is used at level 2; one that dropped it is refused.
+  const newer = await fixture(t, { controllerApi: "2", controllerSupported: "2,3" });
+  assert.equal((await newer.call("PUT", path, "A", launch))[0], 200);
+  const dropped = await fixture(t, { controllerApi: "3", controllerSupported: "3" });
+  const [droppedStatus, droppedBody] = await dropped.call("PUT", path, "A", launch);
+  assert.equal(droppedStatus, 502);
+  assert.match(droppedBody.error, /controller for backend safe speaks sandbox API 3/);
+
+  // A controller that refuses the Gateway's offer is reported with its own message, not a generic failure.
+  const refusing = await fixture(t, { refuseApi: true });
+  const [code, body] = await refusing.call("GET", "/v1/profiles", "A");
+  assert.equal(code, 502);
+  assert.match(body.error, /this controller supports 3\. Upgrade the Gateway/);
+});
+
+test("the Gateway refuses a command stream from a controller on an unsupported sandbox API level", { timeout: 10000 }, async (t) => {
+  const { call, address, ca } = await fixture(t, { controllerApi: (req) => req.method === "POST" ? "3" : "2" });
+  assert.equal((await call("PUT", path, "A", { profile: "standard", root: "/workspace/example" }))[0], 200);
+  const session = connect(address(), { ca });
+  t.after(() => session.destroy());
+  const stream = session.request({ ":method": "POST", ":path": path + "/exec", ...auth(token("A")),
+    "content-type": "application/octet-stream" });
+  const [headers] = await once(stream, "response");
+  const chunks = [];
+  for await (const chunk of stream) chunks.push(chunk);
+  assert.equal(headers[":status"], 502);
+  assert.match(JSON.parse(Buffer.concat(chunks)).error, /controller for backend safe speaks sandbox API 3/);
 });
