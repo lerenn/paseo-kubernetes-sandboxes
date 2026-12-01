@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { compatibleSandboxApi, IncompatibleSandboxApi, negotiateSandboxApi, refusal, sandboxApi,
-  supportedSandboxApis } from "./sandbox-api.mjs";
+import { compatibleSandboxApi, IncompatibleSandboxApi, initialSandboxApi, levelForPeer, negotiateSandboxApi, refusal,
+  sandboxApi, sandboxApiSupported, supportedSandboxApis } from "./sandbox-api.mjs";
 
 test("a request is served at exactly the level it names, and a missing level is the pre-handshake level 2", () => {
   assert.equal(sandboxApi, Math.max(...supportedSandboxApis));
@@ -18,4 +18,15 @@ test("a request is served at exactly the level it names, and a missing level is 
     "Upgrade the Gateway, every backend and the Paseo plugin to the same release.");
   assert.deepEqual(refusal(error), { error: error.message, sandboxApi: { supported: [2] } });
   assert.match(new IncompatibleSandboxApi("controller for backend safe", undefined).message, /API 2 \(no version header\).*this Gateway/);
+});
+
+test("a requester starts at its oldest level and moves to the highest level the peer advertises", () => {
+  assert.equal(initialSandboxApi, Math.min(...supportedSandboxApis));
+  assert.equal(sandboxApiSupported, supportedSandboxApis.join(","));
+  // A peer from before v0.8.3 advertises nothing and reads only level 2.
+  assert.equal(levelForPeer(undefined), 2);
+  assert.equal(levelForPeer("2"), 2);
+  assert.equal(levelForPeer("1,2,3"), 2);
+  assert.equal(levelForPeer(" 2 , 9 "), 2);
+  for (const advertised of ["3", "1", "", "x"]) assert.equal(levelForPeer(advertised), undefined, advertised);
 });

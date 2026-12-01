@@ -24,7 +24,7 @@ async function listen(server) {
   return `https://127.0.0.1:${server.address().port}`;
 }
 
-async function fixture(t, { commandFixture = false, launchFailure, controllerApi, refuseApi = false } = {}) {
+async function fixture(t, { commandFixture = false, launchFailure, controllerApi, controllerSupported, refuseApi = false } = {}) {
   const state = mkdtempSync(join(tmpdir(), "paseo-gateway-"));
   t.after(() => rmSync(state, { recursive: true, force: true }));
   const openssl = (...args) => execFileSync("openssl", args, { cwd: state, stdio: "ignore" });
@@ -67,6 +67,7 @@ async function fixture(t, { commandFixture = false, launchFailure, controllerApi
       assert.equal(req.headers["x-paseo-sandbox-api"], "2");
       const api = typeof controllerApi === "function" ? controllerApi(req) : controllerApi;
       if (api !== undefined) res.setHeader("x-paseo-sandbox-api", api);
+      if (controllerSupported !== undefined) res.setHeader("x-paseo-sandbox-api-supported", controllerSupported);
       if (refuseApi) {
         res.writeHead(409, { "content-type": "application/json" });
         return res.end(JSON.stringify({ error: "The Gateway speaks sandbox API 2, but this controller supports 3. Upgrade the Gateway, every backend and the Paseo plugin to the same release.", sandboxApi: { supported: [3] } }));
@@ -340,6 +341,14 @@ test("gateway and controllers refuse an unsupported sandbox API level loudly and
   assert.equal(offered, 409);
   assert.deepEqual(offerRefusal.sandboxApi, { supported: [2] });
   assert.equal((await current.call("GET", "/healthz", "X", undefined, { "x-paseo-sandbox-api": "9" }))[0], 200);
+
+  // A newer controller that still serves level 2 is used at level 2; one that dropped it is refused.
+  const newer = await fixture(t, { controllerApi: "2", controllerSupported: "2,3" });
+  assert.equal((await newer.call("PUT", path, "A", launch))[0], 200);
+  const dropped = await fixture(t, { controllerApi: "3", controllerSupported: "3" });
+  const [droppedStatus, droppedBody] = await dropped.call("PUT", path, "A", launch);
+  assert.equal(droppedStatus, 502);
+  assert.match(droppedBody.error, /controller for backend safe speaks sandbox API 3/);
 
   // A controller that refuses the Gateway's offer is reported with its own message, not a generic failure.
   const refusing = await fixture(t, { refuseApi: true });

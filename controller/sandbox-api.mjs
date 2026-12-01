@@ -3,14 +3,17 @@
 // Every request names, in x-paseo-sandbox-api, the one level its body and path are written in.
 // The responder serves exactly that level if it supports it, and echoes it on the response.
 // Otherwise it refuses before acting, with an error that names both sides and a sandboxApi field
-// listing the levels it does support. A requester that supports several levels writes each
-// request at the level the peer last echoed, defaulting to its own newest level. Bump the level
+// listing the levels it does support. Every response also lists the responder's supported levels
+// in x-paseo-sandbox-api-supported. A requester starts at its oldest level, which every peer
+// since v0.8.0 reads correctly, moves to the highest shared level once it sees the peer's list,
+// and after a refusal steps to the highest shared level and retries once. Bump the level
 // for any incompatible change to a field the other side relies on, and keep the previous level
 // supported for one release so that components can be upgraded one at a time.
 //
 // Releases before v0.8.3 send no header and are read as level 2, the level of v0.8.0 to v0.8.2.
 // v0.7.x controllers also send none but speak level 1; they cannot be detected and are unsupported.
 export const sandboxApiHeader = "x-paseo-sandbox-api";
+export const sandboxApiSupportedHeader = "x-paseo-sandbox-api-supported";
 export const supportedSandboxApis = Object.freeze([2]);
 export const sandboxApi = Math.max(...supportedSandboxApis);
 const legacySandboxApi = 2;
@@ -40,3 +43,16 @@ export class IncompatibleSandboxApi extends Error {
       "Upgrade the Gateway, every backend and the Paseo plugin to the same release.");
   }
 }
+
+export const sandboxApiSupported = supportedSandboxApis.join(",");
+
+// As a requester: the level to write the next request at, given what the peer advertised.
+// A peer without the supported header predates v0.8.3 and reads only level 2.
+export function levelForPeer(advertised) {
+  const peer = advertised === undefined ? [legacySandboxApi] : String(advertised).split(",").map((part) => part.trim())
+    .filter((part) => level.test(part)).map(Number);
+  const shared = peer.filter((value) => supportedSandboxApis.includes(value));
+  return shared.length ? Math.max(...shared) : undefined;
+}
+
+export const initialSandboxApi = Math.min(...supportedSandboxApis);

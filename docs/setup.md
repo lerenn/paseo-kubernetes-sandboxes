@@ -38,7 +38,8 @@ Keep the Gateway, every backend and the Paseo plugin on the same release. From v
 
 - Each request names the level it is written in.
 - The responder serves that level and echoes it, or refuses before acting, with an error that names both sides. The Gateway reports a controller mismatch to Paseo as HTTP 502 and refuses a plugin it can't serve with HTTP 409, and logs both.
-- The Gateway writes its requests to each backend at the level that backend last echoed.
+- Every response also lists the levels the responder supports.
+- The Gateway and the plugin start at their oldest level and switch to the highest level they share with the other side once they have seen its list. After a refusal they resend once at that level, which is safe because a refused request was never acted on.
 - Every release keeps the previous level for one more release, so you can upgrade the components one at a time.
 - Health checks don't take part, so probes keep working across levels.
 

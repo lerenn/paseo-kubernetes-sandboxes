@@ -1,11 +1,22 @@
-import { compatibleSandboxApi, IncompatibleSandboxApi, negotiateSandboxApi, refusal, sandboxApi, sandboxApiHeader } from "./sandbox-api.mjs";
+import { compatibleSandboxApi, IncompatibleSandboxApi, initialSandboxApi, levelForPeer, negotiateSandboxApi, refusal,
+  sandboxApiHeader, sandboxApiSupported, sandboxApiSupportedHeader } from "./sandbox-api.mjs";
 
-// The level each backend last echoed. Requests to a backend are written at that level.
+// The level to write each backend's requests at: the oldest level until the backend advertises
+// its supported levels, then the highest shared one.
 const backendLevels = new Map();
-const levelFor = (route) => backendLevels.get(route.backend) ?? sandboxApi;
-function recordLevel(route, value) {
-  if (!compatibleSandboxApi(value)) throw new IncompatibleSandboxApi(`controller for backend ${route.backend}`, value);
-  if (value !== undefined) backendLevels.set(route.backend, Number(value));
+const levelFor = (route) => backendLevels.get(route.backend) ?? initialSandboxApi;
+// Learn from a controller response; returns whether the level to use changed.
+function recordLevel(route, headers) {
+  const before = levelFor(route);
+  if (!compatibleSandboxApi(headers[sandboxApiHeader]) && headers[":status"] !== 409) {
+    throw new IncompatibleSandboxApi(`controller for backend ${route.backend}`, headers[sandboxApiHeader]);
+  }
+  const next = levelForPeer(headers[sandboxApiSupportedHeader]);
+  if (next === undefined) {
+    throw new IncompatibleSandboxApi(`controller for backend ${route.backend}`, headers[sandboxApiSupportedHeader]);
+  }
+  backendLevels.set(route.backend, next);
+  return next !== before;
 }
 import { createHash, timingSafeEqual, X509Certificate } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -122,22 +133,29 @@ function upstream(load, route, method, path, headers = {}) {
   return stream;
 }
 
-async function backendJson(load, route, method, path, data) {
+async function backendJson(load, route, method, path, data, retried = false) {
   const stream = upstream(load, route, method, path, data ? { "content-type": "application/json" } : {});
   const timer = setTimeout(() => stream.destroy(new Error("Controller request timed out.")), 12_000).unref();
-  let status;
-  let api;
-  stream.on("response", (headers) => { status = headers[":status"]; api = headers[sandboxApiHeader]; });
+  let response;
+  stream.on("response", (headers) => { response = headers; });
   stream.end(data ? JSON.stringify(data) : undefined);
+  let status;
+  let result;
+  let changed;
   try {
-    const result = await body(stream, 256 * 1024);
-    if (status === undefined) throw new Error("Missing controller response.");
-    recordLevel(route, api);
-    return { status, result };
+    result = await body(stream, 256 * 1024);
+    if (response === undefined) throw new Error("Missing controller response.");
+    status = response[":status"];
+    changed = recordLevel(route, response);
   } finally {
     clearTimeout(timer);
     stream.destroy();
   }
+  // A refused request was never acted on, so it is safe to resend at the level the controller serves.
+  if (status === 409 && Array.isArray(result?.sandboxApi?.supported) && changed && !retried) {
+    return backendJson(load, route, method, path, data, true);
+  }
+  return { status, result };
 }
 
 function send(response, status, body) {
@@ -162,7 +180,7 @@ function relayExec(request, response, load, route, path) {
   stream.once("response", (headers) => {
     clearTimeout(timer);
     if (response.destroyed) return;
-    try { recordLevel(route, headers[sandboxApiHeader]); } catch (error) {
+    try { recordLevel(route, headers); } catch (error) {
       console.error(error.message);
       rejected = true;
       send(response, 502, { error: error.message });
@@ -233,6 +251,7 @@ export function createGateway({ config, state, tls, load = readFileSync }) {
   return createSecureServer({ ...tls, allowHTTP1: true, minVersion: "TLSv1.2" }, async (request, response) => {
     const { method } = request;
     const url = request.url?.replace(/^\/v1\/gateway(?=\/)/, "/v1");
+    response.setHeader(sandboxApiSupportedHeader, sandboxApiSupported);
     if (method === "GET" && (url === "/healthz" || request.url === "/v1/gateway/healthz")) return send(response, 200, { ok: true, type: "gateway" });
     // Serve the level the plugin's request is written in, and refuse before acting otherwise.
     const served = negotiateSandboxApi(request.headers[sandboxApiHeader]);
