@@ -18,6 +18,9 @@ const deps: HookDeps = {
   configuration: async () => config,
   repo: async () => ({ root: "/wt/a", gitDir: "/repos/a/.git" }),
   ensure: async () => {},
+  // Never read or write the developer's real provider files.
+  syncCredentials: async () => {},
+  credentialRevision: async () => "0".repeat(64),
 };
 const launch = { workspaceId: "w1", cwd: "/wt/a/sub", env: { FOO: "secret-value" } };
 

@@ -51,6 +51,8 @@ test("each controller profile keeps warmPoolCount checkouts for its most recent 
     let counts: Record<string, number> = { docker: 2 };
     const assigned = new Set<string>();
     const planner = createWarmPlanner({
+      syncCredentials: async () => {},
+      credentialRevision: async () => "0".repeat(64),
       configuration: async () => ({ connections: [connection] }) as unknown as Configuration,
       store, stateDirectory: join(root, "state"), intervalMs: 3_600_000,
       discover: async () => Object.entries(counts).map(([id, warmPoolCount]) =>
@@ -99,6 +101,8 @@ test("each controller profile keeps warmPoolCount checkouts for its most recent 
     // Disabling the pool retires its unclaimed checkouts.
     counts = {};
     const restarted = createWarmPlanner({
+      syncCredentials: async () => {},
+      credentialRevision: async () => "0".repeat(64),
       configuration: async () => ({ connections: [connection] }) as unknown as Configuration,
       store, stateDirectory: join(root, "state"), intervalMs: 3_600_000,
       discover: async () => [], publish: async () => ({ reservations: [] }),
@@ -124,6 +128,8 @@ test("a Local draft prepares one unbound checkout and is preferred for claims", 
     execFileSync("git", ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "i"]);
     const { store } = fakeStore();
     const planner = createWarmPlanner({
+      syncCredentials: async () => {},
+      credentialRevision: async () => "0".repeat(64),
       configuration: async () => ({ connections: [] }) as unknown as Configuration,
       store, stateDirectory: join(root, "state"), intervalMs: 3_600_000,
     });

@@ -1,6 +1,7 @@
 import { isConfigured, profileRequiredMessage, workspaceRoute, type Configuration } from "../shared/settings.js";
 import { ensureSandbox, getSandbox, profiles } from "./controller.js";
 import { credentialRevision } from "./provider-files.js";
+import { syncCredentialMirror } from "./credential-mirror.js";
 import { resolveRepo, type RepoInfo } from "./repo.js";
 import { buildWrap, forwardableEnv, type Wrap } from "./launch.js";
 
@@ -9,6 +10,7 @@ export type HookDeps = {
   repo?(cwd: string): Promise<RepoInfo>;
   ensure?: typeof ensureSandbox;
   credentialRevision?: typeof credentialRevision;
+  syncCredentials?: () => Promise<unknown>;
   status?: typeof getSandbox;
   profiles?: typeof profiles;
   // Paseo gives hooks 30 seconds; stop waiting for a starting sandbox before that.
@@ -59,6 +61,8 @@ export async function wrapFor(deps: HookDeps, input: LaunchInput): Promise<Wrap 
         throw new Error("The saved profile is unavailable or its privilege level changed. Select an authorized profile in Kubernetes Sandbox → Workspaces.");
       }
     }
+    // Sandboxes mount the credential mirror; bring it up to date before any pod starts or command runs.
+    await (deps.syncCredentials ?? syncCredentialMirror)().catch(() => undefined);
     if (input.reuseOnly) {
       const sandbox = await (deps.status ?? getSandbox)(connection, input.workspaceId);
       if (!sandbox?.ready || sandbox.deleting || sandbox.profile !== workspace.profile) return undefined;

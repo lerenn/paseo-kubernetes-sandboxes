@@ -5,6 +5,7 @@ import { z } from "zod";
 import { isConfigured, type Configuration, type NamedConnection } from "../shared/settings.js";
 import { call, profiles } from "./controller.js";
 import { credentialRevision } from "./provider-files.js";
+import { syncCredentialMirror } from "./credential-mirror.js";
 import { qualifyBaseRef, type PoolKey, type Reservation, type ReservationStore } from "./prepared-worktree.js";
 
 // How warm pods pick a project and base ref:
@@ -40,6 +41,8 @@ export function createWarmPlanner(options: {
   stateDirectory: string;
   discover?: typeof profiles;
   publish?: (connection: NamedConnection, body: unknown) => Promise<unknown>;
+  syncCredentials?: () => Promise<unknown>;
+  credentialRevision?: typeof credentialRevision;
   intervalMs?: number;
 }) {
   const { store, stateDirectory } = options;
@@ -121,6 +124,7 @@ export function createWarmPlanner(options: {
       }
     }
     let prepared = false;
+    let synced = false;
     const prepareOnce = async (target: { projectId: string; repo: string; ref: string }, pool: PoolKey | null) => {
       if (prepared || stopped) return;
       prepared = true;
@@ -146,9 +150,14 @@ export function createWarmPlanner(options: {
       const published = store.list().filter((r) => sameKey(r.pool, pool) &&
         (r.phase === "ready" || (r.phase === "claimed" && !r.released && (r.claimedAt ?? 0) > Date.now() - claimedGraceMs)));
       try {
+        // Keep sandbox credentials current before any warm pod is created from them.
+        if (!synced) {
+          synced = true;
+          await (options.syncCredentials ?? syncCredentialMirror)().catch(() => undefined);
+        }
         const response = states.parse(await publish(connection, {
           profile: pool.profile,
-          credentialRevision: await credentialRevision(pool.connectionId, pool.profile),
+          credentialRevision: await (options.credentialRevision ?? credentialRevision)(pool.connectionId, pool.profile),
           reservations: published.map((r) => ({ id: r.id, root: r.path, gitDir: r.commonDir, claimed: r.phase === "claimed" })),
         }));
         for (const { id, state } of response.reservations) {
