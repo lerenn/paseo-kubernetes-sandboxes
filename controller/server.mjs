@@ -55,15 +55,19 @@ const mounts = await createMountSelections({
     mountRecord = await kube.saveConfigMapData(mountRecord, { "selections.json": JSON.stringify(next) });
   },
 });
-const persistenceProfiles = Object.values(config.profiles).flatMap(({ sessionPersistence }) =>
-  sessionPersistence ? [sessionPersistence] : []);
-if (persistenceProfiles.some(({ claimName, gid }) =>
-  claimName !== persistenceProfiles[0].claimName || gid !== persistenceProfiles[0].gid)) {
+const persistenceProfiles = Object.values(config.profiles).map(({ sessionPersistence }) => sessionPersistence);
+if (persistenceProfiles.some((profile) => !profile?.harnesses.claude || !profile.harnesses.codex)) {
+  throw new Error("Every backend profile requires durable Claude and Codex session storage. Upgrade the backend configuration.");
+}
+const [{ claimName, gid }] = persistenceProfiles;
+if (persistenceProfiles.some((profile) => profile.claimName !== claimName || profile.gid !== gid)) {
   throw new Error("Profiles on the same controller must share session storage and GID.");
 }
-const storage = persistenceProfiles.length ? await sessionStorage(sessionStorageRoot, {
-  uid: sessionControllerUID, gid: persistenceProfiles[0].gid,
-}) : undefined;
+const mountInfo = readFileSync("/proc/self/mountinfo", "utf8").split("\n");
+if (!mountInfo.some((entry) => entry.split(" ")[4] === sessionStorageRoot)) {
+  throw new Error("Mount the durable session PVC at " + sessionStorageRoot + " before starting the controller.");
+}
+const storage = await sessionStorage(sessionStorageRoot, { uid: sessionControllerUID, gid });
 const warmPool = createWarmPool({ kube, owner, selector, owns, storage, effectiveMounts: mounts.effective });
 const hasWarmPools = Object.values(config.profiles).some((profile) => profile.trustedSharedProjects && profile.warmPoolCount);
 
@@ -248,15 +252,14 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
         }
         if (response.destroyed) return;
         const standby = Boolean(pod.metadata.labels[label.pool]);
-        if (profile.sessionPersistence && standby) await storage.activate(pod.metadata.name, name, sessionMappings(profile.sessionPersistence));
+        const mappings = sessionMappings(profile.sessionPersistence);
+        if (standby) await storage.activate(pod.metadata.name, name, mappings);
         touch(name, 1);
         response.once("close", () => touch(name, -1));
         return serveExec(request, response, {
           root: pod.metadata.annotations["paseo.dev/worktree"], namespace, pod: pod.metadata.name, open: openExec,
           keepEnvironment: profile.docker?.enabled ? ["DOCKER_HOST", "DOCKER_CONTEXT"] : [],
-          ...(profile.sessionPersistence && {
-            sessions: { mappings: sessionMappings(profile.sessionPersistence), workspace: name, standby },
-          }),
+          sessions: { mappings, workspace: name, standby },
         });
       }
       if (request.method === "GET") return send(response, 200, { sandbox: status(pod) });
@@ -272,7 +275,7 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
       if (!pod) {
         try {
           const optional = mounts.effective(principal, body.profile);
-          if (desiredProfile.sessionPersistence) await storage.prepareCold(name, sessionMappings(desiredProfile.sessionPersistence));
+          await storage.prepareCold(name, sessionMappings(desiredProfile.sessionPersistence));
           pod = await kube.createPod(optional.length
             ? buildPod(name, principal, body.profile, desiredProfile, body, owner, undefined, optional)
             : desired);
@@ -285,7 +288,7 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
       if (Object.entries(desired.metadata.annotations).some(([key, value]) => pod.metadata.annotations?.[key] !== value) || !owns(pod, principal)) {
         return send(response, 409, { error: "Remove the existing sandbox before changing its profile or workspace paths." });
       }
-      if (desiredProfile.sessionPersistence && usesPool && !pod.metadata.deletionTimestamp) {
+      if (usesPool && !pod.metadata.deletionTimestamp) {
         await storage.activate(pod.metadata.name, name, sessionMappings(desiredProfile.sessionPersistence));
       }
       touch(name);
@@ -350,4 +353,4 @@ async function scheduleSessionRetirement() {
   }
   setTimeout(scheduleSessionRetirement, 1000).unref();
 }
-if (storage) void scheduleSessionRetirement();
+void scheduleSessionRetirement();

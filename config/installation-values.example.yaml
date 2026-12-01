@@ -34,6 +34,9 @@ controllers:
     # alias: standard  # Set only to retain a public ID that differs from the controller key.
     # Main workspace container image. deploymentImage overrides the controller binary image.
     image: ghcr.io/your-org/paseo-sandbox:stable
+    sessionStorage:
+      # Pre-provision and initialize a separate claim in this backend namespace.
+      claimName: paseo-workspace-sessions
     profile:
       id: standard
       worktree:
@@ -61,6 +64,10 @@ controllers:
       #     subPath: samples/v1
       #     mountPath: /home/paseo/mounts/sample-data
       container:
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000
+          runAsGroup: 1000
         # Requests and limits for each workspace's main container.
         resources:
           requests:
@@ -85,6 +92,9 @@ controllers:
     # clusterDisplayName: Docker cluster display name
     # For guest admission, pin deploymentImage, image and profile.docker.image to approved digests.
     image: ghcr.io/your-org/paseo-sandbox-with-docker-cli:stable
+    sessionStorage:
+      # Pre-provision and initialize a separate claim in this backend namespace.
+      claimName: paseo-workspace-sessions
     profile:
       id: docker
       # admission:
@@ -105,6 +115,10 @@ controllers:
             cpu: 500m
             memory: 512Mi
       container:
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000
+          runAsGroup: 1000
         resources:
           requests:
             cpu: 500m

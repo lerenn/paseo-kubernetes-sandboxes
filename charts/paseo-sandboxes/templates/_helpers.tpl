@@ -121,16 +121,32 @@
     {{- $_ := unset $profile.sharedHome "providers" -}}
   {{- end -}}
   {{- if hasKey $profile "sessionPersistence" -}}
-    {{- $sessions := $profile.sessionPersistence -}}
-    {{- if not (and (kindIs "map" $sessions) (kindIs "string" $sessions.claimName) (regexMatch (include "sandbox.profileIDPattern" $) $sessions.claimName) (regexMatch "^[1-9][0-9]*$" (toString $sessions.gid)) (kindIs "map" $sessions.harnesses) $sessions.harnesses) -}}
-      {{- fail "sessionPersistence requires a dedicated PVC claimName, numeric sandbox gid and harnesses map." -}}
-    {{- end -}}
-    {{- range $harness, $mapping := $sessions.harnesses -}}
-      {{- if not (and (has $harness (list "claude" "codex")) (kindIs "map" $mapping) (kindIs "string" $mapping.configDir) (hasPrefix "/" $mapping.configDir)) -}}
-        {{- fail "sessionPersistence.harnesses requires a claude or codex mapping with absolute configDir." -}}
-      {{- end -}}
+    {{- fail "Move profile.sessionPersistence storage settings to controller.sessionStorage; Claude and Codex session persistence is required." -}}
+  {{- end -}}
+  {{- $storage := default dict (default dict $.Values.controller).sessionStorage -}}
+  {{- if not (and (kindIs "map" $storage) (kindIs "string" $storage.claimName) (regexMatch (include "sandbox.profileIDPattern" $) $storage.claimName)) -}}
+    {{- fail "Set controller.sessionStorage.claimName to a dedicated, initialized session PVC before installing or upgrading a backend." -}}
+  {{- end -}}
+  {{- if omit $storage "claimName" "gid" "claudeConfigDir" "codexConfigDir" -}}
+    {{- fail "controller.sessionStorage accepts claimName, gid, claudeConfigDir and codexConfigDir." -}}
+  {{- end -}}
+  {{- $gid := get (merge $storage (dict "gid" 1000)) "gid" -}}
+  {{- $harnesses := dict "claude" (dict "configDir" (default "/home/paseo/.claude" $storage.claudeConfigDir)) "codex" (dict "configDir" (default "/home/paseo/.codex" $storage.codexConfigDir)) -}}
+  {{- if not (regexMatch "^[1-9][0-9]*$" (toString $gid)) -}}
+    {{- fail "controller.sessionStorage.gid must be a positive numeric group ID." -}}
+  {{- end -}}
+  {{- range $mapping := $harnesses -}}
+    {{- if not (and (kindIs "string" $mapping.configDir) (hasPrefix "/" $mapping.configDir)) -}}
+      {{- fail "Session storage config directories must be absolute paths." -}}
     {{- end -}}
   {{- end -}}
+  {{- $podSecurity := default dict (default dict $profile.podSpec).securityContext -}}
+  {{- $mainSecurity := default dict (default dict $profile.container).securityContext -}}
+  {{- $security := mergeOverwrite (deepCopy $podSecurity) $mainSecurity -}}
+  {{- if or (not (regexMatch "^[1-9][0-9]*$" (toString $security.runAsUser))) (eq (int $security.runAsUser) 10001) (ne (int $security.runAsGroup) (int $gid)) (hasKey $podSecurity "fsGroup") -}}
+    {{- fail "Configure a non-root sandbox runAsUser other than 10001 and runAsGroup matching controller.sessionStorage.gid, with no pod fsGroup." -}}
+  {{- end -}}
+  {{- $_ := set $profile "sessionPersistence" (dict "claimName" $storage.claimName "gid" (int $gid) "harnesses" $harnesses) -}}
   {{- $_ := set $resolved $name $profile -}}
 {{- end -}}
 {{- $resolved | toJson -}}

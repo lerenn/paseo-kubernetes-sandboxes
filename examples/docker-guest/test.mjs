@@ -54,8 +54,18 @@ const profile = {
   docker: { enabled: true, image: image("docker-dind", "3"), sizeLimit: "10Gi" },
   podSpec: { serviceAccountName: "default" },
 };
+const sessionStorage = { claimName: "paseo-transcripts" };
+const withSessionStorage = (spec) => ({
+  ...spec,
+  container: { ...spec.container, securityContext: { runAsUser: 1000, runAsGroup: 1000 } },
+  sessionPersistence: {
+    ...sessionStorage, gid: 1000,
+    harnesses: { claude: { configDir: "/home/paseo/.claude" }, codex: { configDir: "/home/paseo/.codex" } },
+  },
+});
 const profileName = generated ? "guest" : "docker";
 if (generated) {
+  Object.assign(profile, withSessionStorage(profile));
   Object.assign(profile.worktree, { claimName: "fixture-worktree", basePath: "/fixture/trees", subPath: "nested/worktrees" });
   Object.assign(profile.repository, { claimName: "fixture-repository", basePath: "/fixture/repos", subPath: "nested/repos" });
   Object.assign(profile.docker, { socketGroup: 1000, storageDriver: "overlay2", sizeLimit: "5Gi" });
@@ -104,6 +114,14 @@ const controllerPod = {
   },
 };
 
+const storedController = structuredClone(controllerPod);
+const storedMain = storedController.spec.containers[0];
+Object.assign(storedMain.securityContext, { runAsUser: 10001, runAsGroup: 1000 });
+storedMain.volumeMounts.push({ name: "session-storage", mountPath: "/sessions" });
+storedController.spec.volumes.push({
+  name: "session-storage", persistentVolumeClaim: { claimName: sessionStorage.claimName },
+});
+
 function install(args) {
   const input = kubectl([...args, "--dry-run=client", "-o", "json"]);
   kubectl(["apply", "-f", "-"], { input });
@@ -117,6 +135,7 @@ function helmValues(profile, ...args) {
     controller: {
       tlsSecretName: "serving",
       gatewayClientCASecretName: "client-ca",
+      sessionStorage,
       ...profile,
       principals: { testing: { gatewayIdentity: "gateway.test", profiles: [profileName] } },
     },
@@ -125,7 +144,7 @@ function helmValues(profile, ...args) {
 }
 
 function helm(profile, ...args) {
-  const { image, ...spec } = profile;
+  const { image, sessionPersistence, ...spec } = withSessionStorage(profile);
   return helmValues({ image, profile: { id: profileName, ...spec } }, ...args);
 }
 
@@ -146,6 +165,9 @@ function installChart(profile, ...args) {
 
 if (generated) {
   const enabled = { ...profile, admission: { enabled: true } };
+  const withoutStorage = helm(enabled, "--set", "controller.sessionStorage.claimName=");
+  assert.notEqual(withoutStorage.status, 0);
+  assert.match(withoutStorage.stderr, /dedicated, initialized session PVC/);
   const policyKinds = /^kind: ValidatingAdmissionPolicy(?:Binding)?$/gm;
   const rendered = helm(enabled);
   assert.equal(rendered.status, 0, rendered.stderr);
@@ -165,11 +187,11 @@ if (generated) {
     assert.equal(disabled.status, 0, disabled.stderr);
     assert.doesNotMatch(disabled.stdout, policyKinds);
   }
-  const legacyRoot = helmValues({ profiles: { [profileName]: profile } }, "--set-json",
+  const legacyRoot = helmValues({ profiles: { [profileName]: { ...profile, sessionPersistence: undefined } } }, "--set-json",
     `docker.admission=${JSON.stringify({ enabled: true, profile: profileName })}`);
   const legacyScoped = helmValues({
     image: "registry.example.invalid/other-workspace:stable",
-    profiles: { [profileName]: enabled },
+    profiles: { [profileName]: { ...enabled, sessionPersistence: undefined } },
   });
   for (const legacy of [legacyRoot, legacyScoped]) {
     assert.equal(legacy.status, 0, legacy.stderr);
@@ -228,7 +250,7 @@ function dryRun(object, { namespace = guest, user = identity, denied } = {}) {
 const ordinary = { apiVersion: "v1", kind: "Pod", metadata: { name: "ordinary" },
   spec: { containers: [{ name: "main", image: "registry.example.invalid/ordinary:1" }] } };
 const policyDenial = /The Docker guest admits only/;
-dryRun(controllerPod, { user: replicasetController });
+dryRun(generated ? storedController : controllerPod, { user: replicasetController });
 await eventually(() => dryRun(ordinary, { user: "test-author", denied: policyDenial }));
 dryRun(pod(), { denied: /violates PodSecurity/ });
 kubectl(["label", "namespace", guest, "pod-security.kubernetes.io/enforce=privileged", "--overwrite"]);
@@ -326,11 +348,10 @@ if (!generated) {
   const alteredController = structuredClone(controllerPod);
   alteredController.spec.containers[0].env = [];
   await eventually(() => dryRun(alteredController, { user: replicasetController, denied: new RegExp(newPolicy) }));
-  dryRun(withHome());
-  dryRun(controllerPod, { user: replicasetController });
+  dryRun(withHome(), { denied: new RegExp(newPolicy) });
   kubectl(["delete", "validatingadmissionpolicybinding", policyName]);
-  await eventually(() => dryRun(ordinary, { user: "test-author", denied: new RegExp(newPolicy) }));
-  dryRun(withHome());
+  await eventually(() => dryRun(pod(gitPath, withSessionStorage(optedIn))));
+  dryRun(storedController, { user: replicasetController });
 }
 if (generated) {
   const mcpRelay = {
@@ -361,24 +382,8 @@ if (generated) {
   await eventually(() => dryRun(withHome()));
   dryRun(relayed(), { denied: policyDenial });
 
-  const withTranscripts = {
-    ...optedIn,
-    container: { securityContext: { runAsUser: 1000, runAsGroup: 1000 } },
-    sessionPersistence: { claimName: "paseo-transcripts", gid: 1000, harnesses: { claude: { configDir: "/home/paseo/.claude" }, codex: { configDir: "/home/paseo/.codex" } } },
-  };
-  const transcriptPod = () => pod(gitPath, withTranscripts);
-  const controllerWithTranscripts = structuredClone(controllerPod);
-  controllerWithTranscripts.spec.containers[0].securityContext.runAsUser = 10001;
-  controllerWithTranscripts.spec.containers[0].securityContext.runAsGroup = 1000;
-  controllerWithTranscripts.spec.containers[0].volumeMounts.push({
-    name: "session-storage", mountPath: "/sessions",
-  });
-  controllerWithTranscripts.spec.volumes.push({
-    name: "session-storage", persistentVolumeClaim: { claimName: "paseo-transcripts" },
-  });
-  installChart(withTranscripts);
-  await eventually(() => dryRun(transcriptPod()));
-  dryRun(controllerWithTranscripts, { user: replicasetController });
+  const transcriptPod = withHome;
+  dryRun(storedController, { user: replicasetController });
   for (const change of [
     (p) => delete p.spec.containers[0].volumeMounts.find((m) => m.name === "session-storage").subPath,
     (p) => p.spec.containers[0].volumeMounts.find((m) => m.name === "session-storage").subPath = "workspaces/sbx-" + "1".repeat(32),
