@@ -348,6 +348,13 @@ patchWarm({ metadata: { labels: { "paseo.dev/assignment": "sbx-" + "2".repeat(32
 patchWarm({ metadata: { labels: { "paseo.dev/assignment": "sbx-" + "2".repeat(32) },
   annotations: { "paseo.dev/worktree": profile.worktree.basePath + "/other" } } }, { denied: updateDenial });
 patchWarm({ metadata: { labels: { "paseo.dev/reservation": null } } }, { denied: updateDenial });
+// Labels that vCluster or a CNI back-sync may change from any identity; the controller's
+// selector labels and every paseo.dev/* label stay frozen.
+patchWarm({ metadata: { labels: { "topology.example.com/zone": "a" } } }, { user: "test-author" });
+patchWarm({ metadata: { labels: { "app.kubernetes.io/managed-by": "other" } } }, { user: "test-author", denied: updateDenial });
+patchWarm({ metadata: { labels: { "app.kubernetes.io/instance": null } } }, { denied: updateDenial });
+patchWarm({ metadata: { labels: { "paseo.dev/extra": "x" } } }, { denied: updateDenial });
+patchWarm({ metadata: { labels: { "paseo.dev/assignment": "sbx-" + "2".repeat(32), "topology.example.com/zone": "a" } } });
 patchWarm(assign("sbx-" + "2".repeat(32)), { dryRun: false });
 patchWarm(assign("sbx-" + "3".repeat(32)), { denied: updateDenial });
 patchWarm({ metadata: { labels: { "paseo.dev/assignment": null } } }, { denied: updateDenial });
