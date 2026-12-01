@@ -1,4 +1,4 @@
-import { compatibleSandboxApi, IncompatibleSandboxApi, sandboxApi, sandboxApiHeader } from "./sandbox-api.mjs";
+import { compatibleSandboxApi, IncompatibleSandboxApi, negotiateSandboxApi, sandboxApiHeader, sandboxApiOffer } from "./sandbox-api.mjs";
 import { createHash, timingSafeEqual, X509Certificate } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { open, readFile, rename } from "node:fs/promises";
@@ -107,7 +107,7 @@ function upstream(load, route, method, path, headers = {}) {
   session.on("error", () => {});
   const stream = session.request({
     ":method": method, ":path": path, "x-paseo-backend-principal": route.principal,
-    [sandboxApiHeader]: String(sandboxApi), ...headers,
+    [sandboxApiHeader]: sandboxApiOffer, ...headers,
   });
   stream.on("error", () => {});
   stream.once("close", () => session.destroy());
@@ -134,7 +134,7 @@ async function backendJson(load, route, method, path, data) {
 
 function send(response, status, body) {
   if (response.destroyed || response.writableEnded) return;
-  response.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", [sandboxApiHeader]: String(sandboxApi) });
+  response.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
   response.end(JSON.stringify(body));
 }
 
@@ -165,7 +165,6 @@ function relayExec(request, response, load, route, path) {
     response.writeHead(headers[":status"], {
       "content-type": headers["content-type"] ?? "application/json",
       "cache-control": "no-store",
-      [sandboxApiHeader]: String(sandboxApi),
     });
     response.flushHeaders();
     stream.pipe(response);
@@ -214,6 +213,9 @@ export function createGateway({ config, state, tls, load = readFileSync }) {
   async function authorizedProfiles(route) {
     const { status, result } = await backendJson(load, route, "GET", "/v1/profiles");
     if (status === 401 || status === 403) return [];
+    if (status === 409 && typeof result?.error === "string" && /sandbox API/.test(result.error)) {
+      throw Object.assign(new IncompatibleSandboxApi(`controller for backend ${route.backend}`, undefined), { message: result.error });
+    }
     if (status !== 200 || !Array.isArray(result.profiles)) throw new Error("Invalid controller profile response.");
     return result.profiles;
   }
@@ -224,11 +226,14 @@ export function createGateway({ config, state, tls, load = readFileSync }) {
   return createSecureServer({ ...tls, allowHTTP1: true, minVersion: "TLSv1.2" }, async (request, response) => {
     const { method } = request;
     const url = request.url?.replace(/^\/v1\/gateway(?=\/)/, "/v1");
-    if (method === "GET" && (url === "/healthz" || request.url === "/v1/gateway/healthz")) return send(response, 200, { ok: true, type: "gateway" });
-    if (!compatibleSandboxApi(request.headers[sandboxApiHeader])) {
+    // Serve the highest level the plugin offers, and refuse before acting when none is shared.
+    const served = negotiateSandboxApi(request.headers[sandboxApiHeader]);
+    if (served === undefined) {
       const error = new IncompatibleSandboxApi("Paseo plugin", request.headers[sandboxApiHeader]);
       return send(response, 409, { error: error.message });
     }
+    response.setHeader(sandboxApiHeader, String(served));
+    if (method === "GET" && (url === "/healthz" || request.url === "/v1/gateway/healthz")) return send(response, 200, { ok: true, type: "gateway" });
     const principal = authenticate(request.headers.authorization);
     if (!principal) return send(response, 401, { error: "Authentication required." });
 

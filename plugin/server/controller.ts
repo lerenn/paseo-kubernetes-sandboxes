@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { request as httpsRequest } from "node:https";
 import { z } from "zod";
-import { compatibleSandboxApi, sandboxApi, sandboxApiHeader, sandboxProfile, supportedSandboxApis } from "../shared/contracts.js";
+import { compatibleSandboxApi, sandboxApiHeader, sandboxApiOffer, sandboxProfile, supportedSandboxApis } from "../shared/contracts.js";
 import type { Connection } from "../shared/settings.js";
 
 export class ControllerError extends Error {
@@ -43,7 +43,7 @@ export function call<T>(c: Connection, method: string, path: string, body?: unkn
         rejectUnauthorized: true,
         timeout: timeoutMs,
         headers: {
-          [sandboxApiHeader]: String(sandboxApi),
+          [sandboxApiHeader]: sandboxApiOffer,
           ...(token ? { authorization: `Bearer ${token}` } : {}),
           ...(payload ? { "content-type": "application/json", "content-length": Buffer.byteLength(payload) } : {}),
         },

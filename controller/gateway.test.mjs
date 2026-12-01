@@ -24,7 +24,7 @@ async function listen(server) {
   return `https://127.0.0.1:${server.address().port}`;
 }
 
-async function fixture(t, { commandFixture = false, launchFailure, controllerApi } = {}) {
+async function fixture(t, { commandFixture = false, launchFailure, controllerApi, refuseApi = false } = {}) {
   const state = mkdtempSync(join(tmpdir(), "paseo-gateway-"));
   t.after(() => rmSync(state, { recursive: true, force: true }));
   const openssl = (...args) => execFileSync("openssl", args, { cwd: state, stdio: "ignore" });
@@ -65,7 +65,12 @@ async function fixture(t, { commandFixture = false, launchFailure, controllerApi
       const owner = policy.authenticateGateway(req.socket, req.headers["x-paseo-backend-principal"]);
       accesses.push([name, req.method, req.url, owner]);
       assert.equal(req.headers["x-paseo-sandbox-api"], "2");
-      if (controllerApi !== undefined) res.setHeader("x-paseo-sandbox-api", controllerApi);
+      const api = typeof controllerApi === "function" ? controllerApi(req) : controllerApi;
+      if (api !== undefined) res.setHeader("x-paseo-sandbox-api", api);
+      if (refuseApi) {
+        res.writeHead(409, { "content-type": "application/json" });
+        return res.end(JSON.stringify({ error: "The Gateway speaks sandbox API 2, but this controller supports 3. Upgrade the Gateway, every backend and the Paseo plugin to the same release." }));
+      }
       const reply = (status, data) => {
         res.writeHead(status, { "content-type": "application/json" });
         res.end(JSON.stringify(data));
@@ -322,8 +327,35 @@ test("gateway and controllers refuse an unsupported sandbox API level loudly and
   for (const [method, target, data] of [["GET", "/v1/profiles"], ["PUT", path, launch]]) {
     const [code, body] = await skewed.call(method, target, "A", data);
     assert.equal(code, 502, method + " " + target);
-    assert.match(body.error, /controller for backend safe speaks sandbox API 3, but this Gateway supports 2\. Upgrade the Gateway and every backend/);
+    assert.match(body.error, /controller for backend safe speaks sandbox API 3, but this Gateway supports 2\. Upgrade the Gateway, every backend and the Paseo plugin/);
   }
   // The refused launch saved no route, so the Gateway reports no sandbox without contacting the controller.
   assert.deepEqual(await skewed.call("GET", path, "A"), [200, { sandbox: null }]);
+
+  // An older plugin's single-level offer is served at that level.
+  const older = await current.call("GET", "/v1/profiles", "A", undefined, { "x-paseo-sandbox-api": "2" });
+  assert.equal(older[0], 200);
+  assert.equal(older.headers["x-paseo-sandbox-api"], "2");
+  const future = await current.call("GET", "/v1/profiles", "A", undefined, { "x-paseo-sandbox-api": "2,3" });
+  assert.equal(future.headers["x-paseo-sandbox-api"], "2");
+
+  // A controller that refuses the Gateway's offer is reported with its own message, not a generic failure.
+  const refusing = await fixture(t, { refuseApi: true });
+  const [code, body] = await refusing.call("GET", "/v1/profiles", "A");
+  assert.equal(code, 502);
+  assert.match(body.error, /this controller supports 3\. Upgrade the Gateway/);
+});
+
+test("the Gateway refuses a command stream from a controller on an unsupported sandbox API level", { timeout: 10000 }, async (t) => {
+  const { call, address, ca } = await fixture(t, { controllerApi: (req) => req.method === "POST" ? "3" : "2" });
+  assert.equal((await call("PUT", path, "A", { profile: "standard", root: "/workspace/example" }))[0], 200);
+  const session = connect(address(), { ca });
+  t.after(() => session.destroy());
+  const stream = session.request({ ":method": "POST", ":path": path + "/exec", ...auth(token("A")),
+    "content-type": "application/octet-stream" });
+  const [headers] = await once(stream, "response");
+  const chunks = [];
+  for await (const chunk of stream) chunks.push(chunk);
+  assert.equal(headers[":status"], 502);
+  assert.match(JSON.parse(Buffer.concat(chunks)).error, /controller for backend safe speaks sandbox API 3/);
 });

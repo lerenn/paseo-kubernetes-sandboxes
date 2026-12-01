@@ -37,6 +37,17 @@ export async function claimOrCold(pool, principal, profileName, workspace, paths
   }
 }
 
+// Warm pods whose claim landed after the controller had already started the workspace's own
+// cold pod, for example when the claim's request timed out on the client. They are never used.
+export function strandedClaims(pods) {
+  const names = new Set(pods.map(({ metadata }) => metadata.name));
+  return pods.filter(({ metadata }) => {
+    const assignment = metadata.labels?.[label.assignment];
+    return assignment && metadata.labels?.[label.pool] && metadata.name !== assignment &&
+      names.has(assignment) && !metadata.deletionTimestamp;
+  });
+}
+
 export function podReady(pod) {
   return !pod.metadata.deletionTimestamp &&
     pod.status?.conditions?.some(({ type, status }) => type === "Ready" && status === "True");

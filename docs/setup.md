@@ -34,7 +34,14 @@ scripts/helm-installation values.yaml gateway upgrade --install gateway "$chart"
 scripts/helm-installation values.yaml standard upgrade --install standard "$chart" --wait
 ```
 
-Keep the Gateway, every backend and the Paseo plugin on the same release. From v0.8.3 they exchange a sandbox API level on every request. A component that receives a level it doesn't support refuses the request with an error that names both levels. A Gateway reports this as HTTP 502 for a controller, or 409 for the plugin, and logs it. Components from v0.8.0 to v0.8.3 send no level and are accepted as level 2, so you can upgrade one component at a time within the v0.8 series. Controllers from v0.7.x are not supported by a v0.8 Gateway: upgrade them before or together with the Gateway, with launches paused.
+Keep the Gateway, every backend and the Paseo plugin on the same release. From v0.8.3 they negotiate a sandbox API level on every request:
+
+- Each requester offers every level it supports.
+- The responder serves the highest shared level and echoes it.
+- If no level is shared, the responder refuses before acting, with an error that names both sides. The Gateway reports a controller mismatch to Paseo as HTTP 502 and refuses a plugin it can't serve with HTTP 409, and logs both.
+- Every release keeps the previous level for one more release, so you can upgrade the components one at a time.
+
+Components from v0.8.0 to v0.8.2 send no level and are treated as level 2. Controllers from v0.7.x also send none but speak an older protocol. A v0.8 Gateway cannot detect them, so upgrade v0.7.x backends before or together with the Gateway, with launches paused.
 
 If a controller cannot claim a warm pod, for example because the Kubernetes API fails during the claim, it starts a cold pod for the workspace instead.
 

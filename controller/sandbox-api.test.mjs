@@ -1,17 +1,23 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { compatibleSandboxApi, IncompatibleSandboxApi, peerSandboxApi, sandboxApi, supportedSandboxApis } from "./sandbox-api.mjs";
+import { compatibleSandboxApi, IncompatibleSandboxApi, negotiateSandboxApi, sandboxApi, sandboxApiOffer,
+  supportedSandboxApis } from "./sandbox-api.mjs";
 
-test("sandbox API levels: a missing header is the last pre-handshake level, and junk is unsupported", () => {
-  assert.ok(supportedSandboxApis.includes(sandboxApi));
-  assert.equal(peerSandboxApi(undefined), 2);
-  assert.equal(peerSandboxApi("2"), 2);
-  for (const value of ["", "0", "02", "2.0", "x", "99999", "1e1"]) assert.ok(Number.isNaN(peerSandboxApi(value)), value);
+test("sandbox API negotiation serves the highest shared level and treats a missing offer as level 2", () => {
+  assert.equal(sandboxApi, Math.max(...supportedSandboxApis));
+  assert.equal(sandboxApiOffer, supportedSandboxApis.join(","));
+  assert.equal(negotiateSandboxApi(undefined), 2);
+  assert.equal(negotiateSandboxApi("2"), 2);
+  assert.equal(negotiateSandboxApi("1,2,3"), 2);
+  assert.equal(negotiateSandboxApi(" 2 , 3"), 2);
+  for (const offer of ["1", "3", "3,4", "", "x", "2,x", "02", "2.0", ["2"]]) {
+    assert.equal(negotiateSandboxApi(offer), undefined, JSON.stringify(offer));
+  }
   assert.equal(compatibleSandboxApi(undefined), true);
-  assert.equal(compatibleSandboxApi(String(sandboxApi)), true);
-  assert.equal(compatibleSandboxApi("1"), false);
-  assert.equal(compatibleSandboxApi("3"), false);
-  assert.match(new IncompatibleSandboxApi("Gateway", "3").message,
-    /^The Gateway speaks sandbox API 3, but this controller supports 2\. Upgrade the Gateway and every backend to the same release\.$/);
+  assert.equal(compatibleSandboxApi("2"), true);
+  for (const echoed of ["1", "3", "2,3", "", "x"]) assert.equal(compatibleSandboxApi(echoed), false, echoed);
+  assert.equal(new IncompatibleSandboxApi("Gateway", "3", "controller").message,
+    "The Gateway speaks sandbox API 3, but this controller supports 2. " +
+    "Upgrade the Gateway, every backend and the Paseo plugin to the same release.");
   assert.match(new IncompatibleSandboxApi("controller for backend safe", undefined).message, /API 2 \(no version header\).*this Gateway/);
 });
