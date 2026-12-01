@@ -2,7 +2,7 @@ import { absolutePath, pathsOverlap, profileRevision } from "./policy.mjs";
 
 const id = /^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$/;
 const optionalRoot = "/home/paseo/mounts";
-const sensitive = /(?:^|\/)(?:\.[^/]+|[^/]*(?:auth|credential|secret|token|password|private[-_]?key)[^/]*)(?:\/|$)/i;
+const sensitive = /(?:^|\/)(?:\.[^/]+|[^/]*(?:auth|credential|secret|token|password|kubeconfig|id_rsa|id_ed25519|private[-_]?key)[^/]*|[^/]+\.(?:pem|key|p12|pfx|kdbx))(?:\/|$)/i;
 const matches = (a, b) => pathsOverlap(a, b) || a === "/" || b === "/";
 
 export function mountMappings(profile) {
@@ -39,7 +39,7 @@ export function validateOptionalMounts(profile) {
         typeof mount.subPath !== "string" || !/^[\w.-]+(?:\/[\w.-]+)*$/.test(mount.subPath) ||
         mount.subPath.length > 1024 || mount.subPath.split("/").some((part) => part === "." || part === "..") ||
         !absolutePath(mount.mountPath) || !mount.mountPath.startsWith(optionalRoot + "/") ||
-        !/^[\w./-]+$/.test(mount.mountPath) || !["ro", "rw"].includes(mount.access ?? "ro") ||
+        !/^[\w./-]+$/.test(mount.mountPath) || (mount.access !== undefined && !["ro", "rw"].includes(mount.access)) ||
         (mount.allowSensitive !== undefined && typeof mount.allowSensitive !== "boolean") ||
         ((sensitive.test(mount.subPath) || sensitive.test(mount.mountPath)) && mount.allowSensitive !== true)) {
       throw new Error("Optional mounts require an exact approved PVC subpath, access, and destination below /home/paseo/mounts.");

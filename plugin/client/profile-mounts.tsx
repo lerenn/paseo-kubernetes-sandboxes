@@ -24,7 +24,10 @@ export function ProfileMounts({ theme, connectionId, connectionName, profile, la
   const query = useQuery({ queryKey, queryFn: () => read(target), enabled: expanded, retry: false });
   const update = useMutation({
     mutationFn: (change: { id: string; enabled: boolean; revision: string }) => set({ ...target, ...change }),
-    onSuccess: (mounts) => cache.setQueryData(queryKey, mounts),
+    onSuccess: async (mounts) => {
+      await cache.cancelQueries({ queryKey, exact: true });
+      cache.setQueryData(queryKey, mounts);
+    },
   });
   const mounts = query.data;
   const text = { color: theme.colors.foregroundMuted, fontSize: 14, lineHeight: 21 };

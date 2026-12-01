@@ -8,8 +8,11 @@
 {{- if not (and (kindIs "map" $profile.docker) (kindIs "bool" $profile.docker.enabled) $profile.docker.enabled) }}
 {{- fail "Docker admission requires a dedicated backend with exactly one Docker-enabled profile." }}
 {{- end }}
-{{- if or ($rawProfile.warmPoolCount | default 0 | int) $profile.sidecars $profile.trustedSharedProjects $profile.optionalMounts }}
+{{- if or ($rawProfile.warmPoolCount | default 0 | int) $profile.sidecars $profile.trustedSharedProjects }}
 {{- fail "Docker admission requires warmPoolCount=0 and no additional sidecars or trusted projects." }}
+{{- end }}
+{{- if $profile.optionalMounts }}
+{{- fail "Docker admission does not permit optional mounts." }}
 {{- end }}
 {{- $pod := default dict $profile.podSpec }}
 {{- if or (omit $pod "serviceAccountName" "imagePullSecrets" "securityContext" "nodeSelector" "affinity" "tolerations" "topologySpreadConstraints") (and $pod.serviceAccountName (ne $pod.serviceAccountName "default")) (get (default dict $profile.container) "volumeMounts") (get (default dict $profile.container) "volumeDevices") }}

@@ -53,6 +53,13 @@ controllers:
       #       basePath: /srv/paseo/projects
       #       subPath: projects
       warmPoolCount: 0
+      # Optional mounts use a dedicated PVC and exact pre-approved subpaths.
+      # Access defaults to ro.
+      # optionalMounts:
+      #   sample-data:
+      #     claimName: approved-datasets
+      #     subPath: samples/v1
+      #     mountPath: /home/paseo/mounts/sample-data
       container:
         # Requests and limits for each workspace's main container.
         resources:
@@ -67,6 +74,7 @@ controllers:
       paseo-daemon:
         gatewayIdentity: sandbox-gateway.paseo-sandboxes.svc
         profiles: [standard]
+        # mountEditors: [standard]
 
   docker:
     namespace:

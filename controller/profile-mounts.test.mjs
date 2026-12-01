@@ -26,7 +26,7 @@ const fixture = () => ({
 test("installation policies constrain sources, access and overlapping destinations", () => {
   for (const change of [
     { subPath: "../escape" }, { subPath: "/samples" }, { subPath: "samples//one" },
-    { subPath: "samples/.ssh" }, { subPath: "samples/credentials" }, { access: "write" },
+    { subPath: "samples/.ssh" }, { subPath: "samples/credentials" }, { access: "write" }, { access: null }, { subPath: "samples/identity.pem" },
     { claimName: "data" }, { claimName: "session-state" }, { claimName: "home" },
     { mountPath: "/home/paseo/.paseo/projects" }, { mountPath: "/etc/sample" },
     { mountPath: "/home/paseo/mounts/../.paseo" }, { mountPath: "/home/paseo/mounts" },

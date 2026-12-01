@@ -132,3 +132,22 @@ helm template standard "$chart" -n legacy-standard -f "$dir/backend-values.yaml"
 yq -r 'select(.kind == "Namespace").metadata.name' "$dir/raw-render.yaml" | grep -Fx 'legacy-standard'
 "$helper" "$dir/legacy-gateway.yaml" gateway template gateway "$chart" --set namespace.create=true > "$dir/owned-legacy.yaml"
 yq -r 'select(.kind == "Namespace").metadata.name' "$dir/owned-legacy.yaml" | grep -Fx paseo-sandboxes
+
+# Mount edits only opt the selected backend into the dedicated state ConfigMap.
+"$helper" "$values" standard template standard "$chart" \
+  --set-json 'controller.profile.optionalMounts={"samples":{"claimName":"datasets","subPath":"approved/samples","mountPath":"/home/paseo/mounts/samples"}}' \
+  --set 'controller.principals.paseo-daemon.mountEditors={standard}' > "$dir/mounts.yaml"
+state=$(yq -r 'select(.kind == "ConfigMap" and .metadata.annotations."helm.sh/resource-policy" == "keep").metadata.name' "$dir/mounts.yaml")
+test "$state" = standard-sandbox-controller-mounts
+yq -o=json 'select(.kind == "Role")' "$dir/mounts.yaml" | jq -e --arg state "$state" '
+  any(.rules[]; .resources == ["configmaps"] and .resourceNames == [$state] and .verbs == ["get", "patch"])
+'
+yq -o=json 'select(.kind == "Deployment")' "$dir/mounts.yaml" | jq -e --arg state "$state" '
+  any(.spec.template.spec.containers[0].env[]; .name == "MOUNT_SELECTIONS_CONFIG_MAP" and .value == $state)
+'
+for id in standard docker gateway; do
+  if grep -Fq MOUNT_SELECTIONS_CONFIG_MAP "$dir/$id.yaml"; then
+    echo "Mount state was enabled for a release without approved optional mounts." >&2
+    exit 1
+  fi
+done
