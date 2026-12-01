@@ -1,7 +1,7 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { controllerCheck, executionOptions, prepareSettingsSave, profileMounts, readProfileMounts, setProfileMount, sandboxStop, workspacesList, type SandboxState } from "./shared/contracts.js";
+import { controllerCheck, executionOptions, prepareCheckout, prepareSettingsSave, profileMounts, readProfileMounts, setProfileMount, sandboxStop, workspacesList, type SandboxState } from "./shared/contracts.js";
 import { isConfigured, workspaceRoute, sandboxSettings, type Configuration } from "./shared/settings.js";
 import { call, getSandbox, health, profiles, stopSandbox, type SandboxStatus } from "./server/controller.js";
 import { checkController } from "./server/check.js";
@@ -9,9 +9,9 @@ import { wrapFor, type LaunchInput } from "./server/hooks.js";
 
 import { executionChoice, executionKey, executionProfiles, withWorkspaceExecution } from "./shared/execution.js";
 import type { PaseoApi } from "@getpaseo/client";
-import { createWarmPoolPublisher } from "./server/warm-pool.js";
+import { createWarmPlanner } from "./server/warm-pool.js";
 import { prepareWorkspaceCreation, workspaceCreationExecution } from "./server/workspace-creation.js";
-import { createPreparedWorktreePool } from "./server/prepared-worktree.js";
+import { createReservationStore } from "./server/prepared-worktree.js";
 import { checkRoutingChange } from "./server/routing.js";
 
 function state(sandbox: SandboxStatus): SandboxState {
@@ -28,11 +28,23 @@ export default function contribute(server: PluginServerContext) {
     if (result.status !== "ready") throw new Error("Kubernetes Sandbox settings are invalid. Open Kubernetes Sandbox to fix them.");
     return result.values;
   }
-  const warmPool = createWarmPoolPublisher(configuration);
-  warmPool.start();
-  const prepared = createPreparedWorktreePool(process.env.PASEO_SANDBOX_PREPARED_WORKTREE_CONFIG ??
-    join(process.env.PASEO_HOME ?? join(homedir(), ".paseo"), "sandbox-prepared-worktree.json"));
-  prepared.start();
+  // Prepared checkouts are built into New workspace; warm pods of every profile mount one each.
+  const worktreesBase = join(process.env.PASEO_HOME ?? join(homedir(), ".paseo"), "worktrees");
+  const reservations = createReservationStore(worktreesBase);
+  const planner = createWarmPlanner({
+    configuration, store: reservations, stateDirectory: join(worktreesBase, ".sandbox-reservations"),
+  });
+  void planner.start().catch(() => console.error("Kubernetes Sandbox could not load prepared checkouts."));
+  async function gitProject(paseo: PaseoApi, projectId: string | undefined) {
+    if (!projectId) return undefined;
+    const { projects } = await paseo.projects.list();
+    return projects.find((entry) => entry.projectId === projectId && entry.projectKind === "git");
+  }
+  server.handle(prepareCheckout, async ({ projectId, ref, execution }, { paseo }) => {
+    const project = await gitProject(paseo, projectId);
+    if (project) await planner.draft(project.projectId, project.projectRootPath, ref, execution);
+    return {};
+  });
   // Hold launches until the settings write changes the revision or the client disappears.
   let save: { revision: string; expires: number } | undefined;
   let routingOperations = 0;
@@ -44,17 +56,14 @@ export default function contribute(server: PluginServerContext) {
         throw new Error("Kubernetes Sandbox routing is being saved. Retry the launch.");
       }
       const config = await configuration();
-      const poolRevision: NonNullable<Parameters<typeof wrapFor>[0]["poolRevision"]> =
-        (connection, profile, { root, gitDir }) =>
-          warmPool.forLaunch(connection, profile, paseo, root, gitDir);
       const id = input.workspaceId;
       if (config.workspaces.some((workspace) => workspace.id === id) || config.localWorkspaces.includes(id)) {
-        return await wrapFor({ configuration: async () => config, poolRevision }, input);
+        return await wrapFor({ configuration: async () => config }, input);
       }
       const workspace = await paseo.workspaces.ref(id).refresh();
       if (!workspace) throw new Error("Kubernetes Sandbox could not read the workspace execution route.");
       const effective = withWorkspaceExecution(config, [workspace]);
-      return await wrapFor({ configuration: async () => effective, poolRevision }, input);
+      return await wrapFor({ configuration: async () => effective }, input);
     } finally {
       routingOperations--;
     }
@@ -166,27 +175,23 @@ export default function contribute(server: PluginServerContext) {
   });
 
   const removers = [
-    server.addHook("workspace.create.before", async ({ request }) => {
-      let trustedProfiles: string[] = [];
-      const preparedRequest = await prepareWorkspaceCreation(await configuration(), request, async (...args) => {
-        const allowed = await profiles(...args);
-        trustedProfiles = allowed.filter((option) => option.trustedSharedProjects && !option.privileged)
-          .map((option) => option.id);
-        return allowed;
-      });
-      if (!preparedRequest) return;
-      const choice = executionChoice.parse(preparedRequest.metadata[executionKey]);
-      const source = preparedRequest.source;
-      if (choice === "local" || choice.privileged || source.kind !== "worktree" || source.action === "checkout" ||
-          source.checkoutSource || source.githubPrNumber || source.branchName ||
-          !trustedProfiles.includes(choice.profile)) return preparedRequest;
-      const path = await prepared.claim({
-        projectId: source.projectId, cwd: source.cwd, baseBranch: source.refName ?? source.baseBranch,
-        connectionId: choice.connectionId, profile: choice.profile,
-        key: request.idempotencyKey ?? request.workspaceId,
-      });
-      if (!path) return preparedRequest;
-      return { ...preparedRequest, source: { kind: "directory", path, projectId: source.projectId } };
+    server.registerWorktreeManager({
+      create: (request) => reservations.claim(request,
+        request.kind === "branch-off" ? planner.preference(request.sourceCheckout, request.baseRef) : undefined),
+    }),
+    server.addHook("workspace.create.before", async ({ request }, { paseo }) => {
+      const prepared = await prepareWorkspaceCreation(await configuration(), request, profiles);
+      const { source } = request;
+      if (source.kind === "worktree" && source.action !== "checkout" && source.baseBranch) {
+        const choice = (prepared ?? request).metadata?.[executionKey];
+        const execution = executionChoice.safeParse(choice);
+        // Keep this project and base warm for the profile it was created with.
+        // Awaited so the worktree manager prefers the checkout reserved for this workspace's Execution.
+        await gitProject(paseo, source.projectId).then((project) => project && planner.created(
+          project.projectId, project.projectRootPath, source.baseBranch!, execution.success ? execution.data : undefined,
+        )).catch(() => undefined);
+      }
+      return prepared;
     }),
     server.addHook("agent.open.before", async ({ request }, { paseo }) => {
       const wrap = await launch({
@@ -221,8 +226,7 @@ export default function contribute(server: PluginServerContext) {
     }),
   ];
   return () => {
-    warmPool.stop();
-    prepared.stop();
+    planner.stop();
     for (const remove of removers) remove();
   };
 }

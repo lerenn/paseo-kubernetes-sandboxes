@@ -29,7 +29,7 @@
 From the release checkout, install the Gateway first so the issuer exists before the backend requests its certificate. Use the controller key as the backend release name for generated routing.
 
 ```sh
-chart=https://github.com/lerenn/paseo-kubernetes-sandboxes/releases/download/v0.7.0/paseo-sandbox-controller-0.7.0.tgz
+chart=https://github.com/lerenn/paseo-kubernetes-sandboxes/releases/download/v0.8.0/paseo-sandbox-controller-0.8.0.tgz
 scripts/helm-installation values.yaml gateway upgrade --install gateway "$chart" --wait
 scripts/helm-installation values.yaml standard upgrade --install standard "$chart" --wait
 ```
@@ -38,7 +38,7 @@ Run the [launch preflight](#launch-preflight) before enabling workspace launches
 
 ## Paseo user setup
 
-1. On the daemon host running Paseo 0.18.0+ and Node.js 22+, run `paseo plugin install git:lerenn/paseo-kubernetes-sandboxes:plugin --ref v0.7.0`.
+1. On the daemon host running Paseo 0.18.0+ and Node.js 22+, run `paseo plugin install git:lerenn/paseo-kubernetes-sandboxes:plugin --ref v0.8.0`.
 2. Open **Kubernetes Sandbox → Gateway → Set up Gateway**. Enter the private HTTPS URL and the absolute token file path on the daemon. If the Gateway uses a private CA, enter its CA file path. Select **Check connection**, then **Save Gateway**.
 3. Create a test workspace and choose **Standard** under **Execution**. Start an agent or terminal, verify the checkout is accessible, and confirm the pod status under **Kubernetes Sandbox → Workspaces**.
 
@@ -50,7 +50,7 @@ Set **Default for new workspaces** in the Profiles tab to preselect an authorize
 - [Optional profile mounts](setup-advanced.md#optional-profile-mounts)
 - [Workspace session persistence](setup-advanced.md#workspace-session-persistence)
 - [Existing workspaces](setup-advanced.md#existing-workspaces)
-- <a name="trusted-shared-project-standby-pods"></a>[Trusted shared-project standby pods](setup-advanced.md#trusted-shared-project-standby-pods)
+- <a name="warm-pods"></a>[Warm pods and prepared checkouts](setup-advanced.md#warm-pods)
 - <a name="optional-shared-daemon-home"></a>[Shared daemon home and migration](setup-advanced.md#optional-shared-daemon-home)
 - <a name="migrate-an-existing-daemon-home"></a>[Migrate an existing daemon home](setup-advanced.md#migrate-an-existing-daemon-home)
 - <a name="optional-docker-profile-for-trusted-workspaces"></a>[Docker install and admission](setup-advanced.md#optional-docker-profile-for-trusted-workspaces)
@@ -60,4 +60,3 @@ Set **Default for new workspaces** in the Profiles tab to preselect an authorize
 - <a name="paseo-mcp-tools-in-sandboxes"></a>[Paseo MCP relay](setup-advanced.md#paseo-mcp-tools-in-sandboxes)
 - <a name="lifecycle"></a>[Sandbox lifecycle](setup-advanced.md#lifecycle)
 - <a name="upgrade-from-direct-connections"></a>[Upgrade from direct connections](setup-advanced.md#upgrade-from-direct-connections)
-- [Experimental prepared checkout](setup-advanced.md#experimental-prepared-checkout)

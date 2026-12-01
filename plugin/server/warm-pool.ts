@@ -1,84 +1,240 @@
 import { createHash } from "node:crypto";
-import { realpath, stat } from "node:fs/promises";
-import { posix } from "node:path";
+import { mkdir, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
+import { join, posix } from "node:path";
 import { z } from "zod";
 import { isConfigured, type Configuration, type NamedConnection } from "../shared/settings.js";
 import { call, profiles } from "./controller.js";
-import type { PaseoApi } from "@getpaseo/client";
-import { readIdleProjectInventory, readProjectInventory } from "./project-inventory.js";
+import { qualifyBaseRef, type PoolKey, type Reservation, type ReservationStore } from "./prepared-worktree.js";
 
-export function createWarmPoolPublisher(configuration: () => Promise<Configuration>) {
-  const executable = process.env.PASEO_SANDBOX_PROJECT_CLI;
-  const daemonHost = process.env.PASEO_SANDBOX_PROJECT_DAEMON;
+// How warm pods pick a project and base ref:
+// every New workspace draft signal and every created workspace records (project, base branch) as the
+// most recent target of its execution profile. Each controller profile with warmPoolCount = N keeps N
+// reserved checkouts, assigned round-robin to its N most recently used targets (unused for 7 days
+// expires). A draft for a target without any reserved checkout also prepares one unbound checkout,
+// kept for 10 minutes, so Local and cold launches still skip the Git checkout.
+
+const targetTtlMs = 7 * 24 * 60 * 60_000;
+const draftTtlMs = 5 * 60_000;
+const unboundTtlMs = 10 * 60_000;
+const claimedGraceMs = 10 * 60_000;
+const profileCacheMs = 60_000;
+
+type Target = { projectId: string; repo: string; ref: string; pool: PoolKey | null; lastUsed: number };
+const targetSchema = z.object({
+  projectId: z.string(), repo: z.string(), ref: z.string(), lastUsed: z.number(),
+  pool: z.object({ connectionId: z.string(), profile: z.string() }).nullable(),
+});
+const states = z.object({ reservations: z.array(z.object({ id: z.string(), state: z.string() })) });
+const sameKey = (a: PoolKey | null, b: PoolKey | null) =>
+  a === b || (a !== null && b !== null && a.connectionId === b.connectionId && a.profile === b.profile);
+const sameTarget = (a: { repo: string; ref: string }, b: { repo: string; ref: string }) => a.repo === b.repo && a.ref === b.ref;
+
+export type Execution = "local" | { connectionId: string; profile: string } | undefined;
+const poolOf = (execution: Execution): PoolKey | null =>
+  execution && execution !== "local" ? { connectionId: execution.connectionId, profile: execution.profile } : null;
+
+async function credentialRevision(connectionId: string, profile: string) {
   const providerFiles = process.env.PASEO_SANDBOX_PROVIDER_FILES;
   const gitFiles = process.env.PASEO_SANDBOX_GIT_CREDENTIAL_FILES;
+  const files = z.array(z.string().startsWith("/")).parse(JSON.parse(providerFiles ?? "[]"));
+  const gitByConnection = z.record(z.string(), z.record(z.string(), z.array(z.string().startsWith("/"))))
+    .parse(JSON.parse(gitFiles ?? "{}"));
+  const tracked = [...new Set([...files, ...(gitByConnection[connectionId]?.[profile] ?? [])])];
+  // Single-file mounts keep the inode they were created with; replace warm pods when a file changes.
+  const changed = await Promise.all(tracked.map(async (path) => {
+    if (posix.normalize(path) !== path || await realpath(path) !== path) throw new Error("Invalid provider path.");
+    const info = await stat(path, { bigint: true });
+    if (!info.isFile()) throw new Error("Invalid provider file.");
+    return [path, info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].map(String);
+  }));
+  return createHash("sha256").update(JSON.stringify(changed)).digest("hex");
+}
+
+export function createWarmPlanner(options: {
+  configuration(): Promise<Configuration>;
+  store: ReservationStore;
+  stateDirectory: string;
+  discover?: typeof profiles;
+  publish?: (connection: NamedConnection, body: unknown) => Promise<unknown>;
+  intervalMs?: number;
+}) {
+  const { store, stateDirectory } = options;
+  const discover = options.discover ?? profiles;
+  const publish = options.publish ?? ((connection, body) => call(connection, "PUT", "/v1/warm-pool", body, 5_000));
+  const targetsFile = join(stateDirectory, "targets.json");
+  let targets: Target[] = [];
+  let draft: { repo: string; ref: string; projectId: string; pool: PoolKey | null; at: number } | undefined;
+  const creating = new Map<string, { pool: PoolKey | null; at: number }>();
+  const profileCache = new Map<string, { at: number; counts: Map<string, number> }>();
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let previous: Promise<unknown> = Promise.resolve();
-  const revision = z.object({ revision: z.string().regex(/^[a-f0-9]{64}$/) });
+  let running: Promise<void> = Promise.resolve();
 
-  function publish(connection: NamedConnection, profile: string, paseo?: PaseoApi) {
-    const result = previous.catch(() => undefined).then(async () => {
-      let projects;
-      let credentialRevision;
-      try {
-        if (!executable || !daemonHost || providerFiles === undefined) {
-          throw new Error("Trusted warm pools require daemon inventory and provider revision settings.");
-        }
-        const files = z.array(z.string().startsWith("/")).parse(JSON.parse(providerFiles));
-        const gitByConnection = z.record(z.string(), z.record(z.string(), z.array(z.string().startsWith("/"))))
-          .parse(JSON.parse(gitFiles ?? "{}"));
-        const trackedFiles = [...new Set([...files, ...(gitByConnection[connection.id]?.[profile] ?? [])])];
-        const changed = await Promise.all(trackedFiles.map(async (path) => {
-          if (posix.normalize(path) !== path || await realpath(path) !== path) throw new Error("Invalid provider path.");
-          const info = await stat(path, { bigint: true });
-          if (!info.isFile()) throw new Error("Invalid provider file.");
-          return [path, info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].map(String);
-        }));
-        projects = paseo ? await readProjectInventory(paseo) : await readIdleProjectInventory({ executable, daemonHost });
-        credentialRevision = createHash("sha256").update(JSON.stringify(changed)).digest("hex");
-      } catch (error) {
-        await call(connection, "PUT", "/v1/warm-pool", { profile }, 5_000).catch(() => undefined);
-        throw error;
-      }
-      return revision.parse(await call(connection, "PUT", "/v1/warm-pool", {
-        profile, projects, credentialRevision,
-      }, 5_000)).revision;
-    });
-    previous = result;
-    return result;
+  async function loadTargets() {
+    try {
+      targets = z.array(targetSchema).parse(JSON.parse(await readFile(targetsFile, "utf8")));
+    } catch {
+      targets = [];
+    }
+  }
+  async function saveTargets() {
+    await mkdir(stateDirectory, { recursive: true, mode: 0o700 });
+    await writeFile(targetsFile + ".tmp", JSON.stringify(targets), { mode: 0o600 });
+    await rename(targetsFile + ".tmp", targetsFile);
   }
 
-  async function refresh() {
-    try {
-      const { connections } = await configuration();
-      for (const connection of connections.filter(isConfigured)) {
-        for (const profile of await profiles(connection, 5_000)) {
-          if (!stopped && profile.trustedSharedProjects) await publish(connection, profile.id);
+  async function use(projectId: string, repo: string, ref: string, execution: Execution, isDraft: boolean) {
+    const qualified = await qualifyBaseRef(repo, ref);
+    if (!qualified) return;
+    const pool = poolOf(execution);
+    const target = { projectId, repo, ref: qualified, pool, lastUsed: Date.now() };
+    if (isDraft) draft = { ...target, at: Date.now() };
+    // The creation request carries the workspace's actual Execution; it wins over any draft.
+    else creating.set(JSON.stringify([repo, qualified]), { pool, at: Date.now() });
+    targets = [target, ...targets.filter((entry) => !(sameKey(entry.pool, pool) && sameTarget(entry, target)))]
+      .filter((entry) => entry.lastUsed > Date.now() - targetTtlMs).slice(0, 256);
+    await saveTargets().catch(() => undefined);
+    schedule(0);
+  }
+
+  async function warmCounts(connection: NamedConnection) {
+    const cached = profileCache.get(connection.id);
+    if (cached && cached.at > Date.now() - profileCacheMs) return cached.counts;
+    const counts = new Map((await discover(connection, 5_000))
+      .filter((profile) => (profile.warmPoolCount ?? 0) > 0)
+      .map((profile) => [profile.id, profile.warmPoolCount ?? 0] as const));
+    profileCache.set(connection.id, { at: Date.now(), counts });
+    return counts;
+  }
+
+  // Desired reserved checkouts for one controller profile, as (target, count).
+  function desired(pool: PoolKey, count: number) {
+    const recent = targets.filter((entry) => sameKey(entry.pool, pool) && entry.lastUsed > Date.now() - targetTtlMs)
+      .sort((a, b) => b.lastUsed - a.lastUsed).slice(0, count);
+    const slots = new Map<string, { target: Target; count: number }>();
+    for (let index = 0; recent.length && index < count; index++) {
+      const target = recent[index % recent.length]!;
+      const key = JSON.stringify([target.repo, target.ref]);
+      slots.set(key, { target, count: (slots.get(key)?.count ?? 0) + 1 });
+    }
+    return slots;
+  }
+
+  async function reconcile() {
+    const config = await options.configuration();
+    const reservations = store.list();
+    const pools = new Map<string, { pool: PoolKey; count: number; connection: NamedConnection }>();
+    for (const connection of config.connections.filter(isConfigured)) {
+      try {
+        for (const [profile, count] of await warmCounts(connection)) {
+          pools.set(JSON.stringify([connection.id, profile]), { pool: { connectionId: connection.id, profile }, count, connection });
+        }
+      } catch {
+        // An unreachable controller keeps its reservations until it answers again.
+        for (const r of reservations) if (r.pool?.connectionId === connection.id) {
+          pools.set(JSON.stringify([connection.id, r.pool.profile]), { pool: r.pool, count: -1, connection });
         }
       }
-    } catch {
-      console.error("Kubernetes Sandbox could not refresh the trusted project inventory. Check daemon inventory and provider settings.");
-    } finally {
-      if (!stopped) timer = setTimeout(() => void refresh(), 5_000);
     }
+    let prepared = false;
+    const prepareOnce = async (target: { projectId: string; repo: string; ref: string }, pool: PoolKey | null) => {
+      if (prepared || stopped) return;
+      prepared = true;
+      await store.prepare(target.projectId, target.repo, target.ref, pool).catch(() => undefined);
+    };
+
+    for (const { pool, count, connection } of pools.values()) {
+      const mine = reservations.filter((r) => sameKey(r.pool, pool));
+      if (count >= 0) {
+        const slots = desired(pool, count);
+        // Retained checkouts are kept for inspection but no longer hold a slot.
+        const open = mine.filter((r) => r.phase === "ready" || r.phase === "preparing");
+        for (const r of open) {
+          const slot = slots.get(JSON.stringify([r.repo, r.ref]));
+          if (slot && slot.count > 0) slot.count--;
+          else if (r.phase === "ready") await store.retire(r.id);
+        }
+        for (const { target, count: missing } of slots.values()) {
+          if (missing > 0) await prepareOnce(target, pool);
+        }
+      }
+      // Publish ready and recently claimed checkouts; the controller keeps one pod per unclaimed checkout.
+      const published = store.list().filter((r) => sameKey(r.pool, pool) &&
+        (r.phase === "ready" || (r.phase === "claimed" && !r.released && (r.claimedAt ?? 0) > Date.now() - claimedGraceMs)));
+      try {
+        const response = states.parse(await publish(connection, {
+          profile: pool.profile,
+          credentialRevision: await credentialRevision(pool.connectionId, pool.profile),
+          reservations: published.map((r) => ({ id: r.id, root: r.path, gitDir: r.commonDir, claimed: r.phase === "claimed" })),
+        }));
+        for (const { id, state } of response.reservations) {
+          if (state === "assigned") await store.retire(id);
+        }
+      } catch {
+        // Retry on the next pass; the controller drops reservations it no longer hears about.
+      }
+      for (const r of store.list()) {
+        if (sameKey(r.pool, pool) && r.phase === "claimed" && (r.claimedAt ?? 0) <= Date.now() - claimedGraceMs) {
+          await store.retire(r.id);
+        }
+      }
+    }
+
+    // Reservations of profiles that no longer have a warm pool, and expired unbound checkouts.
+    for (const r of store.list()) {
+      const orphaned = r.pool !== null && !pools.has(JSON.stringify([r.pool.connectionId, r.pool.profile]));
+      const stale = r.pool === null && r.created <= Date.now() - unboundTtlMs;
+      const claimedLong = r.phase === "claimed" && (r.claimedAt ?? 0) <= Date.now() - claimedGraceMs;
+      if ((orphaned && r.phase === "ready") || (stale && r.phase === "ready") || claimedLong) await store.retire(r.id);
+    }
+    if (draft && draft.at > Date.now() - draftTtlMs &&
+        !store.list().some((r) => sameTarget(r, draft!) && ["ready", "preparing"].includes(r.phase))) {
+      await prepareOnce(draft, null);
+    }
+    if (prepared) schedule(0);
+  }
+
+  let due = Infinity;
+  function schedule(delay = options.intervalMs ?? 5_000) {
+    if (stopped) return;
+    // Never postpone an earlier pass, such as one requested by a draft.
+    if (Date.now() + delay >= due) return;
+    clearTimeout(timer);
+    due = Date.now() + delay;
+    timer = setTimeout(() => {
+      due = Infinity;
+      running = running.then(reconcile).catch(() => {
+        console.error("Kubernetes Sandbox could not reconcile prepared checkouts and warm pods.");
+      }).finally(() => schedule());
+    }, delay);
+    timer.unref?.();
   }
 
   return {
-    async forLaunch(connection: NamedConnection, profile: string, paseo: PaseoApi, root: string, gitDir: string | null) {
-      for (const path of [root, ...(gitDir ? [gitDir] : [])]) {
-        if (posix.normalize(path) !== path || await realpath(path) !== path) {
-          throw new Error("The trusted workspace paths must be canonical on the Paseo daemon.");
-        }
-      }
-      return publish(connection, profile, paseo);
+    async start() {
+      await store.load();
+      await loadTargets();
+      schedule(0);
     },
-    start() {
-      if (executable || daemonHost || providerFiles !== undefined) void refresh();
+    // New workspace draft: project, base branch and the selected Execution.
+    draft: (projectId: string, repo: string, ref: string, execution: Execution) => use(projectId, repo, ref, execution, true),
+    // A created workspace keeps its target warm for its profile.
+    created: (projectId: string, repo: string, ref: string, execution: Execution) => use(projectId, repo, ref, execution, false),
+    // Which pool the worktree manager should prefer for this project and base.
+    preference(repo: string, ref: string): PoolKey | null | undefined {
+      const created = creating.get(JSON.stringify([repo, ref]));
+      if (created && created.at > Date.now() - 60_000) return created.pool;
+      return draft && draft.at > Date.now() - draftTtlMs && sameTarget(draft, { repo, ref }) ? draft.pool : undefined;
     },
+    reconcileNow: () => (running = running.then(reconcile).catch(() => {
+      console.error("Kubernetes Sandbox could not reconcile prepared checkouts and warm pods.");
+    })),
     stop() {
       stopped = true;
       clearTimeout(timer);
     },
   };
 }
+
+export type WarmPlanner = ReturnType<typeof createWarmPlanner>;
+export type { Reservation };

@@ -8,55 +8,27 @@ trap 'rm -rf -- "$dir"' EXIT
 render() {
   helm template standard "$chart" -n standard -f "$values" "$@"
 }
+config() {
+  yq -r 'select(.kind == "ConfigMap" and .data."config.json") | .data."config.json"'
+}
 
 yq 'del(.controller.profile.warmPoolCount)' "$values" > "$dir/omitted-values"
 helm template standard "$chart" -n standard -f "$dir/omitted-values" > "$dir/default"
-render --is-upgrade --set controller.profile.warmPoolCount=2 > "$dir/upgrade"
-render --is-upgrade --set controller.profile.warmPoolCount=0 > "$dir/disabled"
-render --set-json 'controller.profile.warmPoolCount=1' \
-  --set-json 'controller.profile.podSpec={"nodeSelector":{"pool":"standard"},"tolerations":[{"key":"team"}],"runtimeClassName":"sandbox","serviceAccountName":"workspace","volumes":[{"name":"credentials","secret":{"secretName":"workspace"}}],"imagePullSecrets":[{"name":"registry"}]}' \
-  --set-json 'controller.profile.container.envFrom=[{"secretRef":{"name":"workspace"}}]' > "$dir/isolation"
-
-warm='select(.kind == "Deployment" and .metadata.annotations."paseo.dev/profile" == "standard")'
-test -z "$(yq "$warm" "$dir/default")"
+render --set controller.profile.warmPoolCount=0 > "$dir/disabled"
 cmp "$dir/default" "$dir/disabled"
-test "$(yq "$warm | .spec.replicas" "$dir/upgrade")" = 2
-yq 'select(.metadata.annotations."paseo.dev/profile" != "standard")' "$dir/upgrade" > "$dir/upgrade-base"
-yq '.' "$dir/default" > "$dir/default-base"
-cmp "$dir/default-base" "$dir/upgrade-base"
-yq -e "$warm" "$dir/isolation" | yq -e '
-  (.metadata.name | test("^sbx-warm-standard-[0-9a-f]{16}$")) and
-  .spec.selector.matchLabels."app.kubernetes.io/name" == .spec.template.metadata.labels."app.kubernetes.io/name" and
-  .spec.template.metadata.labels."app.kubernetes.io/component" == "image-warmer" and
-  .spec.template.metadata.labels."app.kubernetes.io/managed-by" == null and
-  .spec.template.metadata.labels."paseo.dev/principal" == null
-' > /dev/null
-yq "$warm | .spec.template.spec" "$dir/isolation" > "$dir/pod"
-yq -e '
-  .automountServiceAccountToken == false and .nodeSelector.pool == "standard" and
-  .tolerations[0].key == "team" and .runtimeClassName == "sandbox" and
-  .imagePullSecrets[0].name == "registry" and
-  .volumes == null and .serviceAccountName == null and .initContainers == null and
-  (.containers | length) == 1 and
-  .containers[0].image == "ghcr.io/your-org/paseo-sandbox:stable" and
-  .containers[0].envFrom == null and .containers[0].volumeMounts == null and
-  .containers[0].securityContext.privileged == false and
-  .containers[0].securityContext.runAsNonRoot == true
-' "$dir/pod" > /dev/null
+render --set controller.profile.warmPoolCount=2 > "$dir/enabled"
+# The controller builds warm pods itself; the chart renders no warm or image-warmer workload.
+test -z "$(yq 'select(.kind == "Deployment" and .metadata.annotations."paseo.dev/profile")' "$dir/enabled")"
+config < "$dir/enabled" | yq -e '.profiles.standard.warmPoolCount == 2' - > /dev/null
+config < "$dir/default" | yq -e '.profiles.standard | has("warmPoolCount") | not' - > /dev/null
 
-docker='select(.kind == "Deployment" and .metadata.annotations."paseo.dev/profile" == "docker")'
-scripts/helm-installation config/installation-values.example.yaml docker template docker "$chart" > "$dir/docker-default"
-test -z "$(yq "$docker" "$dir/docker-default")"
+# Docker accepts a positive count together with chart-generated admission.
 scripts/helm-installation config/installation-values.example.yaml docker template docker "$chart" \
-  --set controller.profile.warmPoolCount=1 > "$dir/docker-opt-in"
-yq "$docker | .spec.template.spec" "$dir/docker-opt-in" > "$dir/docker-pod"
-yq -e '
-  (.containers | length) == 1 and
-  .containers[0].securityContext.privileged == false and
-  .containers[0].image == "ghcr.io/your-org/paseo-sandbox-with-docker-cli:stable"
-' "$dir/docker-pod" > /dev/null
+  --set controller.profile.warmPoolCount=1 > "$dir/docker"
+test -z "$(yq 'select(.kind == "Deployment" and .metadata.annotations."paseo.dev/profile")' "$dir/docker")"
+config < "$dir/docker" | yq -e '.profiles.docker.warmPoolCount == 1' - > /dev/null
 
-for invalid in -1 1.5 2147483648 true null '"1"'; do
+for invalid in -1 1.5 65 true null '"1"'; do
   if render --set-json "controller.profile.warmPoolCount=$invalid" > "$dir/invalid" 2>&1; then
     echo "Unexpectedly accepted warmPoolCount=$invalid" >&2
     exit 1
@@ -64,9 +36,9 @@ for invalid in -1 1.5 2147483648 true null '"1"'; do
   grep -Fq 'warmPoolCount must be an integer' "$dir/invalid"
 done
 
-render --set controller.profile.warmPoolCount=1 \
-  --set controller.profile.worktree.subPath=worktrees \
-  --set-json 'controller.profile.trustedSharedProjects={"daemonHome":"/home/paseo","projects":[{"claimName":"project-data","basePath":"/srv/projects","subPath":"projects"}]}' > "$dir/trusted"
-test -z "$(yq "$warm" "$dir/trusted")"
-yq -r 'select(.kind == "ConfigMap").data."config.json"' "$dir/trusted" |
-  yq -e '.profiles.standard.warmPoolCount == 1 and .profiles.standard.trustedSharedProjects.projects[0].claimName == "project-data"' - > /dev/null
+if render --set controller.profile.warmPoolCount=1 \
+  --set-json 'controller.profile.trustedSharedProjects={"daemonHome":"/home/paseo","projects":[]}' > "$dir/trusted" 2>&1; then
+  echo "Unexpectedly accepted trustedSharedProjects" >&2
+  exit 1
+fi
+grep -Fq 'trustedSharedProjects was removed' "$dir/trusted"

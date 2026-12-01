@@ -8,8 +8,8 @@
 {{- if not (and (kindIs "map" $profile.docker) (kindIs "bool" $profile.docker.enabled) $profile.docker.enabled) }}
 {{- fail "Docker admission requires a dedicated backend with exactly one Docker-enabled profile." }}
 {{- end }}
-{{- if or ($rawProfile.warmPoolCount | default 0 | int) $profile.sidecars $profile.trustedSharedProjects }}
-{{- fail "Docker admission requires warmPoolCount=0 and no additional sidecars or trusted projects." }}
+{{- if $profile.sidecars }}
+{{- fail "Docker admission does not permit additional sidecars." }}
 {{- end }}
 {{- if $profile.optionalMounts }}
 {{- fail "Docker admission does not permit optional mounts." }}
@@ -114,9 +114,17 @@ spec:
         (request.operation != 'UPDATE' || (object.spec == oldObject.spec &&
           (!object.metadata.name.startsWith('sbx-') ||
             (object.metadata.annotations == oldObject.metadata.annotations &&
-             object.metadata.labels == oldObject.metadata.labels &&
-             object.metadata.ownerReferences == oldObject.metadata.ownerReferences))))
-      message: "The Docker guest allows only metadata updates to admitted pods."
+             object.metadata.ownerReferences == oldObject.metadata.ownerReferences &&
+             (object.metadata.labels == oldObject.metadata.labels ||
+              (request.userInfo.username == {{ printf "system:serviceaccount:%s:%s" $.Release.Namespace $controller | toJson }} &&
+               has(oldObject.metadata.labels) && 'paseo.dev/pool' in oldObject.metadata.labels &&
+               !('paseo.dev/assignment' in oldObject.metadata.labels) &&
+               'paseo.dev/assignment' in object.metadata.labels &&
+               object.metadata.labels['paseo.dev/assignment'].matches('^sbx-[0-9a-f]{32}$') &&
+               size(object.metadata.labels) == size(oldObject.metadata.labels) + 1 &&
+               oldObject.metadata.labels.all(k, k in object.metadata.labels &&
+                 object.metadata.labels[k] == oldObject.metadata.labels[k])))))))
+      message: "The Docker guest allows only metadata updates to admitted pods; a warm pod may only gain its workspace assignment once."
     - expression: >-
         !has(variables.pod.runtimeClassName) &&
         (!has(variables.pod.hostUsers) || variables.pod.hostUsers) &&

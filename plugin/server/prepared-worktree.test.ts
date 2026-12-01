@@ -1,124 +1,220 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
-import { createPreparedWorktreePool } from "./prepared-worktree.js";
+import { createReservationStore, projectHash } from "./prepared-worktree.js";
 
-test("a prepared checkout is claimed once and retries reuse it", async () => {
-  const root = await mkdtemp(join(await realpath(tmpdir()), "prepared-worktree-"));
+const exists = (path: string) => lstat(path).then(() => true, () => false);
+
+async function fixture() {
+  const root = await mkdtemp(join(await realpath(tmpdir()), "reserved-checkout-"));
   const repo = join(root, "repo");
-  const worktreeRoot = join(root, "worktrees");
-  const configPath = join(root, "config.json");
-  const pool = createPreparedWorktreePool(configPath);
+  const base = join(root, "home", "worktrees");
+  const git = (...args: string[]) => execFileSync("git", ["-C", repo, ...args], { stdio: "pipe" }).toString().trim();
+  await mkdir(repo);
+  git("init", "-q", "-b", "main");
+  await writeFile(join(repo, "file"), "first");
+  git("add", "file");
+  git("-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-qm", "base");
+  git("branch", "other");
+  const request = (branch: string, baseRef = "refs/heads/main") => ({
+    kind: "branch-off" as const, repoRoot: repo, sourceCheckout: repo, untrusted: false,
+    slug: branch, branch, path: join(base, projectHash(repo), branch), baseRef,
+  });
+  return { root, repo, base, git, request, cleanup: () => rm(root, { recursive: true, force: true }) };
+}
+
+const listed = (git: (...args: string[]) => string) =>
+  git("worktree", "list", "--porcelain").split("\n").filter((line) => line.startsWith("worktree ")).map((line) => line.slice(9));
+
+test("a parked reservation is invisible to git worktree list, survives prune and gc, and is adopted in place", async () => {
+  const f = await fixture();
+  let podProcess: ReturnType<typeof spawn> | undefined;
   try {
-    await mkdir(repo);
-    await mkdir(worktreeRoot);
-    const git = (...args: string[]) => execFileSync("git", ["-C", repo, ...args], { stdio: "pipe" });
-    git("init", "-q");
-    await writeFile(join(repo, "file"), "ready");
-    git("add", "file");
-    git("-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-qm", "initial");
-    git("update-ref", "refs/remotes/origin/main", "HEAD");
-    const request = { projectId: "project", cwd: repo, connectionId: "gateway", profile: "standard", baseBranch: "origin/main" };
-    const script = join(repo, "setup.sh");
-    await writeFile(script, 'test "$PWD" = "$PASEO_WORKTREE_PATH" && printf done > .setup-ready\n');
-    await writeFile(configPath, JSON.stringify({
-      ...request, repo, worktreeRoot, setup: { script, verifyFile: ".setup-ready" },
-    }));
-    pool.start();
-    let results: (string | undefined)[] = [];
-    for (let attempt = 0; attempt < 100; attempt++) {
-      results = await Promise.all(["first", "second"].map((key) => pool.claim({ ...request, key })));
-      if (results.some(Boolean)) break;
-      await delay(25);
+    const store = createReservationStore(f.base);
+    const reserved = await store.prepare("project", f.repo, "main", { connectionId: "c", profile: "docker" });
+    assert.ok(reserved);
+    assert.equal(reserved.path, join(f.base, projectHash(f.repo), reserved.id));
+    assert.equal(reserved.ref, "refs/heads/main");
+    assert.equal(reserved.commonDir, join(f.repo, ".git"));
+    assert.deepEqual(listed(f.git), [f.repo]);
+    assert.equal(await exists(join(f.repo, ".git", "worktrees", reserved.id)), false);
+    f.git("worktree", "prune");
+    f.git("gc", "-q", "--prune=now");
+    const inode = (await stat(reserved.path)).ino;
+
+    // Simulate the warm pod: a mount namespace created while parked, with the worktree and the
+    // repository's .git bind-mounted at their own paths (as kubelet does for exact subPath mounts),
+    // and nothing else of the daemon filesystem visible. It runs Git only after the claim.
+    // Outside the hidden tree, so both sides see it.
+    const gate = join(await mkdtemp(join(await realpath(tmpdir()), "pod-gate-")), "claimed");
+    const script = `
+      set -e
+      stage=$(mktemp -d)
+      mkdir -p "$stage/worktree" "$stage/git"
+      mount --bind "$P" "$stage/worktree"
+      mount --bind "$G" "$stage/git"
+      mount -t tmpfs none "$ROOT"
+      mkdir -p "$P" "$G"
+      mount --bind "$stage/worktree" "$P"
+      mount --bind "$stage/git" "$G"
+      echo mounted
+      while [ ! -e "$GATE" ]; do sleep 0.05; done
+      git -c safe.directory='*' -C "$P" rev-parse --abbrev-ref HEAD
+      git -c safe.directory='*' -C "$P" status --porcelain
+      echo change > "$P/pod-file"
+      git -c safe.directory='*' -C "$P" add pod-file
+      git -c safe.directory='*' -C "$P" status --porcelain
+    `;
+    const podView = spawnSync("unshare", ["-rm", "true"]).status === 0;
+    let pod: ReturnType<typeof spawn> | undefined;
+    let output = "";
+    if (podView) {
+      pod = spawn("unshare", ["-rm", "sh", "-c", script], {
+        env: { ...process.env, P: reserved.path, G: reserved.commonDir, ROOT: f.root, GATE: gate },
+      });
+      podProcess = pod;
+      pod.stdout!.on("data", (chunk) => { output += chunk; });
+      pod.stderr!.on("data", (chunk) => { output += chunk; });
+      for (let i = 0; i < 200 && !output.includes("mounted"); i++) await new Promise((r) => setTimeout(r, 25));
+      assert.match(output, /mounted/);
     }
-    assert.equal(results.filter(Boolean).length, 1);
-    const selected = results[0] ?? results[1]!;
-    assert.equal(await readFile(join(selected, "file"), "utf8"), "ready");
-    assert.equal(await readFile(join(selected, ".setup-ready"), "utf8"), "done");
-    assert.equal(await pool.claim({ ...request, key: results[0] ? "first" : "second" }), selected);
-    assert.equal(await pool.claim({ ...request, key: "other", profile: "docker" }), undefined);
+
+    assert.equal(await store.claim({ ...f.request("untrusted"), untrusted: true }), undefined);
+    assert.equal(await store.claim(f.request("wrong-base", "refs/heads/other")), undefined);
+    const claimed = await store.claim(f.request("feature"), { connectionId: "c", profile: "docker" });
+    assert.deepEqual(claimed, { type: "created", path: reserved.path });
+    assert.equal((await stat(reserved.path)).ino, inode);
+    assert.equal(f.git("-C", reserved.path, "symbolic-ref", "--short", "HEAD"), "feature");
+    assert.ok(listed(f.git).includes(reserved.path));
+    assert.equal(await store.claim(f.request("again")), undefined);
+    assert.equal(store.list()[0]?.phase, "claimed");
+
+    if (pod) {
+      await writeFile(gate, "");
+      const code = await new Promise((resolve) => pod!.on("exit", resolve));
+      assert.equal(code, 0, output);
+      assert.match(output, /^feature$/m);
+      assert.match(output, /^A  pod-file$/m);
+    }
+    // The daemon sees what the pod staged: one shared index.
+    assert.match(f.git("-C", reserved.path, "status", "--porcelain"), podView ? /^A  pod-file$/m : /^$/);
   } finally {
-    pool.stop();
-    await rm(root, { recursive: true, force: true });
+    podProcess?.kill();
+    await f.cleanup();
   }
 });
 
-test("failed and retired unused checkouts are cleaned without discarding files or claims", async () => {
-  const root = await mkdtemp(join(await realpath(tmpdir()), "prepared-cleanup-"));
-  const repo = join(root, "repo");
-  const worktreeRoot = join(root, "worktrees");
-  const configPath = join(root, "config.json");
-  const pool = createPreparedWorktreePool(configPath);
-  const waitFor = async (condition: () => Promise<boolean>) => {
-    for (let attempt = 0; attempt < 300; attempt++) {
-      if (await condition()) return;
-      await delay(25);
-    }
-    assert.fail("Timed out waiting for pool refresh");
-  };
+test("a changed checkout falls back to native creation and is retained, never deleted", async () => {
+  const f = await fixture();
   try {
-    await mkdir(repo);
-    await mkdir(worktreeRoot);
-    const git = (...args: string[]) => execFileSync("git", ["-C", repo, ...args], { stdio: "pipe" }).toString();
-    const commit = () => {
-      git("-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "--allow-empty", "-qm", "base");
-      git("update-ref", "refs/remotes/origin/main", "HEAD");
-    };
-    git("init", "-q");
-    commit();
-    const sourceHead = git("rev-parse", "HEAD").trim();
-    commit();
-    git("reset", "--hard", sourceHead);
-    const request = { projectId: "project", connectionId: "gateway", profile: "standard", baseBranch: "origin/main" };
-    const script = join(repo, "setup.sh");
-    await writeFile(script, 'printf started > "$PASEO_SOURCE_CHECKOUT_PATH/attempt"; exit 1\n');
-    await writeFile(configPath, JSON.stringify({ ...request, repo, worktreeRoot, setup: { script } }));
-    const branches = () => git("branch", "--format=%(refname:short)", "--list", "paseo-prepared-*").trim().split(/\s+/).filter(Boolean);
-    pool.start();
-    await waitFor(async () => await readFile(join(repo, "attempt"), "utf8").catch(() => "") === "started" &&
-      branches().length === 0);
-    assert.equal(await pool.claim({ ...request, key: "key" }), undefined);
-    await writeFile(script, "exit 0\n");
-    await waitFor(async () => branches().length === 1);
-    const [retired] = branches();
-    await delay(100);
-    git("merge", "--ff-only", "origin/main");
-    commit();
-    await waitFor(async () => branches().length === 1 && !branches().includes(retired));
-    let claimed: string | undefined;
-    await waitFor(async () => {
-      claimed = await pool.claim({ ...request, key: "key" });
-      return claimed !== undefined;
-    });
-    await writeFile(join(claimed!, "user-data"), "keep");
-    commit();
-    assert.equal(await pool.claim({ ...request, key: "key" }), claimed);
-    assert.equal(await readFile(join(claimed!, "user-data"), "utf8"), "keep");
-    await writeFile(script, 'printf retained > partial-output; exit 1\n');
-    let failedPath: string | undefined;
-    await waitFor(async () => {
-      for (const branch of branches()) {
-        const path = join(worktreeRoot, branch);
-        if (await readFile(join(path, "partial-output"), "utf8").catch(() => "") === "retained") {
-          failedPath = path;
-          return true;
-        }
-      }
-      return false;
-    });
-    const retained = branches();
-    await delay(5_300);
-    assert.deepEqual(branches(), retained);
-    assert.equal(await readFile(join(failedPath!, "partial-output"), "utf8"), "retained");
-    assert.equal(await pool.claim({ ...request, key: "key" }), claimed);
-    await rm(configPath);
-    assert.equal(await pool.claim({ ...request, key: "key" }), undefined);
+    const store = createReservationStore(f.base);
+    const reserved = (await store.prepare("project", f.repo, "main", null))!;
+    await writeFile(join(reserved.path, "local-data"), "keep");
+    assert.equal(await store.claim(f.request("feature")), undefined);
+    assert.equal(await readFile(join(reserved.path, "local-data"), "utf8"), "keep");
+    assert.equal(store.list()[0]?.phase, "retained");
+    assert.notEqual(f.git("branch", "--list", "feature"), "feature");
   } finally {
-    pool.stop();
-    await rm(root, { recursive: true, force: true });
+    await f.cleanup();
+  }
+});
+
+test("retire removes an untouched reservation, its parked metadata and its record", async () => {
+  const f = await fixture();
+  try {
+    const store = createReservationStore(f.base);
+    const reserved = (await store.prepare("project", f.repo, "main", null))!;
+    await store.retire(reserved.id);
+    assert.equal(await exists(reserved.path), false);
+    assert.deepEqual(await readdir(join(f.repo, ".git", "paseo-sandbox-reserved")), []);
+    assert.deepEqual((await readdir(join(f.base, ".sandbox-reservations"))).filter((n) => n.endsWith(".json")), []);
+    assert.deepEqual(listed(f.git), [f.repo]);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("restart recovers interrupted claims and preparations and sweeps orphaned parked checkouts", async () => {
+  const f = await fixture();
+  try {
+    const first = createReservationStore(f.base);
+    const records = join(f.base, ".sandbox-reservations");
+    const interrupted = (await first.prepare("project", f.repo, "main", null))!;
+    const adopted = (await first.prepare("project", f.repo, "main", null))!;
+    const orphan = (await first.prepare("project", f.repo, "main", null))!;
+    const kept = (await first.prepare("project", f.repo, "main", null))!;
+    // Crash after unparking, before the branch was created: still detached and clean.
+    for (const r of [interrupted, adopted]) {
+      await mkdir(join(f.repo, ".git", "worktrees"), { recursive: true });
+      execFileSync("mv", [join(f.repo, ".git", "paseo-sandbox-reserved", r.id), join(f.repo, ".git", "worktrees", r.id)]);
+      await writeFile(join(records, `${r.id}.json`), JSON.stringify({ ...r, phase: "claiming" }));
+    }
+    // Crash after the branch was created: the checkout belongs to the new workspace.
+    f.git("-C", adopted.path, "switch", "-q", "-c", "adopted");
+    // Crash before the record was written: a parked checkout with no record.
+    await rm(join(records, `${orphan.id}.json`));
+
+    const second = createReservationStore(f.base);
+    await second.load();
+    assert.equal(await exists(interrupted.path), false);
+    assert.equal(await exists(orphan.path), false);
+    assert.equal(await exists(adopted.path), true);
+    assert.equal(await exists(kept.path), true);
+    const phases = Object.fromEntries(second.list().map((r) => [r.id, r.phase]));
+    assert.deepEqual(phases, { [adopted.id]: "claimed", [kept.id]: "ready" });
+    assert.deepEqual(listed(f.git).sort(), [f.repo, adopted.path].sort());
+    assert.deepEqual((await second.claim(f.request("feature")))?.path, kept.path);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("an existing or invalid branch name leaves every reservation ready", async () => {
+  const f = await fixture();
+  try {
+    const store = createReservationStore(f.base);
+    const reserved = (await store.prepare("project", f.repo, "main", null))!;
+    assert.equal(await store.claim(f.request("other")), undefined);
+    assert.equal(await store.claim(f.request("bad..name")), undefined);
+    assert.deepEqual(store.list().map((r) => r.phase), ["ready"]);
+    assert.equal(await exists(reserved.path), true);
+    assert.deepEqual(listed(f.git), [f.repo]);
+    assert.equal((await store.claim(f.request("fresh")))?.path, reserved.path);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("a reservation is never both retired and claimed", async () => {
+  const f = await fixture();
+  try {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const store = createReservationStore(join(f.base, String(attempt)));
+      const reserved = (await store.prepare("project", f.repo, "main", null))!;
+      const [claimed] = await Promise.all([store.claim(f.request(`race-${attempt}`)), store.retire(reserved.id)]);
+      if (claimed) {
+        assert.equal(await exists(claimed.path), true);
+        assert.equal(f.git("-C", claimed.path, "symbolic-ref", "--short", "HEAD"), `race-${attempt}`);
+      } else {
+        assert.equal(await exists(reserved.path), false);
+      }
+    }
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("a claim for another Execution releases the reservation's warm pod", async () => {
+  const f = await fixture();
+  try {
+    const store = createReservationStore(f.base);
+    await store.prepare("project", f.repo, "main", { connectionId: "c", profile: "docker" });
+    await store.claim(f.request("local-work"), null);
+    assert.deepEqual(store.list().map((r) => [r.phase, r.released]), [["claimed", true]]);
+  } finally {
+    await f.cleanup();
   }
 });

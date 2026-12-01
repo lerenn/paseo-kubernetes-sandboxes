@@ -255,9 +255,9 @@ export function createGateway({ config, state, tls, load = readFileSync }) {
         let data;
         try { data = await body(request, 32_768); } catch {}
         const route = principal.allowed.get(data?.profile);
-        if (!route || route.privileged) return send(response, 403, { error: "Trusted warm pool is unavailable for this credential." });
+        if (!route) return send(response, 403, { error: "Warm pool is unavailable for this credential." });
         const { status, result } = await backendJson(load, route, method, url, {
-          profile: route.profile, projects: data.projects, credentialRevision: data.credentialRevision,
+          profile: route.profile, reservations: data.reservations, credentialRevision: data.credentialRevision,
         });
         return send(response, status, result);
       }
@@ -340,7 +340,7 @@ export function createGateway({ config, state, tls, load = readFileSync }) {
         }
 
         const { status, result } = await backendJson(load, route, method, path, data && {
-          profile: route.profile, privileged: route.privileged, root: data.root, gitDir: data.gitDir, poolRevision: data.poolRevision,
+          profile: route.profile, privileged: route.privileged, root: data.root, gitDir: data.gitDir,
         });
         if (status >= 200 && status < 300 && result.sandbox) {
           if (result.sandbox.profile !== route.profile) throw new Error("Controller sandbox profile mismatch.");

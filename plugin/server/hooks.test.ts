@@ -160,25 +160,19 @@ test("a route assigned after creation takes effect on the original workspace's n
   await assert.rejects(wrapFor(retryDeps, input), /Gateway unavailable/);
 });
 
-test("trusted launches discover the profile once and pass the fresh pool revision to provisioning", async () => {
+test("launches send the workspace paths so a matching warm pod can be claimed", async () => {
   const calls: string[] = [];
   await wrapFor({
     ...deps,
     configuration: async () => ({ ...config, requireSandboxProfile: true }),
     profiles: async () => {
       calls.push("profiles");
-      return [{ id: "standard", label: "Standard", privileged: false, trustedSharedProjects: true }];
+      return [{ id: "standard", label: "Standard", privileged: false, warmPoolCount: 1 }];
     },
-    poolRevision: async (_connection, profile, repo) => {
-      calls.push("publish");
-      assert.equal(profile, "standard");
+    ensure: async (_connection, _workspace, repo) => {
+      calls.push("ensure");
       assert.equal(repo.root, "/wt/a");
-      return "fresh-revision";
-    },
-    ensure: async (_connection, _workspace, _repo, options) => {
-      calls.push("claim");
-      assert.equal(options?.poolRevision, "fresh-revision");
     },
   }, launch);
-  assert.deepEqual(calls, ["profiles", "publish", "claim"]);
+  assert.deepEqual(calls, ["profiles", "ensure"]);
 });

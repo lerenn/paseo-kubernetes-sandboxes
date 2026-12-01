@@ -1,7 +1,7 @@
-import { useCallback } from "react";
+import { useCallback, useEffect } from "react";
 import { useNewWorkspace, useRpc, useSettings } from "@getpaseo/plugin/client";
 import { Combobox } from "@getpaseo/plugin/client/ui";
-import { executionOptions } from "../shared/contracts.js";
+import { executionOptions, prepareCheckout } from "../shared/contracts.js";
 import { executionChoice, executionKey } from "../shared/execution.js";
 import { sandboxSettings } from "../shared/settings.js";
 import { useSelectedExecution } from "./use-selected-execution.js";
@@ -9,12 +9,27 @@ import { useSelectedExecution } from "./use-selected-execution.js";
 export function ExecutionField() {
   const workspace = useNewWorkspace();
   const options = useRpc(executionOptions);
+  const prepare = useRpc(prepareCheckout);
+  const projectId = workspace.isolation === "worktree" ? workspace.project?.id : undefined;
+  const baseRef = workspace.baseRef?.type === "branch" ? workspace.baseRef.name : undefined;
   const settings = useSettings(sandboxSettings);
   const config = settings.status === "ready" ? settings.values : undefined;
   const raw = workspace.metadata[executionKey];
   const preference = raw === undefined ? config?.defaultExecution : undefined;
   const saved = executionChoice.safeParse(raw);
   const selected = saved.success ? saved.data : preference ?? undefined;
+  // Tell the daemon which project, base and Execution this draft targets so a checkout (and a warm pod) is ready.
+  const target = selected === "local" ? "local" : selected ? JSON.stringify([selected.connectionId, selected.profile]) : undefined;
+  useEffect(() => {
+    if (!projectId || !baseRef) return;
+    const execution = target === "local" ? "local" as const : target
+      ? (([connectionId, profile]: string[]) => ({ connectionId: connectionId!, profile: profile! }))(JSON.parse(target))
+      : undefined;
+    const timer = setTimeout(() => {
+      void prepare({ projectId, ref: baseRef, ...(execution && { execution }) }).catch(() => undefined);
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [prepare, workspace.host.id, projectId, baseRef, target]);
   const connectionId = selected && selected !== "local" ? selected.connectionId : undefined;
   const revision = settings.status === "ready" ? settings.revision : null;
   const load = useCallback(() => options({ connectionId }), [options, connectionId, revision]);

@@ -110,9 +110,6 @@ jobs:
               --set "controller.profile.warmPoolCount=1" \
               --set-json "controller.profile.sharedHome={\"claimName\":\"paseo-home\",\"mounts\":[{\"subPath\":\".codex/auth.json\",\"mountPath\":\"/home/paseo/.codex/auth.json\",\"access\":\"ro\"}]}" \
               > "$RUNNER_TEMP/$profile-home.yaml"
-            yq -e 'select(.kind == "Deployment" and .metadata.annotations."paseo.dev/profile") |
-              .spec.template.spec | (.volumes == null and .containers[0].volumeMounts == null)' \
-              "$RUNNER_TEMP/$profile-home.yaml" | grep -qx true
             yq -r 'select(.kind == "ConfigMap") | .data."config.json"' "$RUNNER_TEMP/$profile-home.yaml" |
               node --input-type=module -e '
                 import assert from "node:assert/strict";

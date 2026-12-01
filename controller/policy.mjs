@@ -133,11 +133,11 @@ function validateProfile(name, profile) {
       throw new Error("Only the controller-managed Docker sidecar can run with elevated privileges.");
     }
   }
-  if (profile.trustedSharedProjects && (docker?.enabled ||
-      (profile.warmPoolCount !== undefined && (!Number.isSafeInteger(profile.warmPoolCount) || profile.warmPoolCount < 0)) ||
-      !absolutePath(profile.trustedSharedProjects.daemonHome) ||
-      !Array.isArray(profile.trustedSharedProjects.projects))) {
-    throw new Error("Trusted shared projects require a Standard profile, nonnegative warmPoolCount and explicit project mappings.");
+  if (profile.trustedSharedProjects !== undefined) {
+    throw new Error("trustedSharedProjects was removed. Warm pods now mount one prepared checkout each; remove the setting.");
+  }
+  if (profile.warmPoolCount !== undefined && (!Number.isSafeInteger(profile.warmPoolCount) || profile.warmPoolCount < 0)) {
+    throw new Error("warmPoolCount must be a nonnegative integer.");
   }
   validateVolume(profile.worktree);
   if (profile.repository) validateVolume(profile.repository);
@@ -160,7 +160,7 @@ function validateProfile(name, profile) {
         !Number.isInteger(gid) || gid < 1 || gid > 2147483647 ||
         !Number.isInteger(uid) || uid < 1 || uid === sessionControllerUID || gid !== group ||
         pod?.securityContext?.fsGroup !== undefined || pod?.shareProcessNamespace ||
-        [profile.worktree, profile.repository, ...profile.trustedSharedProjects?.projects ?? [],
+        [profile.worktree, profile.repository,
           profile.sharedHome].some((mapping) => mapping && (mapping.claimName === claimName ||
             (mapping.basePath && targets.some((path) => pathsOverlap(mapping.basePath, path))))) ||
         [...profile.container?.volumeMounts ?? [], ...profile.sharedHome?.mounts ?? []].some(({ mountPath }) =>
@@ -190,7 +190,7 @@ function profileInfo(id, profile) {
     id,
     label: privileged && profile.appendPrivilegedSuffix !== false ? `${label} (privileged)` : label,
     privileged,
-    ...(profile.trustedSharedProjects && profile.warmPoolCount > 0 && { trustedSharedProjects: true }),
+    ...(profile.warmPoolCount > 0 && { warmPoolCount: profile.warmPoolCount }),
     resources: [
       containerResources("main", "main", profile.container?.resources),
       ...(profile.sidecars ?? []).map(({ name, resources }) => containerResources("sidecar", name, resources)),
@@ -219,7 +219,7 @@ export function createPolicy(config) {
     sessionPersistence ? [sessionPersistence.claimName] : []));
   for (const profile of profiles.values()) {
     const otherClaims = [profile.worktree, profile.repository, profile.sharedHome,
-      ...profile.trustedSharedProjects?.projects ?? [], ...Object.values(profile.optionalMounts ?? {}),
+      ...Object.values(profile.optionalMounts ?? {}),
       ...profile.podSpec?.volumes?.map(({ persistentVolumeClaim }) => persistentVolumeClaim) ?? []];
     if (otherClaims.some((mapping) => mapping && sessionClaims.has(mapping.claimName))) {
       throw new Error("A session PVC cannot also be used for other sandbox mounts.");

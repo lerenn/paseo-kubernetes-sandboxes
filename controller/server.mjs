@@ -3,11 +3,11 @@ import { readFileSync } from "node:fs";
 import { createSecureServer } from "node:http2";
 import { kubeOpener, serveExec } from "./exec.mjs";
 import { inCluster, kubeClient, KubernetesError, sandboxOperationError } from "./kubernetes.mjs";
-import { absolutePath, createPolicy, pathsOverlap, podProfileRevision, sandboxName } from "./policy.mjs";
+import { createPolicy, podProfileRevision, sandboxName } from "./policy.mjs";
 import { readTLS, reloadTLS } from "./tls.mjs";
 import { createMountSelections, MountUpdateError } from "./profile-mounts.mjs";
 import { buildPod, label, managedBy, requiredProfileMounts } from "./pod.mjs";
-import { createWarmPool, createWithSlot, ProjectAccessError } from "./warm-pool.mjs";
+import { createWarmPool, createWithSlot } from "./warm-pool.mjs";
 
 const config = JSON.parse(readFileSync(process.env.CONTROLLER_CONFIG, "utf8"));
 const policy = createPolicy(config);
@@ -73,7 +73,7 @@ const directorySync = directorySyncMode(storageMountInfo, {
 console.log("Session storage", storageMountInfo.fsType, "uses directory sync mode", directorySync + ".");
 const storage = await sessionStorage(sessionStorageRoot, { uid: sessionControllerUID, gid, directorySync });
 const warmPool = createWarmPool({ kube, owner, selector, owns, storage, effectiveMounts: mounts.effective });
-const hasWarmPools = Object.values(config.profiles).some((profile) => profile.trustedSharedProjects && profile.warmPoolCount);
+const hasWarmPools = Object.values(config.profiles).some((profile) => profile.warmPoolCount > 0);
 
 // Activity of each sandbox, in memory: a sandbox with no running command for its profile's idle time is deleted.
 const activity = new Map();
@@ -166,7 +166,7 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
         required: requiredProfileMounts(profile),
         optional: mounts.available(principal, mountProfile),
         editable: Boolean(mountConfigMap) && policy.canEditMounts(principal, mountProfile),
-        warm: Boolean(profile.trustedSharedProjects && profile.warmPoolCount),
+        warm: profile.warmPoolCount > 0,
       });
     } catch (error) {
       if (error instanceof MountUpdateError) return send(response, error.status, { error: error.message });
@@ -177,14 +177,19 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
 
   if (request.method === "PUT" && path === "/v1/warm-pool") {
     try {
-      const { profile: profileName, projects, credentialRevision } = await readBody(request);
+      const { profile: profileName, reservations, credentialRevision } = await readBody(request);
       const profile = policy.profileFor(principal, profileName);
-      if (!profile?.trustedSharedProjects || !profile.warmPoolCount) {
-        return send(response, 403, { error: "Trusted warm pool is unavailable for this credential." });
+      if (!(profile?.warmPoolCount > 0)) {
+        return send(response, 403, { error: "Warm pool is unavailable for this credential." });
       }
-      const revision = await warmPool.publish(principal, profileName, profile, projects, credentialRevision);
-      return send(response, 200, { revision });
+      return send(response, 200, {
+        reservations: await warmPool.publish(principal, profileName, profile, reservations, credentialRevision),
+      });
     } catch (error) {
+      if (error instanceof KubernetesError) {
+        console.error("Warm pool reconciliation failed.", error.message);
+        return send(response, 503, { error: "Could not reconcile the warm pool." });
+      }
       return send(response, 400, { error: error.message });
     }
   }
@@ -203,8 +208,6 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
     let desired;
     let body;
     let desiredProfile;
-    let poolRevision;
-    let usesPool;
     if (request.method === "PUT") {
       try {
         body = await readBody(request);
@@ -214,13 +217,7 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
           return send(response, 409, { error: "Sandbox profile privilege changed. Select the profile again in Paseo." });
         }
         desiredProfile = profile;
-        usesPool = Boolean(profile.trustedSharedProjects && profile.warmPoolCount);
-        if (usesPool && (!absolutePath(body.root) || (body.gitDir !== undefined &&
-            (!absolutePath(body.gitDir) || !body.gitDir.endsWith("/.git") || pathsOverlap(body.root, body.gitDir))))) {
-          throw new Error("Invalid trusted workspace paths.");
-        }
-        poolRevision = body.poolRevision;
-        desired = buildPod(name, principal, body.profile, profile, body, owner, usesPool ? [] : undefined);
+        desired = buildPod(name, principal, body.profile, profile, body, owner);
       } catch {
         return send(response, 400, { error: "Invalid shared-worktree request. Check the profile's volume paths." });
       }
@@ -270,10 +267,8 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
         return send(response, 202, { sandbox: null });
       }
       if (!pod) await storage.requireUnbound(name);
-      if (!pod && usesPool) {
-        const profileName = desired.metadata.annotations["paseo.dev/profile"];
-        pod = await warmPool.claim(principal, profileName, name, desired, poolRevision);
-        if (!pod) return send(response, 200, { sandbox: { profile: profileName, phase: "Pending", ready: false, deleting: false } });
+      if (!pod && desiredProfile.warmPoolCount > 0) {
+        pod = await warmPool.claim(principal, body.profile, name, { root: body.root, gitDir: body.gitDir });
       }
       if (!pod) {
         try {
@@ -297,7 +292,6 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
       return send(response, 200, { sandbox: status(pod) });
     });
   } catch (error) {
-    if (error instanceof ProjectAccessError) return send(response, 400, { error: error.message });
     console.error(error.message);
     const failure = sandboxOperationError(error);
     return send(response, failure.status, { error: failure.error });

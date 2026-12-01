@@ -10,7 +10,6 @@ export function mountMappings(profile) {
   return [
     ["Worktree", profile.worktree],
     ["Linked Git metadata", profile.repository],
-    ...(profile.trustedSharedProjects?.projects ?? []).map((mapping) => ["Trusted project", mapping]),
   ].filter(([, mapping]) => mapping);
 }
 
