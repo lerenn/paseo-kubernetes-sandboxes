@@ -296,7 +296,7 @@ spec:
               size(c.volumeMounts) == (variables.repositoryPath == '' ? 2 : 3) + size(variables.sharedHomeMounts) + 1 &&
               c.volumeMounts.exists(m, m.name == 'session-storage' &&
                 m.mountPath == '/var/run/paseo-sessions' &&
-                has(m.subPath) && m.subPath == 'slots/' + object.metadata.name &&
+                has(m.subPath) && m.subPath == {{ printf "%sslots/" (ternary (printf "%s/" $sessions.subPath) "" (not (empty $sessions.subPath))) | toJson }} + object.metadata.name &&
                 (!has(m.readOnly) || !m.readOnly)) &&
               c.volumeMounts.filter(m, m.name == 'shared-home').size() == size(variables.sharedHomeMounts) &&
               c.volumeMounts.all(m, m.name != 'shared-home' ||

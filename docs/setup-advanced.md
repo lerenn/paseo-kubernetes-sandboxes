@@ -302,6 +302,16 @@ Provision a separate retained PVC for each backend. The filesystem must support 
 
 Some NFS servers reject fsync on directories. Longhorn RWX volumes, for example, return `EREMOTEIO`. If the claim is a hard NFS mount of an export you have verified uses `sync`, set `sessionStorage.nfsSyncExport: true`. A server exporting with `sync` commits creates, renames and removals to stable storage before it replies, so the controller then skips directory fsync. The controller still refuses to start if the acknowledged storage is not mounted as NFS, or is mounted `soft` or `softerr`. Do not set it for an `async` export. Without it, the controller keeps requiring directory fsync and refuses to start when that fails. Workloads must not be able to reach the NFS server directly. Block sandbox egress to it, for example port 2049, with a NetworkPolicy.
 
+Some provisioners reset the export root's mode. For example, Longhorn's RWX share-manager sets the root back to `0777` when it restarts, so the controller refuses to start. In that case, keep the session root in a subdirectory with `sessionStorage.subPath`, for example `paseo-sessions`. Initialize that directory as UID `10001`, the session GID and mode `2700`. The controller mounts it as its storage root, and each pod mounts `<subPath>/slots/<pod>`. All profiles on a backend use the same subPath. To move an existing root into a subdirectory:
+
+1. Drain the backend: stop every workspace and wait until no sandbox pod remains.
+2. Scale the controller to zero.
+3. Create the subdirectory with the ownership and mode above.
+4. Move `workspaces/`, `slots/` and `bindings/` into it.
+5. Upgrade with the new value.
+
+Do not change `subPath` while pods are running, because their slots would no longer match the controller's root.
+
 The claim has three directories, all owned by the controller:
 
 - `workspaces/<workspace>`: a workspace's session state while no pod holds it

@@ -151,3 +151,16 @@ for id in standard docker gateway; do
     exit 1
   fi
 done
+
+# A session storage subPath moves the controller root and every slot under that directory.
+"$helper" "$values" docker template docker "$chart" --set controller.sessionStorage.subPath=paseo/sessions \
+  --set controller.profile.admission.enabled=true \
+  --set image=registry.example.invalid/controller@sha256:1111111111111111111111111111111111111111111111111111111111111111 \
+  --set controller.image=registry.example.invalid/workspace@sha256:2222222222222222222222222222222222222222222222222222222222222222 \
+  --set controller.profile.docker.image=registry.example.invalid/dind@sha256:3333333333333333333333333333333333333333333333333333333333333333 \
+  > "$dir/session-subpath.yaml"
+yq -o=json 'select(.kind == "Deployment")' "$dir/session-subpath.yaml" | jq -e '
+  any(.spec.template.spec.containers[0].volumeMounts[]; .name == "session-storage" and .mountPath == "/sessions" and .subPath == "paseo/sessions")
+'
+grep -Fq "m.subPath == \"paseo/sessions/slots/\" + object.metadata.name" "$dir/session-subpath.yaml"
+reject 'plain directory names' "$helper" "$values" standard template standard "$chart" --set 'controller.sessionStorage.subPath=../escape'

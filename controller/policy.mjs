@@ -1,5 +1,5 @@
 import { validateOptionalMounts } from "./profile-mounts.mjs";
-import { knownSessionHarness, sessionControllerUID, sessionMappings, sessionMount, sessionVolume } from "./session-storage.mjs";
+import { knownSessionHarness, validSessionSubPath, sessionControllerUID, sessionMappings, sessionMount, sessionVolume } from "./session-storage.mjs";
 import { parseUpstream, relayShape } from "./mcp-relay.mjs";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { posix } from "node:path";
@@ -144,7 +144,10 @@ function validateProfile(name, profile) {
   if (profile.sharedHome !== undefined) validateSharedHome(profile);
   validateOptionalMounts(profile);
   if (profile.sessionPersistence !== undefined) {
-    const { claimName, gid, harnesses } = profile.sessionPersistence ?? {};
+    const { claimName, gid, harnesses, subPath } = profile.sessionPersistence ?? {};
+    if (!validSessionSubPath(subPath)) {
+      throw new Error("Session storage subPath must be a relative path of plain directory names.");
+    }
     if (!harnesses || typeof harnesses !== "object" || Array.isArray(harnesses) ||
         !Object.keys(harnesses).length || Object.entries(harnesses).some(([harness, mapping]) =>
           !knownSessionHarness(harness) || !absolutePath(mapping?.configDir) || Object.keys(mapping).length !== 1)) {

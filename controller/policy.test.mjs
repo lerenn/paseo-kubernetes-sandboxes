@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createPolicy, sandboxName, volumeSubPath } from "./policy.mjs";
-import { requiredProfileMounts } from "./pod.mjs";
+import { buildPod, requiredProfileMounts } from "./pod.mjs";
 
 const profile = { image: "sandbox:test", worktree: { claimName: "shared", basePath: "/worktrees", subPath: "paseo" } };
 const unsetResources = (kind, name) => ({ kind, name, requests: {}, limits: {} });
@@ -155,6 +155,17 @@ test("session storage claims and effective session paths stay private to the con
   assert.throws(() => policyFor(enabled, {
     ...enabled, container: { securityContext: { runAsUser: 1001, runAsGroup: 1000 } },
   }), /same UID/);
+  for (const subPath of ["../escape", "/absolute", "a//b", "a/./b", ".hidden", ""]) {
+    assert.throws(() => policyFor({ ...enabled, sessionPersistence: { ...sessionPersistence, subPath } }),
+      /plain directory names/, subPath);
+  }
+  const nested = { ...enabled, sessionPersistence: { ...sessionPersistence, subPath: "paseo/sessions" } };
+  assert.equal(policyFor(nested).profileFor("daemon", "default"), nested);
+  const nestedPod = buildPod("sbx-" + "a".repeat(32), "daemon", "default", nested, { root: "/worktrees/one" }, { name: "backend" });
+  assert.equal(nestedPod.spec.containers[0].volumeMounts.find(({ name }) => name === "session-storage").subPath,
+    "paseo/sessions/slots/sbx-" + "a".repeat(32));
+  assert.equal(requiredProfileMounts(nested).find(({ label }) => label === "Session storage").source,
+    "PVC agent-sessions:/paseo/sessions/slots/<pod>");
   assert.throws(() => policyFor({
     ...enabled, optionalMounts: { data: { claimName: sessionPersistence.claimName, subPath: "data", mountPath: "/home/paseo/mounts/data" } },
   }), /dedicated PVCs/);

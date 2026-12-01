@@ -40,6 +40,9 @@ controllers:
       # Set only for a hard NFS mount of an export verified to use `sync`. The controller
       # then skips directory fsync, which some NFS servers reject. Otherwise leave unset.
       # nfsSyncExport: true
+      # Keep the session root in a protected subdirectory when the provisioner resets the
+      # claim root's mode, such as Longhorn RWX. Initialize it as 10001:<gid>, mode 2700.
+      # subPath: paseo-sessions
     profile:
       id: standard
       worktree:
@@ -95,6 +98,9 @@ controllers:
       # Set only for a hard NFS mount of an export verified to use `sync`. The controller
       # then skips directory fsync, which some NFS servers reject. Otherwise leave unset.
       # nfsSyncExport: true
+      # Keep the session root in a protected subdirectory when the provisioner resets the
+      # claim root's mode, such as Longhorn RWX. Initialize it as 10001:<gid>, mode 2700.
+      # subPath: paseo-sessions
     profile:
       id: docker
       # admission:

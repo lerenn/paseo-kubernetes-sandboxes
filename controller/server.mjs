@@ -59,8 +59,8 @@ const persistenceProfiles = Object.values(config.profiles).map(({ sessionPersist
 if (persistenceProfiles.some((profile) => !profile?.harnesses.claude || !profile.harnesses.codex)) {
   throw new Error("Every backend profile requires durable Claude and Codex session storage. Upgrade the backend configuration.");
 }
-const [{ claimName, gid }] = persistenceProfiles;
-if (persistenceProfiles.some((profile) => profile.claimName !== claimName || profile.gid !== gid)) {
+const [{ claimName, gid, subPath }] = persistenceProfiles;
+if (persistenceProfiles.some((profile) => profile.claimName !== claimName || profile.gid !== gid || profile.subPath !== subPath)) {
   throw new Error("Profiles on the same controller must share session storage and GID.");
 }
 const storageMountInfo = storageMount(readFileSync("/proc/self/mountinfo", "utf8"), sessionStorageRoot);

@@ -17,6 +17,18 @@ export function sessionMappings({ harnesses }) {
     (harnessState.get(harness) ?? []).map((directory) => ({ harness, configDir, directory })));
 }
 
+// Optional directory inside the session PVC that holds all session state. Some storage
+// providers, such as Longhorn RWX, reset the export root's mode on restart, so the
+// administrator can keep the controller-owned root in a protected subdirectory.
+const storagePath = /^[A-Za-z0-9_-][A-Za-z0-9._-]*(?:\/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$/;
+export function validSessionSubPath(subPath) {
+  return subPath === undefined || (typeof subPath === "string" && subPath.length <= 256 && storagePath.test(subPath));
+}
+
+export function sessionSlotSubPath({ subPath }, podName) {
+  return (subPath ? subPath + "/" : "") + "slots/" + podName;
+}
+
 export function knownSessionHarness(harness) {
   return harnessState.has(harness);
 }

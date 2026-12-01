@@ -209,6 +209,9 @@ spec:
               mountPath: /tmp
             - name: session-storage
               mountPath: /sessions
+              {{- with $sessions.subPath }}
+              subPath: {{ . | quote }}
+              {{- end }}
       volumes:
         - name: session-storage
           persistentVolumeClaim:
