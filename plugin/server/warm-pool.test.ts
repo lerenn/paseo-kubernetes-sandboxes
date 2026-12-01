@@ -31,6 +31,9 @@ function fakeStore() {
 
 test("each controller profile keeps warmPoolCount checkouts for its most recent targets and publishes them", async () => {
   const root = await mkdtemp(join(await realpath(tmpdir()), "planner-"));
+  // Track no real provider files from the developer's home.
+  const home = process.env.HOME;
+  process.env.HOME = root;
   try {
     const repos: Record<string, string> = {};
     for (const name of ["one", "two"]) {
@@ -105,6 +108,7 @@ test("each controller profile keeps warmPoolCount checkouts for its most recent 
     restarted.stop();
     assert.deepEqual(store.list().filter((r) => r.phase === "ready"), []);
   } finally {
+    process.env.HOME = home;
     await rm(root, { recursive: true, force: true });
   }
 });

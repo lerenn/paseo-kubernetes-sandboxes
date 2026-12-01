@@ -4,6 +4,7 @@ import { join, posix } from "node:path";
 import { z } from "zod";
 import { isConfigured, type Configuration, type NamedConnection } from "../shared/settings.js";
 import { call, profiles } from "./controller.js";
+import { credentialRevision } from "./provider-files.js";
 import { qualifyBaseRef, type PoolKey, type Reservation, type ReservationStore } from "./prepared-worktree.js";
 
 // How warm pods pick a project and base ref:
@@ -32,23 +33,6 @@ const sameTarget = (a: { repo: string; ref: string }, b: { repo: string; ref: st
 export type Execution = "local" | { connectionId: string; profile: string } | undefined;
 const poolOf = (execution: Execution): PoolKey | null =>
   execution && execution !== "local" ? { connectionId: execution.connectionId, profile: execution.profile } : null;
-
-async function credentialRevision(connectionId: string, profile: string) {
-  const providerFiles = process.env.PASEO_SANDBOX_PROVIDER_FILES;
-  const gitFiles = process.env.PASEO_SANDBOX_GIT_CREDENTIAL_FILES;
-  const files = z.array(z.string().startsWith("/")).parse(JSON.parse(providerFiles ?? "[]"));
-  const gitByConnection = z.record(z.string(), z.record(z.string(), z.array(z.string().startsWith("/"))))
-    .parse(JSON.parse(gitFiles ?? "{}"));
-  const tracked = [...new Set([...files, ...(gitByConnection[connectionId]?.[profile] ?? [])])];
-  // Single-file mounts keep the inode they were created with; replace warm pods when a file changes.
-  const changed = await Promise.all(tracked.map(async (path) => {
-    if (posix.normalize(path) !== path || await realpath(path) !== path) throw new Error("Invalid provider path.");
-    const info = await stat(path, { bigint: true });
-    if (!info.isFile()) throw new Error("Invalid provider file.");
-    return [path, info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].map(String);
-  }));
-  return createHash("sha256").update(JSON.stringify(changed)).digest("hex");
-}
 
 export function createWarmPlanner(options: {
   configuration(): Promise<Configuration>;

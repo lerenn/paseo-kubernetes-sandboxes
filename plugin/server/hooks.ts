@@ -1,5 +1,6 @@
 import { isConfigured, profileRequiredMessage, workspaceRoute, type Configuration } from "../shared/settings.js";
 import { ensureSandbox, getSandbox, profiles } from "./controller.js";
+import { credentialRevision } from "./provider-files.js";
 import { resolveRepo, type RepoInfo } from "./repo.js";
 import { buildWrap, forwardableEnv, type Wrap } from "./launch.js";
 
@@ -7,6 +8,7 @@ export type HookDeps = {
   configuration(): Promise<Configuration>;
   repo?(cwd: string): Promise<RepoInfo>;
   ensure?: typeof ensureSandbox;
+  credentialRevision?: typeof credentialRevision;
   status?: typeof getSandbox;
   profiles?: typeof profiles;
   // Paseo gives hooks 30 seconds; stop waiting for a starting sandbox before that.
@@ -62,9 +64,13 @@ export async function wrapFor(deps: HookDeps, input: LaunchInput): Promise<Wrap 
       if (!sandbox?.ready || sandbox.deleting || sandbox.profile !== workspace.profile) return undefined;
     } else {
       const target = { ...connection, profile: workspace.profile };
+      // Without a revision the controller still claims a matching warm pod by its published inventory.
+      const revision = await (deps.credentialRevision ?? credentialRevision)(workspace.connectionId, workspace.profile)
+        .catch(() => undefined);
       await (deps.ensure ?? ensureSandbox)(
         privileged === undefined ? target : { ...target, privileged },
-        input.workspaceId, { root: repo.root, gitDir: repo.gitDir }, { timeoutMs: deadline - Date.now() },
+        input.workspaceId, { root: repo.root, gitDir: repo.gitDir },
+        { timeoutMs: deadline - Date.now(), ...(revision ? { credentialRevision: revision } : {}) },
       );
     }
   } catch (e) {

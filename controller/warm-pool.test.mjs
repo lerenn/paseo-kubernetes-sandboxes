@@ -230,3 +230,29 @@ test("a warm pod claimed after its workspace's cold pod started is stranded and 
   assert.deepEqual(strandedClaims([cold, stranded, inUse, unclaimed, leaving]), [stranded]);
   assert.deepEqual(strandedClaims([stranded, inUse]), []);
 });
+
+test("a claim that carries newer provider credentials than its warm pod falls back cold", async () => {
+  const kube = fakeKube();
+  const pool = createWarmPool({ kube, owner, storage, selector: "instance", owns: () => true });
+  const one = reservation(1);
+  // The warm pod is built from provider revision "a".
+  await pool.publish("daemon", "standard", standard, [one], rev("a"));
+  const [warm] = standbys(kube);
+  ready(kube, warm);
+  const paths = { root: one.root, gitDir: one.gitDir };
+  // The daemon refreshed its credentials (revision "b") before the plugin's next publish.
+  assert.equal(await pool.claim("daemon", "standard", "sbx-" + "a".repeat(32), paths, rev("b")), null);
+  assert.equal(standbys(kube).length, 1, "the stale warm pod stays unclaimed and is replaced on the next publish");
+  const logs = [];
+  assert.equal(await claimOrCold(pool, "daemon", "standard", "sbx-" + "a".repeat(32), paths, (...args) => logs.push(args), rev("b")), null);
+  assert.deepEqual(logs, [], "a stale pod is a normal miss, not an error");
+  // A launch with the matching revision, or with none (an older plugin), still takes the warm pod.
+  const claimed = await pool.claim("daemon", "standard", "sbx-" + "b".repeat(32), paths, rev("a"));
+  assert.equal(claimed.metadata.uid, warm.metadata.uid);
+  await pool.publish("daemon", "standard", standard, [reservation(2)], rev("a"));
+  const [next] = standbys(kube);
+  ready(kube, next);
+  const legacy = await pool.claim("daemon", "standard", "sbx-" + "c".repeat(32),
+    { root: reservation(2).root, gitDir: reservation(2).gitDir });
+  assert.equal(legacy.metadata.uid, next.metadata.uid);
+});

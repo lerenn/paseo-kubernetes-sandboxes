@@ -176,3 +176,19 @@ test("launches send the workspace paths so a matching warm pod can be claimed", 
   }, launch);
   assert.deepEqual(calls, ["profiles", "ensure"]);
 });
+
+test("a launch sends the current provider revision so the controller never claims a stale warm pod", async () => {
+  const seen: unknown[] = [];
+  await wrapFor({
+    ...deps,
+    credentialRevision: async () => "c".repeat(64),
+    ensure: async (_settings, _workspace, _paths, options) => { seen.push(options?.credentialRevision); },
+  }, launch);
+  // A revision that can't be computed still launches; the controller then uses its published inventory.
+  await wrapFor({
+    ...deps,
+    credentialRevision: async () => { throw new Error("unreadable"); },
+    ensure: async (_settings, _workspace, _paths, options) => { seen.push(options?.credentialRevision); },
+  }, launch);
+  assert.deepEqual(seen, ["c".repeat(64), undefined]);
+});

@@ -400,6 +400,7 @@ export function createGateway({ config, state, tls, load = readFileSync }) {
 
         const { status, result } = await backendJson(load, route, method, path, data && {
           profile: route.profile, privileged: route.privileged, root: data.root, gitDir: data.gitDir,
+          ...(typeof data.credentialRevision === "string" && { credentialRevision: data.credentialRevision }),
         });
         if (status >= 200 && status < 300 && result.sandbox) {
           if (result.sandbox.profile !== route.profile) throw new Error("Controller sandbox profile mismatch.");

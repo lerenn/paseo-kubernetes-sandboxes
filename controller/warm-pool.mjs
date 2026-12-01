@@ -28,9 +28,9 @@ export async function createWithSlot(kube, storage, pod) {
 
 // A warm pod is an optimization. If a claim fails, the caller starts a cold pod, unless the
 // claim landed before the error, in which case the claimed pod is kept.
-export async function claimOrCold(pool, principal, profileName, workspace, paths, log = console.error) {
+export async function claimOrCold(pool, principal, profileName, workspace, paths, log = console.error, credentialRevision) {
   try {
-    return await pool.claim(principal, profileName, workspace, paths);
+    return await pool.claim(principal, profileName, workspace, paths, credentialRevision);
   } catch (error) {
     log("Warm claim failed; starting a cold sandbox.", error.message);
     return pool.assigned(principal, workspace);
@@ -111,8 +111,12 @@ export function createWarmPool({ kube, owner, selector, owns, storage, effective
   }
 
   // Pods are replaced when the profile, its selected optional mounts or provider files change.
-  function desiredRevision(current, principal, profileName) {
-    return profileRevision([current.revision, effectiveMounts(principal, profileName)]);
+  function desiredRevision(current, principal, profileName, credentialRevision) {
+    // A launch that carries the plugin's current provider revision only takes a warm pod built
+    // for it, so credentials that changed after the last publish never reach a claimed pod.
+    const base = credentialRevision === undefined ? current.revision
+      : profileRevision([podProfileRevision(current.profile), credentialRevision]);
+    return profileRevision([base, effectiveMounts(principal, profileName)]);
   }
 
   const matches = (pod, { root, gitDir }) =>
@@ -209,13 +213,13 @@ export function createWarmPool({ kube, owner, selector, owns, storage, effective
       }
     },
     // Assigns the warm pod reserved for exactly these paths, once, keeping its UID.
-    async claim(principal, profileName, workspace, paths) {
+    async claim(principal, profileName, workspace, paths, credentialRevision) {
       return locked(principal, profileName, async () => {
         const existing = await assigned(principal, workspace);
         if (existing) return existing;
         const current = inventory.get(key(principal, profileName));
         if (!current || current.validUntil <= Date.now()) return null;
-        const revision = desiredRevision(current, principal, profileName);
+        const revision = desiredRevision(current, principal, profileName, credentialRevision);
         for await (const pod of list(principal, `${label.pool}=${profileName},!${label.assignment}`)) {
           if (!owns(pod, principal) || !live(pod) || !matches(pod, paths) ||
               !current.reservations.some(({ id }) => id === pod.metadata.labels?.[label.reservation]) ||
