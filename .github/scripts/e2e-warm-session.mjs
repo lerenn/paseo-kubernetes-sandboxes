@@ -1,0 +1,322 @@
+// End-to-end test of the warm pod lifecycle with workspace session persistence, on a disposable
+// single-node kind cluster. For the Standard and the Docker backend it:
+//   1. publishes one reserved checkout and waits for its warm pod,
+//   2. launches a workspace on that checkout and checks it claims the same Ready pod (same UID),
+//   3. writes Claude and Codex session files through the controller's exec path,
+//   4. checks the pool replenishes with a new reservation while the assigned pod stays untouched,
+//   5. replaces the workspace pod (stop, finalizer-fenced retirement, relaunch cold),
+//   6. checks the same Claude and Codex session IDs are back at the harness paths, and that the
+//      replenished warm pod's private slot holds nothing from the workspace.
+// Usage: node e2e-warm-session.mjs <kubeconfig> <kind node container> <controller image>
+// Harness binaries are not run (no provider credentials in CI); the test exercises the exact
+// directories Claude (~/.claude/projects/<project>/<id>.jsonl) and Codex
+// (~/.codex/sessions/YYYY/MM/DD/rollout-*-<id>.jsonl) resume from.
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { connect } from "node:http2";
+import { request } from "node:https";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+
+const [kubeconfig, node, controllerImage] = process.argv.slice(2);
+if (!kubeconfig || !node || !controllerImage) throw new Error("Usage: e2e-warm-session.mjs <kubeconfig> <kind node> <controller image>");
+const runtime = process.env.CONTAINER_RUNTIME ?? "docker";
+const chart = fileURLToPath(new URL("../../charts/paseo-sandboxes", import.meta.url));
+const workspaceImage = process.env.E2E_WORKSPACE_IMAGE ?? "debian:bookworm-slim";
+const dockerImage = process.env.E2E_DOCKER_IMAGE ?? "docker:28.5.2-dind";
+const home = "/tmp/paseo-home";
+const worktrees = "/home/paseo/.paseo/worktrees";
+const gitDir = "/home/paseo/src/repo/.git";
+const work = mkdtempSync(join(tmpdir(), "warm-session-e2e-"));
+const token = randomBytes(32).toString("base64url");
+const children = [];
+
+function run(command, args, { input, allowFailure = false } = {}) {
+  const result = spawnSync(command, args, { input, encoding: "utf8" });
+  if (result.error) throw result.error;
+  if (!allowFailure) assert.equal(result.status, 0, `${command} ${args.join(" ")}\n${result.stderr}`);
+  return result;
+}
+const kubectl = (...args) => run("kubectl", ["--kubeconfig", kubeconfig, ...args]).stdout;
+const onNode = (script) => run(runtime, ["exec", node, "sh", "-c", script]);
+const apply = (object) => run("kubectl", ["--kubeconfig", kubeconfig, "apply", "-f", "-"], { input: JSON.stringify(object) });
+
+async function eventually(what, check, timeoutMs = 300_000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    let last;
+    try {
+      const value = await check();
+      if (value) return value;
+    } catch (error) {
+      last = error;
+    }
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}${last ? `: ${last.message}` : ""}`);
+    await delay(1000);
+  }
+}
+
+function pods(namespace, selector) {
+  return JSON.parse(kubectl("-n", namespace, "get", "pods", "-l", selector, "-o", "json")).items;
+}
+const ready = (pod) => !pod.metadata.deletionTimestamp &&
+  pod.status?.conditions?.some(({ type, status }) => type === "Ready" && status === "True");
+
+function certificates(namespace, service) {
+  const dir = join(work, namespace);
+  run("mkdir", ["-p", dir]);
+  const ssl = (...args) => run("openssl", args, {});
+  ssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "2",
+    "-subj", "/CN=e2e-ca", "-keyout", join(dir, "ca.key"), "-out", join(dir, "ca.crt"));
+  writeFileSync(join(dir, "ext"), `subjectAltName=DNS:${service},DNS:${service}.${namespace}.svc,DNS:localhost\n`);
+  ssl("req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-subj", `/CN=${service}`,
+    "-keyout", join(dir, "tls.key"), "-out", join(dir, "tls.csr"));
+  ssl("x509", "-req", "-in", join(dir, "tls.csr"), "-CA", join(dir, "ca.crt"), "-CAkey", join(dir, "ca.key"),
+    "-CAcreateserial", "-days", "2", "-extfile", join(dir, "ext"), "-out", join(dir, "tls.crt"));
+  kubectl("-n", namespace, "create", "secret", "tls", "serving", "--cert", join(dir, "tls.crt"), "--key", join(dir, "tls.key"));
+  kubectl("-n", namespace, "create", "secret", "generic", "client-ca", "--from-file", `ca.crt=${join(dir, "ca.crt")}`);
+}
+
+function storage(namespace) {
+  onNode(`set -e
+    mkdir -p /e2e/${namespace}/sessions /e2e/data/worktrees/abcd1234 /e2e/data/src/repo/.git
+    chown 10001:1000 /e2e/${namespace}/sessions && chmod 2700 /e2e/${namespace}/sessions
+    chown -R 1000:1000 /e2e/data`);
+  // Separate claims, as in real installations: a pod cannot mount one claim as two volumes.
+  for (const [name, path] of [["sessions", `/e2e/${namespace}/sessions`], ["worktrees", "/e2e/data"], ["repositories", "/e2e/data"]]) {
+    apply({
+      apiVersion: "v1", kind: "PersistentVolume", metadata: { name: `e2e-${namespace}-${name}` },
+      spec: {
+        capacity: { storage: "1Gi" }, accessModes: ["ReadWriteMany"], storageClassName: "",
+        persistentVolumeReclaimPolicy: "Retain", hostPath: { path, type: "Directory" },
+        claimRef: { namespace, name },
+      },
+    });
+    apply({
+      apiVersion: "v1", kind: "PersistentVolumeClaim", metadata: { name, namespace },
+      spec: { accessModes: ["ReadWriteMany"], storageClassName: "", volumeName: `e2e-${namespace}-${name}`,
+        resources: { requests: { storage: "1Gi" } } },
+    });
+  }
+}
+
+async function install(id, port) {
+  const namespace = id;
+  const service = `${id}-sandbox-controller`;
+  kubectl("create", "namespace", namespace);
+  if (id === "docker") kubectl("label", "namespace", namespace, "pod-security.kubernetes.io/enforce=privileged");
+  storage(namespace);
+  certificates(namespace, service);
+  const security = { runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000 };
+  const values = {
+    installation: { role: "backend" },
+    namespace: { create: false },
+    image: controllerImage,
+    controller: {
+      image: workspaceImage,
+      tlsSecretName: "serving",
+      gatewayClientCASecretName: "client-ca",
+      allowDirectMigration: true,
+      sessionStorage: { claimName: "sessions", claudeConfigDir: `${home}/.claude`, codexConfigDir: `${home}/.codex` },
+      profile: {
+        id,
+        worktree: { claimName: "worktrees", basePath: worktrees, subPath: "worktrees", pathDepth: 2 },
+        repository: { claimName: "repositories", basePath: "/home/paseo/src", subPath: "src" },
+        warmPoolCount: 1,
+        idleMinutes: 0,
+        container: { securityContext: security },
+        ...(id === "docker" && {
+          docker: { enabled: true, image: dockerImage, socketGroup: 1000 },
+          podSpec: { securityContext: { supplementalGroups: [1000] } },
+        }),
+      },
+      principals: { e2e: { tokenSha256: createHash("sha256").update(token).digest("hex"), profiles: [id] } },
+    },
+  };
+  run("helm", ["--kubeconfig", kubeconfig, "install", id, chart, "-n", namespace, "-f", "-"], { input: JSON.stringify(values) });
+  kubectl("-n", namespace, "rollout", "status", `deployment/${service}`, "--timeout=300s");
+  const forward = spawn("kubectl", ["--kubeconfig", kubeconfig, "-n", namespace, "port-forward", `service/${service}`, `${port}:443`]);
+  children.push(forward);
+  await eventually("the controller port-forward", () => call(port, "GET", "/v1/profiles").then(() => true), 60_000);
+}
+
+function call(port, method, path, body) {
+  return new Promise((resolve, reject) => {
+    const payload = body === undefined ? undefined : JSON.stringify(body);
+    const req = request({
+      host: "127.0.0.1", port, method, path, rejectUnauthorized: false, timeout: 20_000,
+      headers: { authorization: `Bearer ${token}`, ...(payload && { "content-type": "application/json" }) },
+    }, (res) => {
+      let text = "";
+      res.setEncoding("utf8");
+      res.on("data", (chunk) => { text += chunk; });
+      res.on("end", () => {
+        const parsed = text ? JSON.parse(text) : {};
+        if (res.statusCode >= 200 && res.statusCode < 300) resolve(parsed);
+        else reject(new Error(`${method} ${path}: ${res.statusCode} ${parsed.error ?? text}`));
+      });
+    });
+    req.on("timeout", () => req.destroy(new Error("timeout")));
+    req.on("error", reject);
+    req.end(payload);
+  });
+}
+
+// One command through the controller's HTTP/2 exec path, which activates the session slot.
+function exec(port, workspace, cwd, script) {
+  return new Promise((resolve, reject) => {
+    const session = connect(`https://127.0.0.1:${port}`, { rejectUnauthorized: false });
+    session.on("error", reject);
+    const stream = session.request({
+      ":method": "POST", ":path": `/v1/sandboxes/${workspace}/exec`,
+      authorization: `Bearer ${token}`, "content-type": "application/octet-stream",
+    });
+    const frame = (type, payload = Buffer.alloc(0)) => {
+      const header = Buffer.alloc(5);
+      header[0] = type;
+      header.writeUInt32BE(payload.length, 1);
+      return Buffer.concat([header, payload]);
+    };
+    stream.write(frame(0, Buffer.from(JSON.stringify({
+      command: ["sh", "-c", script], cwd, env: { HOME: home }, tty: false,
+    }))));
+    stream.write(frame(3));
+    let buffer = Buffer.alloc(0);
+    let status = 0;
+    const output = { stdout: "", stderr: "" };
+    stream.on("response", (headers) => { status = headers[":status"]; });
+    stream.on("data", (chunk) => {
+      buffer = Buffer.concat([buffer, chunk]);
+      if (status !== 200) return;
+      while (buffer.length >= 5) {
+        const length = buffer.readUInt32BE(1);
+        if (buffer.length < 5 + length) return;
+        const [type] = buffer;
+        const payload = buffer.subarray(5, 5 + length);
+        buffer = buffer.subarray(5 + length);
+        if (type === 1) output.stdout += payload;
+        if (type === 2) output.stderr += payload;
+        if (type === 3) {
+          session.close();
+          return resolve({ code: payload[0], ...output });
+        }
+      }
+    });
+    stream.on("end", () => {
+      session.close();
+      reject(new Error(`exec ended without exit (HTTP ${status}): ${buffer.toString()}`));
+    });
+  });
+}
+
+async function scenario(id, port) {
+  const namespace = id;
+  const privileged = id === "docker";
+  const reservation = () => randomBytes(16).toString("hex");
+  const checkout = (name) => {
+    onNode(`set -e; d=/e2e/data/worktrees/abcd1234/${name}; mkdir -p $d; echo ${name} > $d/README; chown -R 1000:1000 $d`);
+    return { id: name, root: `${worktrees}/abcd1234/${name}`, gitDir };
+  };
+  const revision = "a".repeat(64);
+  const publish = (reservations) => call(port, "PUT", "/v1/warm-pool", { profile: id, credentialRevision: revision, reservations })
+    .then(({ reservations: states }) => Object.fromEntries(states.map((entry) => [entry.id, entry.state])));
+  const launch = (root) => call(port, "PUT", "/v1/sandboxes/ws", { profile: id, privileged, root, gitDir });
+  const byReservation = (name) => pods(namespace, `paseo.dev/reservation=${name}`).filter((pod) => !pod.metadata.deletionTimestamp);
+
+  // 1. One reserved checkout, one warm pod with exact mounts.
+  const first = checkout(reservation());
+  const warm = await eventually(`${id} warm pod Ready`, async () =>
+    (await publish([{ ...first, claimed: false }]))[first.id] === "ready" && byReservation(first.id)[0]);
+  assert.ok(ready(warm));
+  for (const container of warm.spec.containers.filter((c) => c.volumeMounts?.some((m) => m.name === "worktree"))) {
+    assert.equal(container.volumeMounts.find((m) => m.name === "worktree").mountPath, first.root);
+  }
+  assert.deepEqual(warm.spec.containers.filter((c) => c.volumeMounts?.some((m) => m.name === "worktree")).map((c) => c.name),
+    privileged ? ["main", "docker"] : ["main"]);
+
+  // 2. The launch claims the same Ready pod.
+  await eventually(`${id} launch ready`, async () => (await launch(first.root)).sandbox?.ready);
+  const [claimed] = byReservation(first.id);
+  assert.equal(claimed.metadata.uid, warm.metadata.uid, "the workspace claims the warm pod's UID");
+  assert.match(claimed.metadata.labels["paseo.dev/assignment"], /^sbx-[0-9a-f]{32}$/);
+  assert.deepEqual(claimed.spec, warm.spec);
+
+  // 3. Write session state through exec, as Claude and Codex would.
+  const claudeSession = crypto.randomUUID();
+  const codexSession = crypto.randomUUID();
+  const claudeFile = `${home}/.claude/projects/-e2e/${claudeSession}.jsonl`;
+  const codexFile = `${home}/.codex/sessions/2026/12/01/rollout-2026-12-01T00-00-00-${codexSession}.jsonl`;
+  const write = await exec(port, "ws", first.root, `set -e
+    cat README
+    mkdir -p "$(dirname ${claudeFile})" "$(dirname ${codexFile})"
+    echo '{"sessionId":"${claudeSession}"}' > ${claudeFile}
+    echo '{"id":"${codexSession}"}' > ${codexFile}
+    readlink ${home}/.claude/projects ${home}/.codex/sessions`);
+  assert.equal(write.code, 0, write.stderr);
+  assert.match(write.stdout, new RegExp(`^${first.id}$`, "m"));
+  assert.match(write.stdout, /\/var\/run\/paseo-sessions\/sbx-[0-9a-f]{32}\/claude\/projects/);
+  if (privileged) {
+    const sidecar = kubectl("-n", namespace, "exec", claimed.metadata.name, "-c", "docker", "--", "cat", `${first.root}/README`);
+    assert.equal(sidecar.trim(), first.id, "the Docker sidecar sees the workspace's exact mount");
+    const shape = JSON.parse(readFileSync(new URL("../../charts/paseo-sandboxes/files/docker-sidecar.json", import.meta.url), "utf8"));
+    kubectl("-n", namespace, "exec", claimed.metadata.name, "-c", "docker", "--", "docker",
+      "-H", `unix://${shape.socket.mountPath}/${shape.socketFile}`, "info", "--format", "{{.ServerVersion}}");
+  }
+
+  // 4. Replenish: the consumed reservation is reported assigned, a new one gets a new warm pod.
+  const second = checkout(reservation());
+  const replenished = await eventually(`${id} replenished warm pod`, async () => {
+    const states = await publish([{ ...first, claimed: true }, { ...second, claimed: false }]);
+    assert.equal(states[first.id], "assigned");
+    return states[second.id] === "ready" && byReservation(second.id)[0];
+  });
+  assert.notEqual(replenished.metadata.uid, warm.metadata.uid);
+  assert.equal(byReservation(first.id)[0].metadata.uid, warm.metadata.uid, "the assigned pod is untouched");
+
+  // 5. Replace the workspace pod: stop, wait for fenced retirement, relaunch.
+  await call(port, "DELETE", "/v1/sandboxes/ws");
+  await eventually(`${id} claimed pod retired`, () =>
+    !pods(namespace, "app.kubernetes.io/managed-by=paseo-sandbox-controller").some((pod) => pod.metadata.uid === warm.metadata.uid));
+  await publish([{ ...second, claimed: false }]);
+  await eventually(`${id} relaunch ready`, async () => (await launch(first.root)).sandbox?.ready);
+  const replacement = pods(namespace, "app.kubernetes.io/managed-by=paseo-sandbox-controller")
+    .find((pod) => !pod.metadata.labels["paseo.dev/pool"] && !pod.metadata.deletionTimestamp);
+  assert.ok(replacement, "the relaunch starts a cold pod for the workspace");
+  assert.notEqual(replacement.metadata.uid, warm.metadata.uid);
+  assert.equal(byReservation(second.id)[0].metadata.uid, replenished.metadata.uid, "the other warm pod stays in the pool");
+  assert.equal(byReservation(second.id)[0].metadata.labels["paseo.dev/assignment"], undefined);
+
+  // 6. The same session IDs resume at the harness paths in the replacement pod.
+  const resume = await exec(port, "ws", first.root, `set -e
+    ls ${home}/.claude/projects/-e2e
+    ls ${home}/.codex/sessions/2026/12/01
+    cat ${claudeFile} ${codexFile}`);
+  assert.equal(resume.code, 0, resume.stderr);
+  assert.match(resume.stdout, new RegExp(`^${claudeSession}\\.jsonl$`, "m"));
+  assert.match(resume.stdout, new RegExp(`rollout-2026-12-01T00-00-00-${codexSession}\\.jsonl`));
+  assert.match(resume.stdout, new RegExp(`"sessionId":"${claudeSession}"`));
+  assert.match(resume.stdout, new RegExp(`"id":"${codexSession}"`));
+  // The unassigned warm pod cannot list its private slot, and the slot holds nothing:
+  // no other workspace's sessions are reachable from a pod before its claim.
+  const slot = kubectl("-n", namespace, "exec", replenished.metadata.name, "-c", "main", "--", "sh", "-c",
+    "ls -A /var/run/paseo-sessions 2>&1; echo end");
+  assert.match(slot, /Permission denied/);
+  assert.equal(onNode(`ls -A /e2e/${namespace}/sessions/slots/${replenished.metadata.name}`).stdout, "");
+
+  await call(port, "DELETE", "/v1/sandboxes/ws");
+  console.log(`${id}: warm claim kept UID ${warm.metadata.uid}; Claude ${claudeSession} and Codex ${codexSession} resumed in ${replacement.metadata.uid}; pool replenished with ${replenished.metadata.uid}.`);
+}
+
+try {
+  await install("standard", 18443);
+  await install("docker", 18444);
+  await scenario("standard", 18443);
+  await scenario("docker", 18444);
+  console.log("Warm pod session persistence end-to-end checks passed.");
+} finally {
+  for (const child of children) child.kill();
+}
