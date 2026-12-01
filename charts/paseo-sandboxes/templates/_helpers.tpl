@@ -136,11 +136,8 @@
   {{- if not (and (kindIs "map" $storage) (kindIs "string" $storage.claimName) (regexMatch (include "sandbox.profileIDPattern" $) $storage.claimName)) -}}
     {{- fail "Set controller.sessionStorage.claimName to a dedicated, initialized session PVC before installing or upgrading a backend." -}}
   {{- end -}}
-  {{- if omit $storage "claimName" "gid" "claudeConfigDir" "codexConfigDir" "nfsSyncExport" "subPath" -}}
-    {{- fail "controller.sessionStorage accepts claimName, gid, claudeConfigDir, codexConfigDir, nfsSyncExport and subPath." -}}
-  {{- end -}}
-  {{- if and (hasKey $storage "subPath") (not (and (kindIs "string" $storage.subPath) (regexMatch "^[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$" $storage.subPath))) -}}
-    {{- fail "controller.sessionStorage.subPath must be a relative path of plain directory names." -}}
+  {{- if omit $storage "claimName" "gid" "claudeConfigDir" "codexConfigDir" "nfsSyncExport" -}}
+    {{- fail "controller.sessionStorage accepts claimName, gid, claudeConfigDir, codexConfigDir and nfsSyncExport." -}}
   {{- end -}}
   {{- if and (hasKey $storage "nfsSyncExport") (not (kindIs "bool" $storage.nfsSyncExport)) -}}
     {{- fail "controller.sessionStorage.nfsSyncExport must be true or false." -}}
@@ -161,9 +158,7 @@
   {{- if or (not (regexMatch "^[1-9][0-9]*$" (toString $security.runAsUser))) (eq (int $security.runAsUser) 10001) (ne (int $security.runAsGroup) (int $gid)) (hasKey $podSecurity "fsGroup") -}}
     {{- fail "Configure a non-root sandbox runAsUser other than 10001 and runAsGroup matching controller.sessionStorage.gid, with no pod fsGroup." -}}
   {{- end -}}
-  {{- $persistence := dict "claimName" $storage.claimName "gid" (int $gid) "harnesses" $harnesses -}}
-  {{- with $storage.subPath }}{{ $_ := set $persistence "subPath" . }}{{ end -}}
-  {{- $_ := set $profile "sessionPersistence" $persistence -}}
+  {{- $_ := set $profile "sessionPersistence" (dict "claimName" $storage.claimName "gid" (int $gid) "harnesses" $harnesses) -}}
   {{- $_ := set $resolved $name $profile -}}
 {{- end -}}
 {{- $resolved | toJson -}}

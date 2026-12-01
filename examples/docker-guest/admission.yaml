@@ -19,6 +19,9 @@ spec:
       expression: "'paseo-docker-sandbox-controller'"
     - name: sharedHomeClaim
       expression: "'paseo-home'"
+    - name: sessionClaim
+      # The backend's required session PVC. Only its data/ directory is ever mounted.
+      expression: "'paseo-workspace-sessions'"
     - name: sharedHomeMounts
       # Opt in with a map keyed by exact mountPath, with [subPath, access] pairs.
       expression: "{}"
@@ -86,8 +89,17 @@ spec:
             has(c.securityContext.allowPrivilegeEscalation) && !c.securityContext.allowPrivilegeEscalation &&
             has(c.securityContext.capabilities) && c.securityContext.capabilities.drop == ['ALL'] &&
             (!has(c.securityContext.capabilities.add) || size(c.securityContext.capabilities.add) == 0) &&
-            has(c.securityContext.seccompProfile) && c.securityContext.seccompProfile.type == 'RuntimeDefault') &&
-          variables.pod.volumes.all(v, has(v.configMap) || has(v.secret) || has(v.emptyDir) || has(v.projected))
+            has(c.securityContext.seccompProfile) && c.securityContext.seccompProfile.type == 'RuntimeDefault' &&
+            has(c.securityContext.runAsUser) && c.securityContext.runAsUser == 10001 &&
+            has(c.securityContext.runAsGroup) && c.securityContext.runAsGroup == 1000 &&
+            has(c.volumeMounts) &&
+            c.volumeMounts.exists(m, m.name == 'session-storage') &&
+            c.volumeMounts.all(m, m.name != 'session-storage' ||
+              (m.mountPath == '/sessions' && has(m.subPath) && m.subPath == 'data' &&
+               (!has(m.readOnly) || !m.readOnly) && !has(m.subPathExpr)))) &&
+          variables.pod.volumes.all(v, has(v.configMap) || has(v.secret) || has(v.emptyDir) || has(v.projected) ||
+            (v.name == 'session-storage' && has(v.persistentVolumeClaim) &&
+             v.persistentVolumeClaim.claimName == variables.sessionClaim))
         ) ||
         (
           request.userInfo.username == 'system:serviceaccount:paseo-docker-guest:paseo-docker-sandbox-controller' &&
@@ -102,18 +114,22 @@ spec:
           object.metadata.ownerReferences[0].name == variables.controller &&
           'paseo.dev/profile' in object.metadata.annotations &&
           object.metadata.annotations['paseo.dev/profile'] == 'docker' &&
+          has(object.metadata.finalizers) && object.metadata.finalizers == ['paseo.dev/session-writer'] &&
           has(variables.pod.automountServiceAccountToken) && !variables.pod.automountServiceAccountToken &&
           variables.pod.serviceAccountName == 'default' &&
           variables.pod.restartPolicy == 'Never' &&
           variables.workspaceMount &&
           (variables.repositoryPath == '' || variables.repositoryMount) &&
-          size(variables.pod.volumes) == (variables.repositoryPath == '' ? 3 : 4) +
+          size(variables.pod.volumes) == (variables.repositoryPath == '' ? 4 : 5) +
             (size(variables.sharedHomeMounts) == 0 ? 0 : 1) &&
           variables.pod.volumes.all(v,
             (v.name == 'worktree' && has(v.persistentVolumeClaim) && v.persistentVolumeClaim.claimName == 'docker-worktrees') ||
             (v.name == 'repository' && variables.repositoryMount && has(v.persistentVolumeClaim) && v.persistentVolumeClaim.claimName == 'docker-repositories') ||
             (v.name == 'shared-home' && size(variables.sharedHomeMounts) > 0 &&
               has(v.persistentVolumeClaim) && v.persistentVolumeClaim.claimName == variables.sharedHomeClaim) ||
+            (v.name == 'session-storage' && has(v.persistentVolumeClaim) &&
+              v.persistentVolumeClaim.claimName == variables.sessionClaim &&
+              (!has(v.persistentVolumeClaim.readOnly) || !v.persistentVolumeClaim.readOnly)) ||
             (v.name == 'docker-socket' && has(v.emptyDir) && (!has(v.emptyDir.medium) || v.emptyDir.medium == '')) ||
             (v.name == 'docker-state' && has(v.emptyDir) && (!has(v.emptyDir.medium) || v.emptyDir.medium == '') &&
               has(v.emptyDir.sizeLimit) && quantity(v.emptyDir.sizeLimit).compareTo(quantity('10Gi')) == 0)) &&
@@ -132,7 +148,12 @@ spec:
               has(c.securityContext.capabilities) && c.securityContext.capabilities.drop == ['ALL'] &&
               (!has(c.securityContext.capabilities.add) || size(c.securityContext.capabilities.add) == 0) &&
               has(c.securityContext.seccompProfile) && c.securityContext.seccompProfile.type == 'RuntimeDefault' &&
-              size(c.volumeMounts) == (variables.repositoryPath == '' ? 2 : 3) + size(variables.sharedHomeMounts) &&
+              (has(c.securityContext.runAsUser) && c.securityContext.runAsUser == 1000) &&
+              (has(c.securityContext.runAsGroup) && c.securityContext.runAsGroup == 1000) &&
+              size(c.volumeMounts) == (variables.repositoryPath == '' ? 3 : 4) + size(variables.sharedHomeMounts) &&
+              c.volumeMounts.exists(m, m.name == 'session-storage' && m.mountPath == '/var/run/paseo-sessions' &&
+                has(m.subPath) && m.subPath == 'data/slots/' + object.metadata.name &&
+                (!has(m.readOnly) || !m.readOnly)) &&
               c.volumeMounts.filter(m, m.name == 'shared-home').size() == size(variables.sharedHomeMounts) &&
               c.volumeMounts.all(m, m.name != 'shared-home' ||
                 (m.mountPath in variables.sharedHomeMounts && has(m.subPath) &&

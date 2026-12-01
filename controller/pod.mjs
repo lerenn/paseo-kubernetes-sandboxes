@@ -122,7 +122,7 @@ export function buildPod(name, principal, profileName, profile, { root, gitDir }
     volumeMounts.push({
       name: sessionVolume,
       mountPath: sessionMount,
-      subPath: sessionSlotSubPath(storage, name),
+      subPath: sessionSlotSubPath(name),
     });
   }
   const main = restrictedContainer({
@@ -192,7 +192,7 @@ export function requiredProfileMounts(profile) {
       const source = claim ? pvcSource(claim.claimName, subPath) :
         `${Object.keys(volume)[0] ?? "Volume"} ${sourceName}${subPath ? ":/" + subPath : ""}`;
       if (mount.name === sessionVolume) {
-        rows.push({ label: "Session storage", source: pvcSource(claim.claimName, sessionSlotSubPath(profile.sessionPersistence, "<pod>")),
+        rows.push({ label: "Session storage", source: pvcSource(claim.claimName, sessionSlotSubPath("<pod>")),
           destination: mount.mountPath, access: "rw", container: container.name });
         continue;
       }

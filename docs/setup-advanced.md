@@ -298,33 +298,49 @@ controllers:
 
 Set each config directory to the absolute in-pod path the harness resolves. Claude uses `CLAUDE_CONFIG_DIR` or `$HOME/.claude`. Codex uses `CODEX_HOME` or `$HOME/.codex`. If you use a custom path, set the matching environment override on the workspace image or profile. The image must give the sandbox UID a writable config directory and provide `ln -sT` and `readlink`. Create these directories in the image before mounting individual provider files, so that the container runtime keeps the parent directories' ownership. The launcher leaves pre-existing session directories in place and reports a conflict, so migrate session data before you use an image that prepopulates those paths. Every command in the sandbox, including terminals and Git, starts through this check. A mismatch therefore blocks the whole sandbox, not only the agent, until the image or environment is fixed. All profiles that share a backend must run the sandbox as the same UID, so that a workspace keeps write access to its history when it moves between profiles.
 
-Provision a separate retained PVC for each backend. The filesystem must support writable Kubernetes subPath mounts, atomic same-filesystem rename and directory fsync. Use ReadWriteMany when the controller and workspace pods can run on different nodes. Initialize the claim root as UID `10001`, the session GID and mode `2700`. The chart runs the controller with that UID and GID. Set the workspace's effective GID to the same GID, and leave pod-level `fsGroup` unset. On a network filesystem, check that nodes can mount private subdirectories and that workloads cannot connect directly to the storage export. Verify this from both Standard and Docker workloads before rollout. The controller refuses to start without the mount or when its directory-sync check fails.
+Provision a separate retained PVC for each backend. The filesystem must support writable Kubernetes subPath mounts, atomic same-filesystem rename and directory fsync. Use ReadWriteMany when the controller and workspace pods can run on different nodes. Create its `data/` directory as described below. The chart runs the controller with that UID and GID. Set the workspace's effective GID to the same GID, and leave pod-level `fsGroup` unset. On a network filesystem, check that nodes can mount private subdirectories and that workloads cannot connect directly to the storage export. Verify this from both Standard and Docker workloads before rollout. The controller refuses to start without the mount or when its directory-sync check fails.
 
 Some NFS servers reject fsync on directories. Longhorn RWX volumes, for example, return `EREMOTEIO`. If the claim is a hard NFS mount of an export you have verified uses `sync`, set `sessionStorage.nfsSyncExport: true`. A server exporting with `sync` commits creates, renames and removals to stable storage before it replies, so the controller then skips directory fsync. The controller still refuses to start if the acknowledged storage is not mounted as NFS, or is mounted `soft` or `softerr`. Do not set it for an `async` export. Without it, the controller keeps requiring directory fsync and refuses to start when that fails. Workloads must not be able to reach the NFS server directly. Block sandbox egress to it, for example port 2049, with a NetworkPolicy.
 
-Some provisioners reset the export root's mode. For example, Longhorn's RWX share-manager sets the root back to `0777` when it restarts, so the controller refuses to start. In that case, keep the session root in a subdirectory with `sessionStorage.subPath`, for example `paseo-sessions`. Initialize that directory as UID `10001`, the session GID and mode `2700`. The controller mounts it as its storage root, and each pod mounts `<subPath>/slots/<pod>`. All profiles on a backend use the same subPath. To move an existing root into a subdirectory:
+All session state lives in the claim's `data/` directory. The claim root's owner and mode don't matter: some RWX provisioners reset them, for example Longhorn's share-manager sets the export root to `0777` every time the share starts. Create `data/` once, before the first install, as UID `10001`, the session GID and mode `2700`. The provisioner doesn't touch it. For example, run this from a one-off Job that mounts the claim root at `/claim`:
 
-1. Drain the backend: stop every workspace and wait until no sandbox pod remains.
+```sh
+install -d -o 10001 -g 1000 -m 2700 /claim/data
+```
+
+The controller mounts only `data/`, at `/sessions`, and refuses to start if it is missing or has a different owner or mode. If `data/` is missing, kubelet creates it as root and the controller fails closed. Each pod's `main` container mounts only `data/slots/<pod>`. No workload mounts the claim root: the controller's own mount is pinned to `data`, the controller builds each pod with only its own slot, and the admission guards enforce that. A world-writable claim root therefore exposes nothing that a workload can reach.
+
+Anyone who can mount the claim root can still rename or replace `data/`, because the root has no sticky bit. Today that is only a cluster administrator or the bootstrap Job. The controller's mount stays bound to the original directory. New pods resolve `data/slots/<pod>` by path, though, so a replaced `data/` fails closed: the slot is missing or owned by root, and every command exits 126. Keep claim-root mounts restricted to the bootstrap Job.
+
+**Upgrade from v0.7.0 or v0.8.0.** Those versions keep `workspaces/`, `slots/` and `bindings/` in the claim root. Move them once:
+
+1. Stop every workspace on the backend and wait until no sandbox pod remains.
 2. Scale the controller to zero.
-3. Create the subdirectory with the ownership and mode above.
-4. Move `workspaces/`, `slots/` and `bindings/` into it.
-5. Upgrade with the new value.
+3. In a one-off Job that mounts the claim root at `/claim`, run:
 
-Do not change `subPath` while pods are running, because their slots would no longer match the controller's root.
+   ```sh
+   install -d -o 10001 -g 1000 -m 2700 /claim/data
+   for d in workspaces slots bindings; do
+     if [ -e "/claim/$d" ]; then mv "/claim/$d" "/claim/data/$d"; fi
+   done
+   ```
 
-The claim has three directories, all owned by the controller:
+   Each `mv` is an atomic rename on the same filesystem. Nothing is deleted.
+4. Upgrade the backend.
+
+`data/` holds three directories, all owned by the controller:
 
 - `workspaces/<workspace>`: a workspace's session state while no pod holds it
 - `slots/<pod>`: one empty, pod-private directory created just before each pod
 - `bindings/<workspace>`: a durable record of the pod that currently holds the workspace
 
-Warm and cold pods follow the same path. Each pod's `main` container mounts only `slots/<pod>` at `/var/run/paseo-sessions`. Sidecars, the Docker daemon and other pods have no such mount. When a workspace is bound to a pod, the controller first records the binding. That happens after claim for a warm pod and after creation for a cold pod. The controller then moves the workspace directory into the slot and allows commands only after that. The workspace ID is the storage key, independent of the checkout path or prepared worktree. **Kubernetes Sandbox → Profiles → Mounts** lists the slot and the harness directories it links as required, locked mounts.
+Warm and cold pods follow the same path. Each pod's `main` container mounts only `data/slots/<pod>` at `/var/run/paseo-sessions`. Sidecars, the Docker daemon and other pods have no such mount. When a workspace is bound to a pod, the controller first records the binding. That happens after claim for a warm pod and after creation for a cold pod. The controller then moves the workspace directory into the slot and allows commands only after that. The workspace ID is the storage key, independent of the checkout path or prepared worktree. **Kubernetes Sandbox → Profiles → Mounts** lists the slot and the harness directories it links as required, locked mounts.
 
-Stop, idle cleanup, eviction, replacement and archive all keep the data. The controller never deletes session state. Each pod carries the `paseo.dev/session-writer` finalizer. When a bound pod is deleted, the controller waits for Kubernetes to report that the main container has terminated. Only then does it move the state back to `workspaces/`, clear the binding and remove the finalizer. A replacement pod cannot bind the workspace while the binding names another pod. A node partition or loss can leave termination unconfirmed. In that case, keep the finalizer and fence the node or storage with the cluster's procedure before recovery. If the finalizer is removed and the Pod disappears, the controller preserves its binding and blocks replacement. Confirm the old writer is fenced, pause the controller, move the retained workspace directory from its slot back to `workspaces/`, and clear the corresponding binding before resuming launches. Before replacing the session PVC or uninstalling a backend, drain its workspaces and warm pods while the controller is running, so that it can clear their finalizers.
+Stop, idle cleanup, eviction, replacement and archive all keep the data. The controller never deletes session state. Each pod carries the `paseo.dev/session-writer` finalizer. When a bound pod is deleted, the controller waits for Kubernetes to report that the main container has terminated. Only then does it move the state back to `workspaces/`, clear the binding and remove the finalizer. A replacement pod cannot bind the workspace while the binding names another pod. A node partition or loss can leave termination unconfirmed. In that case, keep the finalizer and fence the node or storage with the cluster's procedure before recovery. If the finalizer is removed and the Pod disappears, the controller preserves its binding and blocks replacement. Confirm the old writer is fenced, pause the controller, move the retained workspace directory from its slot back to `data/workspaces/`, and clear the corresponding binding in `data/bindings/` before resuming launches. Before replacing the session PVC or uninstalling a backend, drain its workspaces and warm pods while the controller is running, so that it can clear their finalizers.
 
-To upgrade, add `controllers.<id>.sessionStorage` to shared installation values, or `controller.sessionStorage` to direct Helm values. Helm rejects a backend without a claim reference. Pods created before the upgrade have no slot. Paseo asks you to stop and relaunch them, and their earlier conversations are not carried over automatically. To keep a conversation, export it from the old pod before stopping it. Then use the controller's stable workspace pod name, or the `paseo.dev/assignment` label of a claimed warm pod, as the key under `workspaces/` on the new claim. Import only that workspace's files into `claude/projects`, `codex/sessions` or `codex/archived_sessions` below that key, and preserve filenames, Claude project directory names and Codex dated paths. Give the workspace and harness parent directories UID 10001, the sandbox GID and mode 2710, and give the harness data directories the same ownership with mode 2770. Keep the original ownership of their contents. Keep the originals until a same-ID resume succeeds, and keep the backend release name and principal stable so that the controller resolves the same key.
+To upgrade, add `controllers.<id>.sessionStorage` to shared installation values, or `controller.sessionStorage` to direct Helm values. Helm rejects a backend without a claim reference. Pods created before the upgrade have no slot. Paseo asks you to stop and relaunch them, and their earlier conversations are not carried over automatically. To keep a conversation, export it from the old pod before stopping it. Then use the controller's stable workspace pod name, or the `paseo.dev/assignment` label of a claimed warm pod, as the key under `data/workspaces/` on the new claim. Import only that workspace's files into `claude/projects`, `codex/sessions` or `codex/archived_sessions` below that key, and preserve filenames, Claude project directory names and Codex dated paths. Give the workspace and harness parent directories UID 10001, the sandbox GID and mode 2710, and give the harness data directories the same ownership with mode 2770. Keep the original ownership of their contents. Keep the originals until a same-ID resume succeeds, and keep the backend release name and principal stable so that the controller resolves the same key.
 
-For Docker backends, render the updated generated admission policy with the pinned images, and update any host-side guard for the translated pod shape. Check that the policy allows only `slots/<pod name>` on the main container, requires the finalizer, and denies the session volume in the Docker sidecar.
+For Docker backends, render the updated generated admission policy with the pinned images, and update any host-side guard for the translated pod shape. Check that the policy allows only `data/slots/<pod name>` on the main container, pins the controller's own mount to `data`, requires the finalizer, and denies the session volume in the Docker sidecar.
 
 This covers native Claude Code session resume and Codex app-server thread resume. Paseo's daemon-local Claude transcript import, replay and rewind still need a workspace-scoped read integration to see files kept only on the backend. Other harnesses need their own storage mapping and a same-session replacement test before they are added.
 
@@ -333,7 +349,7 @@ This covers native Claude Code session resume and Codex app-server thread resume
 When the controller runs inside a vCluster, it only sees the guest pod. The vCluster pod syncer (checked against v0.37.6) removes finalizers when it translates the guest pod for the host. As a result, `paseo.dev/session-writer` exists only on the guest pod, and the guards must be split:
 
 - The guest guard requires the finalizer at CREATE and leaves finalizers editable on UPDATE.
-- The host guard enforces the session claim, the `slots/<pod name>` subPath on `main` only, and main's UID and GID.
+- The host guard enforces the session claim, the `data/slots/<pod name>` subPath on `main` only, and main's UID and GID.
 
 The controller releases a slot only when the guest pod's `main` status reports `terminated` with a container ID, and never from the phase alone. In a vCluster, that guest status is what the syncer last copied from the host pod. Fencing depends on two syncer behaviours, which Lab must re-verify on every vCluster upgrade:
 
@@ -344,8 +360,8 @@ There is a liveness gap. After a normal stop, the kubelet records the terminated
 
 1. Confirm in the host cluster that the host pod is gone, and that its node is healthy or has been fenced.
 2. Pause the controller.
-3. Move `slots/<pod>/<workspace>` back to `workspaces/<workspace>`.
-4. Remove `bindings/<workspace>` and the slot directory.
+3. Move `data/slots/<pod>/<workspace>` back to `data/workspaces/<workspace>`.
+4. Remove `data/bindings/<workspace>` and the slot directory.
 5. Remove the guest finalizer and resume.
 
 Without the host-side checks, do not remove the guest finalizer.

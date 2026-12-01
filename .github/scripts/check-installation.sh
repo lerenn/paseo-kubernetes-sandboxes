@@ -152,15 +152,18 @@ for id in standard docker gateway; do
   fi
 done
 
-# A session storage subPath moves the controller root and every slot under that directory.
-"$helper" "$values" docker template docker "$chart" --set controller.sessionStorage.subPath=paseo/sessions \
+# The controller mounts only the session PVC's data/ directory, never the claim root, and the
+# Docker guard pins every slot below data/slots/.
+"$helper" "$values" docker template docker "$chart" \
   --set controller.profile.admission.enabled=true \
   --set image=registry.example.invalid/controller@sha256:1111111111111111111111111111111111111111111111111111111111111111 \
   --set controller.image=registry.example.invalid/workspace@sha256:2222222222222222222222222222222222222222222222222222222222222222 \
   --set controller.profile.docker.image=registry.example.invalid/dind@sha256:3333333333333333333333333333333333333333333333333333333333333333 \
-  > "$dir/session-subpath.yaml"
-yq -o=json 'select(.kind == "Deployment")' "$dir/session-subpath.yaml" | jq -e '
-  any(.spec.template.spec.containers[0].volumeMounts[]; .name == "session-storage" and .mountPath == "/sessions" and .subPath == "paseo/sessions")
+  > "$dir/session-data.yaml"
+yq -o=json 'select(.kind == "Deployment")' "$dir/session-data.yaml" | jq -e '
+  [.spec.template.spec.containers[0].volumeMounts[] | select(.name == "session-storage")] ==
+    [{"name": "session-storage", "mountPath": "/sessions", "subPath": "data"}]
 '
-grep -Fq "m.subPath == \"paseo/sessions/slots/\" + object.metadata.name" "$dir/session-subpath.yaml"
-reject 'plain directory names' "$helper" "$values" standard template standard "$chart" --set 'controller.sessionStorage.subPath=../escape'
+grep -Fq "m.subPath == 'data/slots/' + object.metadata.name" "$dir/session-data.yaml"
+grep -Fq "m.mountPath == '/sessions' && has(m.subPath) && m.subPath == 'data'" "$dir/session-data.yaml"
+reject 'accepts claimName' "$helper" "$values" standard template standard "$chart" --set 'controller.sessionStorage.subPath=other'

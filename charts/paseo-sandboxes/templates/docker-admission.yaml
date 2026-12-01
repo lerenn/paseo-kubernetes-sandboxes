@@ -169,8 +169,11 @@ spec:
             !has(c.command) && !has(c.args) && !has(c.lifecycle) && !has(c.envFrom) &&
             !has(c.livenessProbe) && !has(c.startupProbe) &&
             (!has(c.readinessProbe) || !has(c.readinessProbe.exec)) &&
-            has(c.env) && size(c.env) == 4 &&
+            has(c.env) && size(c.env) == {{ ternary 5 4 (eq (toString (default dict (default dict $.Values.controller).sessionStorage).nfsSyncExport) "true") }} &&
             c.env.all(e,
+              {{- if eq (toString (default dict (default dict $.Values.controller).sessionStorage).nfsSyncExport) "true" }}
+              (e.name == 'SESSION_STORAGE_NFS_SYNC_EXPORT' && e.value == 'true' && !has(e.valueFrom)) ||
+              {{- end }}
               (e.name == 'CONTROLLER_CONFIG' && e.value == '/config/config.json' && !has(e.valueFrom)) ||
               (e.name == 'CONTROLLER_SERVICE' && e.value == variables.controller && !has(e.valueFrom)) ||
               (e.name == 'GATEWAY_CLIENT_CA_FILE' && e.value == '/gateway-trust/ca.crt' && !has(e.valueFrom)) ||
@@ -185,9 +188,9 @@ spec:
             (!has(c.securityContext.capabilities.add) || size(c.securityContext.capabilities.add) == 0) &&
             has(c.securityContext.seccompProfile) && c.securityContext.seccompProfile.type == 'RuntimeDefault' &&
             has(c.volumeMounts) && size(c.volumeMounts) == 6 &&
-            c.volumeMounts.all(m, !has(m.subPathExpr) && !has(m.subPath) &&
+            c.volumeMounts.all(m, !has(m.subPathExpr) && (m.name == 'session-storage' || !has(m.subPath)) &&
               (!has(m.mountPropagation) || m.mountPropagation == 'None') &&
-              ((m.name == 'session-storage' && m.mountPath == '/sessions' && (!has(m.readOnly) || !m.readOnly)) ||
+              ((m.name == 'session-storage' && m.mountPath == '/sessions' && has(m.subPath) && m.subPath == 'data' && (!has(m.readOnly) || !m.readOnly)) ||
                (m.name == 'config' && m.mountPath == '/config' && m.readOnly) ||
                (m.name == 'tls' && m.mountPath == '/tls' && m.readOnly) ||
                (m.name == 'gateway-trust' && m.mountPath == '/gateway-trust' && m.readOnly) ||
@@ -296,7 +299,7 @@ spec:
               size(c.volumeMounts) == (variables.repositoryPath == '' ? 2 : 3) + size(variables.sharedHomeMounts) + 1 &&
               c.volumeMounts.exists(m, m.name == 'session-storage' &&
                 m.mountPath == '/var/run/paseo-sessions' &&
-                has(m.subPath) && m.subPath == {{ printf "%sslots/" (ternary (printf "%s/" $sessions.subPath) "" (not (empty $sessions.subPath))) | toJson }} + object.metadata.name &&
+                has(m.subPath) && m.subPath == 'data/slots/' + object.metadata.name &&
                 (!has(m.readOnly) || !m.readOnly)) &&
               c.volumeMounts.filter(m, m.name == 'shared-home').size() == size(variables.sharedHomeMounts) &&
               c.volumeMounts.all(m, m.name != 'shared-home' ||

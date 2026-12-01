@@ -155,24 +155,16 @@ test("session storage claims and effective session paths stay private to the con
   assert.throws(() => policyFor(enabled, {
     ...enabled, container: { securityContext: { runAsUser: 1001, runAsGroup: 1000 } },
   }), /same UID/);
-  for (const subPath of ["../escape", "/absolute", "a//b", "a/./b", ".hidden", ""]) {
-    assert.throws(() => policyFor({ ...enabled, sessionPersistence: { ...sessionPersistence, subPath } }),
-      /plain directory names/, subPath);
-  }
-  const nested = { ...enabled, sessionPersistence: { ...sessionPersistence, subPath: "paseo/sessions" } };
-  assert.equal(policyFor(nested).profileFor("daemon", "default"), nested);
-  const nestedPod = buildPod("sbx-" + "a".repeat(32), "daemon", "default", nested, { root: "/worktrees/one" }, { name: "backend" });
-  assert.equal(nestedPod.spec.containers[0].volumeMounts.find(({ name }) => name === "session-storage").subPath,
-    "paseo/sessions/slots/sbx-" + "a".repeat(32));
-  assert.equal(requiredProfileMounts(nested).find(({ label }) => label === "Session storage").source,
-    "PVC agent-sessions:/paseo/sessions/slots/<pod>");
+  const slotPod = buildPod("sbx-" + "a".repeat(32), "daemon", "default", enabled, { root: "/worktrees/one" }, { name: "backend" });
+  assert.equal(slotPod.spec.containers[0].volumeMounts.find(({ name }) => name === "session-storage").subPath,
+    "data/slots/sbx-" + "a".repeat(32));
   assert.throws(() => policyFor({
     ...enabled, optionalMounts: { data: { claimName: sessionPersistence.claimName, subPath: "data", mountPath: "/home/paseo/mounts/data" } },
   }), /dedicated PVCs/);
   const rows = requiredProfileMounts(enabled);
   assert.deepEqual(rows.filter(({ source }) => /[Ss]ession/.test(source)).map(({ label, source, destination, container }) =>
     [label, source, destination, container]), [
-    ["Session storage", "PVC agent-sessions:/slots/<pod>", "/var/run/paseo-sessions", "main"],
+    ["Session storage", "PVC agent-sessions:/data/slots/<pod>", "/var/run/paseo-sessions", "main"],
     ["Claude projects", "Session storage:/<workspace>/claude/projects", "/home/paseo/.claude/projects", "main"],
     ["Codex sessions", "Session storage:/<workspace>/codex/sessions", "/home/paseo/.codex/sessions", "main"],
     ["Codex archived sessions", "Session storage:/<workspace>/codex/archived_sessions", "/home/paseo/.codex/archived_sessions", "main"],

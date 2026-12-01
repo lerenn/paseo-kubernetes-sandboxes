@@ -6,7 +6,7 @@
 
 - Use Kubernetes 1.34+, Helm, Mike Farah yq v4, and cert-manager. Pre-create the Gateway and Standard namespaces from your values file.
 - In the Standard namespace, provision PVCs backed by the daemon's worktree and Git storage. Use ReadWriteMany across nodes. Match the daemon's absolute paths and make the files writable by the workspace image's UID and GID. Use an image with a POSIX shell, `env`, Git, and your agent tools.
-- In each backend namespace, provision a separate retained session PVC with directory fsync support, initialized as UID 10001, GID 1000 and mode 2700. Claude and Codex keep resumable sessions there. See [workspace session persistence](setup-advanced.md#workspace-session-persistence).
+- In each backend namespace, provision a separate retained session PVC with directory fsync support, and create its `data/` directory as UID 10001, GID 1000 and mode 2700. Claude and Codex keep resumable sessions there. See [workspace session persistence](setup-advanced.md#workspace-session-persistence).
 - In the Gateway namespace, provision a dedicated, retained ReadWriteOncePod state PVC and a TLS Secret for the daemon-facing hostname. Expose it over private HTTPS that preserves bidirectional HTTP/2 and allows long-lived streams.
 
 ### Configure controllers and Gateway
