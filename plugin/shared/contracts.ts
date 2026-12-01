@@ -130,11 +130,11 @@ export const setProfileMount = defineRpc({
 });
 
 // The sandbox API levels this plugin speaks to the Gateway, mirrored from controller/sandbox-api.mjs.
-// Requests offer every supported level; the Gateway echoes the one it served. A missing header
-// means a Gateway from before v0.8.3, which speaks level 2.
+// Requests name the level they are written in; the Gateway echoes it. A missing header means a
+// Gateway from before v0.8.3, which speaks level 2.
 export const sandboxApiHeader = "x-paseo-sandbox-api";
 export const supportedSandboxApis: readonly number[] = [2];
-export const sandboxApiOffer = supportedSandboxApis.join(",");
+export const sandboxApi = Math.max(...supportedSandboxApis);
 export function compatibleSandboxApi(value: string | string[] | undefined): boolean {
   if (value === undefined) return true;
   return typeof value === "string" && /^[1-9][0-9]{0,3}$/.test(value) && supportedSandboxApis.includes(Number(value));

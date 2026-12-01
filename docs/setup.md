@@ -36,10 +36,11 @@ scripts/helm-installation values.yaml standard upgrade --install standard "$char
 
 Keep the Gateway, every backend and the Paseo plugin on the same release. From v0.8.3 they negotiate a sandbox API level on every request:
 
-- Each requester offers every level it supports.
-- The responder serves the highest shared level and echoes it.
-- If no level is shared, the responder refuses before acting, with an error that names both sides. The Gateway reports a controller mismatch to Paseo as HTTP 502 and refuses a plugin it can't serve with HTTP 409, and logs both.
+- Each request names the level it is written in.
+- The responder serves that level and echoes it, or refuses before acting, with an error that names both sides. The Gateway reports a controller mismatch to Paseo as HTTP 502 and refuses a plugin it can't serve with HTTP 409, and logs both.
+- The Gateway writes its requests to each backend at the level that backend last echoed.
 - Every release keeps the previous level for one more release, so you can upgrade the components one at a time.
+- Health checks don't take part, so probes keep working across levels.
 
 Components from v0.8.0 to v0.8.2 send no level and are treated as level 2. Controllers from v0.7.x also send none but speak an older protocol. A v0.8 Gateway cannot detect them, so upgrade v0.7.x backends before or together with the Gateway, with launches paused.
 

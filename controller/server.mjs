@@ -1,4 +1,4 @@
-import { IncompatibleSandboxApi, negotiateSandboxApi, sandboxApiHeader } from "./sandbox-api.mjs";
+import { IncompatibleSandboxApi, negotiateSandboxApi, refusal, sandboxApiHeader } from "./sandbox-api.mjs";
 import { directorySyncMode, storageMount, sessionControllerUID, sessionFinalizer, sessionMappings, sessionStorageRoot, sessionStorage, sessionWriterStopped } from "./session-storage.mjs";
 import { readFileSync } from "node:fs";
 import { createSecureServer } from "node:http2";
@@ -151,16 +151,16 @@ const tlsOptions = () => ({
 });
 const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (request, response) => {
   const path = request.url;
-  // Serve the highest level the Gateway offers and echo it on every response, including command
-  // streams. Refuse before acting when no level is shared.
+  if (request.method === "GET" && path === "/healthz") return send(response, 200, { ok: true, type: "controller" });
+  // Serve the level the Gateway's request is written in and echo it on every response, including
+  // command streams. Refuse before acting otherwise.
   const served = negotiateSandboxApi(request.headers[sandboxApiHeader]);
   if (served === undefined) {
     const error = new IncompatibleSandboxApi("Gateway", request.headers[sandboxApiHeader], "controller");
     console.error(error.message);
-    return send(response, 409, { error: error.message });
+    return send(response, 409, refusal(error));
   }
   response.setHeader(sandboxApiHeader, String(served));
-  if (request.method === "GET" && path === "/healthz") return send(response, 200, { ok: true, type: "controller" });
   const asserted = request.headers["x-paseo-backend-principal"];
   const principal = asserted === undefined
     ? policy.authenticateDirect(request.headers.authorization)

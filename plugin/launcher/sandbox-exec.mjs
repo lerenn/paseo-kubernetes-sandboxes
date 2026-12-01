@@ -17,9 +17,9 @@ import { connect } from "node:http2";
 
 const REQUEST = { START: 0, STDIN: 1, RESIZE: 2, EOF: 3, SIGNAL: 4 };
 const RESPONSE = { STDOUT: 1, STDERR: 2, EXIT: 3 };
-// Mirrors controller/sandbox-api.mjs: offer every supported level and check the one served.
+// Mirrors controller/sandbox-api.mjs: name the level the request is written in and check the echo.
 const supportedSandboxApis = [2];
-const sandboxApiOffer = "2";
+const sandboxApi = 2;
 const fail = (message, code = 64) => {
   process.stderr.write(`sandbox-exec: ${message}\n`);
   process.exit(code);
@@ -112,7 +112,7 @@ try {
   fail("the HTTPS endpoint did not verify as a Sandbox Gateway", 77);
 }
 const stream = session.request({
-  "x-paseo-sandbox-api": sandboxApiOffer,
+  "x-paseo-sandbox-api": String(sandboxApi),
   ":method": "POST",
   ...(options.privileged === undefined ? {} : { "x-paseo-sandbox-privileged": options.privileged }),
   ...(options.profile ? { "x-paseo-sandbox-profile": options.profile } : {}),
