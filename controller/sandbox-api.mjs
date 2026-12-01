@@ -10,6 +10,11 @@
 // for any incompatible change to a field the other side relies on, and keep the previous level
 // supported for one release so that components can be upgraded one at a time.
 //
+// Request bodies are level-agnostic while level 2 is the only level. The release that adds a
+// level with a changed field must build each request body for the level it names, from
+// levelFor in the Gateway and gatewayLevels in the plugin, and rebuild it when a refusal makes
+// the requester resend at another level.
+//
 // Releases before v0.8.3 send no header and are read as level 2, the level of v0.8.0 to v0.8.2.
 // v0.7.x controllers also send none but speak level 1; they cannot be detected and are unsupported.
 export const sandboxApiHeader = "x-paseo-sandbox-api";

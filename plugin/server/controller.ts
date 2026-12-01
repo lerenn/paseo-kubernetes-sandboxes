@@ -78,6 +78,7 @@ export function call<T>(c: Connection, method: string, path: string, body?: unkn
             return reject(new ControllerError(status, "The Gateway returned an invalid response."));
           }
           // A refused request was never acted on, so it is safe to resend at the level the Gateway serves.
+          // The body is the same at every level today; see controller/sandbox-api.mjs before adding a level.
           if (status === 409 && parsed?.sandboxApi && next !== undefined && next !== level && !retried) {
             return void call<T>(c, method, path, body, timeoutMs, true).then(resolve, reject);
           }

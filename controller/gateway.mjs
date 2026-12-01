@@ -152,6 +152,7 @@ async function backendJson(load, route, method, path, data, retried = false) {
     stream.destroy();
   }
   // A refused request was never acted on, so it is safe to resend at the level the controller serves.
+  // The body is the same at every level today; see sandbox-api.mjs before adding a level.
   if (status === 409 && Array.isArray(result?.sandboxApi?.supported) && changed && !retried) {
     return backendJson(load, route, method, path, data, true);
   }
