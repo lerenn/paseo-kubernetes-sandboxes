@@ -1,7 +1,7 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { controllerCheck, executionOptions, prepareSettingsSave, profileMounts, readProfileMounts, setProfileMount, sandboxStop, workspacesList, type SandboxState } from "./shared/contracts.js";
+import { controllerCheck, executionOptions, prepareCheckout, prepareSettingsSave, profileMounts, readProfileMounts, setProfileMount, sandboxStop, workspacesList, type SandboxState } from "./shared/contracts.js";
 import { isConfigured, workspaceRoute, sandboxSettings, type Configuration } from "./shared/settings.js";
 import { call, getSandbox, health, profiles, stopSandbox, type SandboxStatus } from "./server/controller.js";
 import { checkController } from "./server/check.js";
@@ -30,9 +30,15 @@ export default function contribute(server: PluginServerContext) {
   }
   const warmPool = createWarmPoolPublisher(configuration);
   warmPool.start();
-  const prepared = createPreparedWorktreePool(process.env.PASEO_SANDBOX_PREPARED_WORKTREE_CONFIG ??
-    join(process.env.PASEO_HOME ?? join(homedir(), ".paseo"), "sandbox-prepared-worktree.json"));
-  prepared.start();
+  const prepared = createPreparedWorktreePool(
+    join(process.env.PASEO_HOME ?? join(homedir(), ".paseo"), "worktrees", ".sandbox-prepared"),
+  );
+  server.handle(prepareCheckout, async ({ projectId, ref }, { paseo }) => {
+    const { projects } = await paseo.projects.list();
+    const project = projects.find((entry) => entry.projectId === projectId && entry.projectKind === "git");
+    if (project) prepared.prepare(project.projectId, project.projectRootPath, ref);
+    return {};
+  });
   // Hold launches until the settings write changes the revision or the client disappears.
   let save: { revision: string; expires: number } | undefined;
   let routingOperations = 0;
@@ -166,28 +172,9 @@ export default function contribute(server: PluginServerContext) {
   });
 
   const removers = [
-    server.addHook("workspace.create.before", async ({ request }) => {
-      let trustedProfiles: string[] = [];
-      const preparedRequest = await prepareWorkspaceCreation(await configuration(), request, async (...args) => {
-        const allowed = await profiles(...args);
-        trustedProfiles = allowed.filter((option) => option.trustedSharedProjects && !option.privileged)
-          .map((option) => option.id);
-        return allowed;
-      });
-      if (!preparedRequest) return;
-      const choice = executionChoice.parse(preparedRequest.metadata[executionKey]);
-      const source = preparedRequest.source;
-      if (choice === "local" || choice.privileged || source.kind !== "worktree" || source.action === "checkout" ||
-          source.checkoutSource || source.githubPrNumber || source.branchName ||
-          !trustedProfiles.includes(choice.profile)) return preparedRequest;
-      const path = await prepared.claim({
-        projectId: source.projectId, cwd: source.cwd, baseBranch: source.refName ?? source.baseBranch,
-        connectionId: choice.connectionId, profile: choice.profile,
-        key: request.idempotencyKey ?? request.workspaceId,
-      });
-      if (!path) return preparedRequest;
-      return { ...preparedRequest, source: { kind: "directory", path, projectId: source.projectId } };
-    }),
+    server.registerWorktreeManager({ create: (request) => prepared.claim(request) }),
+    server.addHook("workspace.create.before", async ({ request }) =>
+      prepareWorkspaceCreation(await configuration(), request, profiles)),
     server.addHook("agent.open.before", async ({ request }, { paseo }) => {
       const wrap = await launch({
         workspaceId: request.workspaceId,

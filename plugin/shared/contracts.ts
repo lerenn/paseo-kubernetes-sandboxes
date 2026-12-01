@@ -70,6 +70,12 @@ export const prepareSettingsSave = defineRpc({
   output: z.object({}),
 });
 
+export const prepareCheckout = defineRpc({
+  name: "checkout.prepare",
+  input: z.object({ projectId: z.string().min(1).max(200), ref: z.string().max(512) }),
+  output: z.object({}),
+});
+
 export const executionOptions = defineRpc({
   name: "execution.options",
   input: z.object({ connectionId: profileId.optional() }),

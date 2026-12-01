@@ -1,7 +1,7 @@
-import { useCallback } from "react";
+import { useCallback, useEffect } from "react";
 import { useNewWorkspace, useRpc, useSettings } from "@getpaseo/plugin/client";
 import { Combobox } from "@getpaseo/plugin/client/ui";
-import { executionOptions } from "../shared/contracts.js";
+import { executionOptions, prepareCheckout } from "../shared/contracts.js";
 import { executionChoice, executionKey } from "../shared/execution.js";
 import { sandboxSettings } from "../shared/settings.js";
 import { useSelectedExecution } from "./use-selected-execution.js";
@@ -9,6 +9,16 @@ import { useSelectedExecution } from "./use-selected-execution.js";
 export function ExecutionField() {
   const workspace = useNewWorkspace();
   const options = useRpc(executionOptions);
+  const prepare = useRpc(prepareCheckout);
+  const projectId = workspace.isolation === "worktree" ? workspace.project?.id : undefined;
+  const baseRef = workspace.baseRef?.type === "branch" ? workspace.baseRef.name : undefined;
+  useEffect(() => {
+    if (!projectId || !baseRef) return;
+    const timer = setTimeout(() => {
+      void prepare({ projectId, ref: baseRef }).catch(() => undefined);
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [prepare, workspace.host.id, projectId, baseRef]);
   const settings = useSettings(sandboxSettings);
   const config = settings.status === "ready" ? settings.values : undefined;
   const raw = workspace.metadata[executionKey];

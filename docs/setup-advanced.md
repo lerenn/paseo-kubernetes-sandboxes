@@ -366,33 +366,21 @@ Assigned workspace launches require the saved Gateway and its profile grant. To 
 
 For pre-0.5 clone-mode workspaces, preserve pod-local changes and move the checkout to shared storage before enabling launches. Inventory earlier pods, RBAC, SSH Secrets and per-sandbox PVCs before removal.
 
-## Experimental prepared checkout
+## Prepared checkouts
 
-Create `sandbox-prepared-worktree.json` in the Paseo daemon home, or set
-`PASEO_SANDBOX_PREPARED_WORKTREE_CONFIG` to an alternate absolute path. Use a
-daemon-private JSON file with `projectId`, `repo`, `worktreeRoot`,
-`connectionId`, and `profile`. Use canonical paths and put `worktreeRoot`
-inside the shared worktree volume and dedicate that pool to a single Paseo daemon. This opt-in mode prepares one checkout from
-the cached `origin/main` for the selected trusted, unprivileged profile.
-Matching New workspace requests open it as an existing checkout. The normal
-creation path applies when the prepared checkout is unavailable. Remove the
-configuration file to disable the pool. Reload the plugin after editing it.
+When a registered Git project and branch are selected in **New workspace**,
+the plugin can prepare a checkout on the daemon while the draft is open.
+Preparation uses the selected base ref and the local Git cache. It works
+independently of the **Execution** selection. The daemon checks the base again
+at creation and uses normal Git creation if the checkout is missing, stale,
+or cannot move to the requested worktree location. Checkout of existing branches
+and change requests follows Paseo's normal creation path.
 
-Paseo treats claimed checkouts as external. Archive leaves their branches and
-directories on disk. The pool cleans up failed or retired, unclaimed checkouts
-when their branch and commit still match and Git reports a clean directory.
-Checkouts with tracked changes, untracked files, or ignored files are retained
-for inspection. A retained failed checkout pauses replenishment until an operator
-preserves its contents and removes the failed checkout and its generated branch.
-Kubernetes pod readiness is independent of checkout preparation.
-
-To run project-owned setup before publishing a prepared checkout, set
-`setup.script` to the approved absolute script path inside the source checkout.
-Optionally set `setup.verifyFile` to a checkout-relative marker that the
-script creates. The plugin runs setup on the daemon with
-`PASEO_WORKTREE_PATH` and `PASEO_SOURCE_CHECKOUT_PATH`. A failed setup keeps
-the checkout out of the pool. Daemon logs identify the failure stage and any script exit status. For Anyshift Monorepo, use
-`.paseo/setup-worktree.sh` and verify `.asdev/env`.
+Paseo owns the claimed worktree and runs its native project setup with the
+selected execution route. Unclaimed checkouts expire. Cleanup only removes clean,
+detached checkouts that still match their recorded commit. The legacy
+`sandbox-prepared-worktree.json` is no longer used. Existing workspaces and
+legacy checkouts retain their existing ownership.
 
 Grant Git credential access per profile with explicit read-only
 `controller.profile.sharedHome.mounts` entries for only the helper

@@ -1,124 +1,86 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
 import { createPreparedWorktreePool } from "./prepared-worktree.js";
 
-test("a prepared checkout is claimed once and retries reuse it", async () => {
-  const root = await mkdtemp(join(await realpath(tmpdir()), "prepared-worktree-"));
+async function eventually<T>(check: () => Promise<T | undefined>): Promise<T> {
+  for (let attempt = 0; attempt < 160; attempt++) {
+    const value = await check();
+    if (value !== undefined) return value;
+    await delay(25);
+  }
+  assert.fail("Timed out waiting for the prepared checkout");
+}
+
+test("prepare is keyed by project and base and adopts a native checkout once", async () => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), "prepared-checkout-"));
   const repo = join(root, "repo");
-  const worktreeRoot = join(root, "worktrees");
-  const configPath = join(root, "config.json");
-  const pool = createPreparedWorktreePool(configPath);
+  const poolPath = join(root, "pool");
+  const pool = createPreparedWorktreePool(poolPath);
+  const git = (...args: string[]) => execFileSync("git", ["-C", repo, ...args], { stdio: "pipe" }).toString().trim();
   try {
     await mkdir(repo);
-    await mkdir(worktreeRoot);
-    const git = (...args: string[]) => execFileSync("git", ["-C", repo, ...args], { stdio: "pipe" });
     git("init", "-q");
-    await writeFile(join(repo, "file"), "ready");
+    await writeFile(join(repo, "file"), "first");
     git("add", "file");
-    git("-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-qm", "initial");
-    git("update-ref", "refs/remotes/origin/main", "HEAD");
-    const request = { projectId: "project", cwd: repo, connectionId: "gateway", profile: "standard", baseBranch: "origin/main" };
-    const script = join(repo, "setup.sh");
-    await writeFile(script, 'test "$PWD" = "$PASEO_WORKTREE_PATH" && printf done > .setup-ready\n');
-    await writeFile(configPath, JSON.stringify({
-      ...request, repo, worktreeRoot, setup: { script, verifyFile: ".setup-ready" },
-    }));
-    pool.start();
-    let results: (string | undefined)[] = [];
-    for (let attempt = 0; attempt < 100; attempt++) {
-      results = await Promise.all(["first", "second"].map((key) => pool.claim({ ...request, key })));
-      if (results.some(Boolean)) break;
-      await delay(25);
-    }
-    assert.equal(results.filter(Boolean).length, 1);
-    const selected = results[0] ?? results[1]!;
-    assert.equal(await readFile(join(selected, "file"), "utf8"), "ready");
-    assert.equal(await readFile(join(selected, ".setup-ready"), "utf8"), "done");
-    assert.equal(await pool.claim({ ...request, key: results[0] ? "first" : "second" }), selected);
-    assert.equal(await pool.claim({ ...request, key: "other", profile: "docker" }), undefined);
+    const commit = () => git("-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-qm", "base");
+    commit();
+    git("branch", "first");
+    await writeFile(join(repo, "file"), "second");
+    git("add", "file");
+    commit();
+    git("branch", "second");
+    const request = {
+      kind: "branch-off" as const, repoRoot: repo, sourceCheckout: repo, untrusted: false,
+      slug: "native", branch: "native", path: join(root, "native"), baseRef: "refs/heads/first",
+    };
+    pool.prepare("project", repo, request.baseRef);
+    pool.prepare("project", repo, request.baseRef);
+    pool.prepare("project", repo, "refs/heads/second");
+    assert.equal(await pool.claim({ ...request, untrusted: true }), undefined);
+    const claimed = await eventually(() => pool.claim(request));
+    assert.deepEqual(claimed, { type: "created", path: request.path });
+    assert.equal(git("-C", request.path, "symbolic-ref", "--short", "HEAD"), "native");
+    assert.equal(git("-C", request.path, "rev-parse", "HEAD"), git("rev-parse", "first"));
+    assert.equal(await pool.claim(request), undefined);
+
+    const other = { ...request, branch: "other", path: join(root, "other"), baseRef: "refs/heads/second" };
+    assert.deepEqual(await eventually(() => pool.claim(other)), { type: "created", path: other.path });
+    assert.equal(git("-C", other.path, "rev-parse", "HEAD"), git("rev-parse", "second"));
+    assert.deepEqual(await readdir(poolPath), []);
   } finally {
     pool.stop();
-    await rm(root, { recursive: true, force: true });
+    await rm(root, { force: true, recursive: true });
   }
 });
 
-test("failed and retired unused checkouts are cleaned without discarding files or claims", async () => {
-  const root = await mkdtemp(join(await realpath(tmpdir()), "prepared-cleanup-"));
+test("abandoned cleanup preserves dirty checkouts and removes clean detached entries", async () => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), "prepared-expired-"));
   const repo = join(root, "repo");
-  const worktreeRoot = join(root, "worktrees");
-  const configPath = join(root, "config.json");
-  const pool = createPreparedWorktreePool(configPath);
-  const waitFor = async (condition: () => Promise<boolean>) => {
-    for (let attempt = 0; attempt < 300; attempt++) {
-      if (await condition()) return;
-      await delay(25);
-    }
-    assert.fail("Timed out waiting for pool refresh");
-  };
+  const poolPath = join(root, "pool");
+  const git = (...args: string[]) => execFileSync("git", ["-C", repo, ...args], { stdio: "pipe" }).toString().trim();
+  await mkdir(repo);
+  await mkdir(poolPath);
+  git("init", "-q");
+  git("-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "--allow-empty", "-qm", "base");
+  const clean = join(poolPath, "00000000-0000-0000-0000-000000000001");
+  const dirty = join(poolPath, "00000000-0000-0000-0000-000000000002");
+  for (const path of [clean, dirty]) {
+    git("worktree", "add", "--detach", path);
+    await writeFile(path + ".json", JSON.stringify({ repo, commit: git("rev-parse", "HEAD"), expires: 0 }));
+  }
+  await writeFile(join(dirty, "save-this"), "user data");
+  const pool = createPreparedWorktreePool(poolPath);
   try {
-    await mkdir(repo);
-    await mkdir(worktreeRoot);
-    const git = (...args: string[]) => execFileSync("git", ["-C", repo, ...args], { stdio: "pipe" }).toString();
-    const commit = () => {
-      git("-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "--allow-empty", "-qm", "base");
-      git("update-ref", "refs/remotes/origin/main", "HEAD");
-    };
-    git("init", "-q");
-    commit();
-    const sourceHead = git("rev-parse", "HEAD").trim();
-    commit();
-    git("reset", "--hard", sourceHead);
-    const request = { projectId: "project", connectionId: "gateway", profile: "standard", baseBranch: "origin/main" };
-    const script = join(repo, "setup.sh");
-    await writeFile(script, 'printf started > "$PASEO_SOURCE_CHECKOUT_PATH/attempt"; exit 1\n');
-    await writeFile(configPath, JSON.stringify({ ...request, repo, worktreeRoot, setup: { script } }));
-    const branches = () => git("branch", "--format=%(refname:short)", "--list", "paseo-prepared-*").trim().split(/\s+/).filter(Boolean);
-    pool.start();
-    await waitFor(async () => await readFile(join(repo, "attempt"), "utf8").catch(() => "") === "started" &&
-      branches().length === 0);
-    assert.equal(await pool.claim({ ...request, key: "key" }), undefined);
-    await writeFile(script, "exit 0\n");
-    await waitFor(async () => branches().length === 1);
-    const [retired] = branches();
-    await delay(100);
-    git("merge", "--ff-only", "origin/main");
-    commit();
-    await waitFor(async () => branches().length === 1 && !branches().includes(retired));
-    let claimed: string | undefined;
-    await waitFor(async () => {
-      claimed = await pool.claim({ ...request, key: "key" });
-      return claimed !== undefined;
-    });
-    await writeFile(join(claimed!, "user-data"), "keep");
-    commit();
-    assert.equal(await pool.claim({ ...request, key: "key" }), claimed);
-    assert.equal(await readFile(join(claimed!, "user-data"), "utf8"), "keep");
-    await writeFile(script, 'printf retained > partial-output; exit 1\n');
-    let failedPath: string | undefined;
-    await waitFor(async () => {
-      for (const branch of branches()) {
-        const path = join(worktreeRoot, branch);
-        if (await readFile(join(path, "partial-output"), "utf8").catch(() => "") === "retained") {
-          failedPath = path;
-          return true;
-        }
-      }
-      return false;
-    });
-    const retained = branches();
-    await delay(5_300);
-    assert.deepEqual(branches(), retained);
-    assert.equal(await readFile(join(failedPath!, "partial-output"), "utf8"), "retained");
-    assert.equal(await pool.claim({ ...request, key: "key" }), claimed);
-    await rm(configPath);
-    assert.equal(await pool.claim({ ...request, key: "key" }), undefined);
+    await eventually(async () => await lstat(clean + ".json").catch(() => undefined) ? undefined : true);
+    assert.ok((await lstat(join(dirty, "save-this"))).isFile());
+    assert.match(git("worktree", "list"), /00000000-0000-0000-0000-000000000002/);
   } finally {
     pool.stop();
-    await rm(root, { recursive: true, force: true });
+    await rm(root, { force: true, recursive: true });
   }
 });

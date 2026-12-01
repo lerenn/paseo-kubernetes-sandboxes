@@ -60,4 +60,4 @@ Set **Default for new workspaces** in the Profiles tab to preselect an authorize
 - <a name="paseo-mcp-tools-in-sandboxes"></a>[Paseo MCP relay](setup-advanced.md#paseo-mcp-tools-in-sandboxes)
 - <a name="lifecycle"></a>[Sandbox lifecycle](setup-advanced.md#lifecycle)
 - <a name="upgrade-from-direct-connections"></a>[Upgrade from direct connections](setup-advanced.md#upgrade-from-direct-connections)
-- [Experimental prepared checkout](setup-advanced.md#experimental-prepared-checkout)
+- [Prepared checkouts](setup-advanced.md#prepared-checkouts)
