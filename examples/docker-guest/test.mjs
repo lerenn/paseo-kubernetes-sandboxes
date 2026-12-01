@@ -386,7 +386,8 @@ if (generated) {
   dryRun(storedController, { user: replicasetController });
   for (const change of [
     (p) => delete p.spec.containers[0].volumeMounts.find((m) => m.name === "session-storage").subPath,
-    (p) => p.spec.containers[0].volumeMounts.find((m) => m.name === "session-storage").subPath = "workspaces/sbx-" + "1".repeat(32),
+    (p) => p.spec.containers[0].volumeMounts.find((m) => m.name === "session-storage").subPath = "slots/sbx-" + "1".repeat(32),
+    (p) => p.spec.containers[0].volumeMounts.find((m) => m.name === "session-storage").subPath = "workspaces/" + p.metadata.name,
     (p) => p.spec.containers[0].volumeMounts.find((m) => m.name === "session-storage").mountPath = "/home/paseo/.claude",
     (p) => p.spec.volumes.find((v) => v.name === "session-storage").persistentVolumeClaim.claimName = "other",
     (p) => p.spec.containers[1].volumeMounts.push(

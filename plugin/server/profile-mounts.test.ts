@@ -71,6 +71,10 @@ test("mounts show required paths and approved add and remove controls with recre
   t.after(async () => { await act(async () => view.unmount()); client.clear(); });
   await settled(/Session state.*Read-write.*Required/);
   assert.deepEqual(reads, [target]);
+  const locked = view.root.findAllByType("button" as ElementType).find(({ props }) =>
+    props.accessibilityLabel === "Mount Session state is required and locked");
+  assert.ok(locked);
+  assert.equal(locked.props.disabled, true);
   const table = view.root.findByProps({ role: "table" });
   assert.equal(table.findAllByProps({ role: "row" }).length, 3);
   assert.equal(table.findAllByProps({ role: "columnheader" }).length, 7);

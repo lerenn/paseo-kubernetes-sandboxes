@@ -1,4 +1,4 @@
-import { chmod, lstat, mkdir, open, readlink, rename, rmdir, stat, symlink, unlink } from "node:fs/promises";
+import { chmod, lstat, mkdir, open, readdir, readlink, rename, rmdir, stat, symlink, unlink } from "node:fs/promises";
 import { join } from "node:path";
 
 export const sessionVolume = "session-storage";
@@ -14,7 +14,7 @@ const harnessState = new Map([
 
 export function sessionMappings({ harnesses }) {
   return Object.entries(harnesses).flatMap(([harness, { configDir }]) =>
-    harnessState.get(harness).map((directory) => ({ harness, configDir, directory })));
+    (harnessState.get(harness) ?? []).map((directory) => ({ harness, configDir, directory })));
 }
 
 export function knownSessionHarness(harness) {
@@ -100,20 +100,43 @@ export async function sessionStorage(root, { uid, gid }) {
     await syncDirectory(from);
   }
 
+  async function retire(podName, name) {
+    const parent = slot(podName);
+    if (name && await exists(sandboxDirectory(parent, name))) {
+      await move(sandboxDirectory(parent, name), workspace(name), parent, workspaces);
+    }
+    await syncDirectory(workspaces);
+    if (name && await activeSlot(name) === podName) {
+      await unlink(binding(name));
+      await syncDirectory(bindings);
+    }
+    try { await rmdir(parent); }
+    catch (error) { if (error.code !== "ENOENT") throw error; }
+    await syncDirectory(slots);
+  }
+
+  // Every pod, warm or cold, gets one empty pod-private slot before it is created.
+  // A workspace's state lives in workspaces/<id> while no pod holds it, and in
+  // slots/<pod>/<id> while that pod is bound to the workspace.
+  // Slots whose pod creation is still in flight in this controller process.
+  const creating = new Set();
   return {
-    async prepareCold(name, mappings) {
-      if (await activeSlot(name)) throw new Error("Session storage is still bound to a previous standby.");
-      await prepareWorkspace(name, mappings);
+    async requireUnbound(name) {
+      if (await activeSlot(name)) throw new Error("Session storage is still bound to a previous sandbox pod.");
     },
-    async prepareStandby(name) {
-      await ensureDirectory(slot(name), 0o2710);
+    async prepareSlot(podName) {
+      creating.add(podName);
+      await ensureDirectory(slot(podName), 0o2710);
       await syncDirectory(slots);
     },
+    created(podName) { creating.delete(podName); },
+    isCreating(podName) { return creating.has(podName); },
     async activate(podName, name, mappings) {
       const parent = slot(podName);
       const target = sandboxDirectory(parent, name);
       const active = await activeSlot(name);
-      if (active && active !== podName) throw new Error("Session storage is still bound to a previous standby.");
+      if (active && active !== podName) throw new Error("Session storage is still bound to a previous sandbox pod.");
+      if (!(await exists(parent))) throw new Error("Session storage has no slot for this sandbox pod.");
       // Commit the binding before moving state so a missing old Pod cannot seed empty history.
       if (!active) await symlink(podName, binding(name));
       await syncDirectory(bindings);
@@ -125,19 +148,15 @@ export async function sessionStorage(root, { uid, gid }) {
       await prepareWorkspace(name, mappings);
       await move(workspace(name), target, workspaces, parent);
     },
-    async retire(podName, name) {
-      const parent = slot(podName);
-      if (name && await exists(sandboxDirectory(parent, name))) {
-        await move(sandboxDirectory(parent, name), workspace(name), parent, workspaces);
+    retire,
+    // A missing Pod object is insufficient evidence to fence a bound writer.
+    async unboundOrphans(livePods) {
+      const bound = new Set();
+      for (const name of await readdir(bindings)) {
+        if (sandboxID.test(name)) bound.add(await activeSlot(name));
       }
-      await syncDirectory(workspaces);
-      if (name && await activeSlot(name) === podName) {
-        await unlink(binding(name));
-        await syncDirectory(bindings);
-      }
-      try { await rmdir(parent); }
-      catch (error) { if (error.code !== "ENOENT") throw error; }
-      await syncDirectory(slots);
+      return (await readdir(slots)).filter((podName) =>
+        sandboxID.test(podName) && !bound.has(podName) && !livePods.has(podName) && !creating.has(podName));
     },
   };
 }
@@ -176,8 +195,8 @@ umask "$original_umask"
 exec "$@"
 `;
 
-export function sessionCommand({ mappings, workspace, standby }, command) {
-  const root = standby ? sandboxDirectory(sessionMount, workspace) : sessionMount;
+export function sessionCommand({ mappings, workspace }, command) {
+  const root = sandboxDirectory(sessionMount, workspace);
   const args = mappings.flatMap(({ harness, configDir, directory }) => [
     harness, configDir, join(root, harness, directory), join(configDir, directory),
   ]);

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createPolicy, sandboxName, volumeSubPath } from "./policy.mjs";
+import { requiredProfileMounts } from "./pod.mjs";
 
 const profile = { image: "sandbox:test", worktree: { claimName: "shared", basePath: "/worktrees", subPath: "paseo" } };
 const unsetResources = (kind, name) => ({ kind, name, requests: {}, limits: {} });
@@ -151,4 +152,15 @@ test("session storage claims and effective session paths stay private to the con
   assert.throws(() => policyFor({
     ...enabled, podSpec: { securityContext: { fsGroup: 1000 } },
   }), /without fsGroup/);
+  assert.throws(() => policyFor({
+    ...enabled, optionalMounts: { data: { claimName: sessionPersistence.claimName, subPath: "data", mountPath: "/home/paseo/mounts/data" } },
+  }), /dedicated PVCs/);
+  const rows = requiredProfileMounts(enabled);
+  assert.deepEqual(rows.filter(({ source }) => /[Ss]ession/.test(source)).map(({ label, source, destination, container }) =>
+    [label, source, destination, container]), [
+    ["Session storage", "PVC agent-sessions:/slots/<pod>", "/var/run/paseo-sessions", "main"],
+    ["Claude projects", "Session storage:/<workspace>/claude/projects", "/home/paseo/.claude/projects", "main"],
+    ["Codex sessions", "Session storage:/<workspace>/codex/sessions", "/home/paseo/.codex/sessions", "main"],
+    ["Codex archived sessions", "Session storage:/<workspace>/codex/archived_sessions", "/home/paseo/.codex/archived_sessions", "main"],
+  ]);
 });

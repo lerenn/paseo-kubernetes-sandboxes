@@ -17,7 +17,7 @@ async function fixture(t) {
   return root;
 }
 
-test("standby transcript assignment and retirement survive controller reconstruction", async (t) => {
+test("warm and cold slots move workspace state and survive controller reconstruction", async (t) => {
   const root = await fixture(t);
   const permissions = { uid: process.getuid(), gid: process.getgid() };
   const oldSlot = id("a");
@@ -26,7 +26,8 @@ test("standby transcript assignment and retirement survive controller reconstruc
   const workspace = id("d");
   const otherWorkspace = id("e");
   const storage = await sessionStorage(root, permissions);
-  await Promise.all([oldSlot, newSlot, isolatedSlot].map(storage.prepareStandby));
+  await Promise.all([oldSlot, newSlot, isolatedSlot].map(storage.prepareSlot));
+  await assert.rejects(storage.activate(id("f"), workspace, mappings), /no slot/);
   await Promise.all([storage.activate(oldSlot, workspace, mappings), storage.activate(isolatedSlot, otherWorkspace, mappings)]);
   const session = "session.jsonl";
   await writeFile(join(root, "slots", oldSlot, workspace, "claude", "projects", session), "original session\n");
@@ -37,16 +38,36 @@ test("standby transcript assignment and retirement survive controller reconstruc
   const restarted = await sessionStorage(root, permissions);
   await restarted.activate(oldSlot, workspace, mappings);
   await assert.rejects(restarted.activate(newSlot, workspace, mappings), /still bound/);
-  await assert.rejects(restarted.prepareCold(workspace, mappings), /still bound/);
   await restarted.retire(oldSlot, workspace);
   await restarted.retire(oldSlot, workspace);
   await restarted.activate(newSlot, workspace, mappings);
   assert.equal(await readFile(join(root, "slots", newSlot, workspace, "claude", "projects", session), "utf8"), "original session\n");
   assert.deepEqual(await readdir(join(root, "slots", isolatedSlot)), [otherWorkspace]);
-
   await restarted.retire(newSlot, workspace);
-  await restarted.prepareCold(workspace, mappings);
   assert.equal(await readFile(join(root, "workspaces", workspace, "claude", "projects", session), "utf8"), "original session\n");
+
+  // A cold pod is named after its workspace and binds after it is created.
+  await restarted.prepareSlot(workspace);
+  restarted.created(workspace);
+  await restarted.activate(workspace, workspace, mappings);
+  assert.equal(await readFile(join(root, "slots", workspace, workspace, "claude", "projects", session), "utf8"), "original session\n");
+  await restarted.retire(workspace, workspace);
+  assert.deepEqual((await readdir(join(root, "slots"))).sort(), [isolatedSlot].sort());
+});
+
+test("missing bound pods remain fenced while empty orphan slots can be reclaimed", async (t) => {
+  const root = await fixture(t);
+  const storage = await sessionStorage(root, { uid: process.getuid(), gid: process.getgid() });
+  const [bound, empty, pending, live] = ["a", "b", "c", "d"].map(id);
+  for (const name of [bound, empty, live]) { await storage.prepareSlot(name); storage.created(name); }
+  await storage.activate(bound, id("e"), mappings);
+  await storage.prepareSlot(pending);
+  assert.deepEqual(await storage.unboundOrphans(new Set([live])), [empty]);
+  await assert.rejects(storage.requireUnbound(id("e")), /still bound/);
+  await storage.retire(empty);
+  assert.deepEqual(await readdir(join(root, "workspaces")), []);
+  assert.deepEqual((await readdir(join(root, "slots"))).sort(), [bound, pending, live].sort());
+  assert.deepEqual(await readdir(join(root, "bindings")), [id("e")]);
 });
 
 test("phase alone cannot fence a previously scheduled transcript writer", () => {
@@ -72,7 +93,7 @@ test("the launch uses its effective config directory without rewriting settings"
   await writeFile(join(configDir, "settings.json"), "fixture");
   const env = { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: configDir };
   const [sh, ...args] = sessionCommand({
-    mappings: sessionMappings({ harnesses: { claude: { configDir } } }),
+    mappings: sessionMappings({ harnesses: { claude: { configDir } } }), workspace: id("a"),
   }, ["true"]);
   assert.match(spawnSync(sh, args, { env: { ...env, CLAUDE_CONFIG_DIR: join(home, "other") }, encoding: "utf8" }).stderr,
     /differs from its session persistence mapping/);

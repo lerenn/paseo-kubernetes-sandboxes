@@ -7,7 +7,7 @@ import { absolutePath, createPolicy, pathsOverlap, podProfileRevision, sandboxNa
 import { readTLS, reloadTLS } from "./tls.mjs";
 import { createMountSelections, MountUpdateError } from "./profile-mounts.mjs";
 import { buildPod, label, managedBy, requiredProfileMounts } from "./pod.mjs";
-import { createWarmPool, ProjectAccessError } from "./warm-pool.mjs";
+import { createWarmPool, createWithSlot, ProjectAccessError } from "./warm-pool.mjs";
 
 const config = JSON.parse(readFileSync(process.env.CONTROLLER_CONFIG, "utf8"));
 const policy = createPolicy(config);
@@ -206,7 +206,6 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
         body = await readBody(request);
         const profile = policy.profileFor(principal, body.profile);
         if (!profile) return send(response, 403, { error: "Profile is unavailable for this credential." });
-        desiredProfile = profile;
         if (body.privileged !== undefined && body.privileged !== Boolean(profile.docker?.enabled)) {
           return send(response, 409, { error: "Sandbox profile privilege changed. Select the profile again in Paseo." });
         }
@@ -251,15 +250,14 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
           return send(response, 409, { error: "Profile settings changed. Stop the sandbox and launch again." });
         }
         if (response.destroyed) return;
-        const standby = Boolean(pod.metadata.labels[label.pool]);
         const mappings = sessionMappings(profile.sessionPersistence);
-        if (standby) await storage.activate(pod.metadata.name, name, mappings);
+        await storage.activate(pod.metadata.name, name, mappings);
         touch(name, 1);
         response.once("close", () => touch(name, -1));
         return serveExec(request, response, {
           root: pod.metadata.annotations["paseo.dev/worktree"], namespace, pod: pod.metadata.name, open: openExec,
           keepEnvironment: profile.docker?.enabled ? ["DOCKER_HOST", "DOCKER_CONTEXT"] : [],
-          sessions: { mappings, workspace: name, standby },
+          sessions: { mappings, workspace: name },
         });
       }
       if (request.method === "GET") return send(response, 200, { sandbox: status(pod) });
@@ -267,6 +265,7 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
         if (pod) await kube.deletePod(pod);
         return send(response, 202, { sandbox: null });
       }
+      if (!pod) await storage.requireUnbound(name);
       if (!pod && usesPool) {
         const profileName = desired.metadata.annotations["paseo.dev/profile"];
         pod = await warmPool.claim(principal, profileName, name, desired, poolRevision);
@@ -275,8 +274,7 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
       if (!pod) {
         try {
           const optional = mounts.effective(principal, body.profile);
-          await storage.prepareCold(name, sessionMappings(desiredProfile.sessionPersistence));
-          pod = await kube.createPod(optional.length
+          pod = await createWithSlot(kube, storage, optional.length
             ? buildPod(name, principal, body.profile, desiredProfile, body, owner, undefined, optional)
             : desired);
         } catch (error) {
@@ -288,7 +286,7 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
       if (Object.entries(desired.metadata.annotations).some(([key, value]) => pod.metadata.annotations?.[key] !== value) || !owns(pod, principal)) {
         return send(response, 409, { error: "Remove the existing sandbox before changing its profile or workspace paths." });
       }
-      if (usesPool && !pod.metadata.deletionTimestamp) {
+      if (!pod.metadata.deletionTimestamp) {
         await storage.activate(pod.metadata.name, name, sessionMappings(desiredProfile.sessionPersistence));
       }
       touch(name);
@@ -328,24 +326,42 @@ function canRetireStorage(pod) {
     ((pod.metadata.labels[label.pool] && !pod.metadata.labels[label.assignment]) || sessionWriterStopped(pod));
 }
 
+// The workspace whose session state a pod's slot holds: the claimed workspace of a
+// warm pod, the pod itself for a cold pod, and none for an unclaimed warm pod.
+function slotWorkspace(pod) {
+  const labels = pod.metadata.labels ?? {};
+  return labels[label.assignment] ?? (labels[label.pool] ? undefined : pod.metadata.name);
+}
+
 async function scheduleSessionRetirement() {
   try {
+    const live = new Set();
     for await (const candidate of kube.listPods(selector)) {
+      live.add(candidate.metadata.name);
       if (!canRetireStorage(candidate)) continue;
-      const name = candidate.metadata.labels[label.assignment] ?? candidate.metadata.name;
+      const workspace = slotWorkspace(candidate);
       try {
-        await withSandbox(name, async () => {
+        await withSandbox(workspace ?? candidate.metadata.name, async () => {
           const pod = await kube.getPod(candidate.metadata.name);
           if (!pod || pod.metadata.uid !== candidate.metadata.uid ||
               !owns(pod, pod.metadata.labels?.[label.principal]) ||
               !canRetireStorage(pod)) return;
-          if (pod.metadata.labels[label.pool]) {
-            await storage.retire(pod.metadata.name, pod.metadata.labels[label.assignment]);
-          }
+          await storage.retire(pod.metadata.name, slotWorkspace(pod));
           await kube.removeFinalizer(pod, sessionFinalizer);
         });
       } catch (error) {
         console.error("Could not retire sandbox session storage:", candidate.metadata.name, error.message);
+      }
+    }
+    // Only unbound slots can be reclaimed from API absence alone.
+    for (const podName of await storage.unboundOrphans(live)) {
+      try {
+        await withSandbox(podName, async () => {
+          if (await kube.getPod(podName) || storage.isCreating(podName)) return;
+          await storage.retire(podName);
+        });
+      } catch (error) {
+        console.error("Could not release orphaned session storage:", podName, error.message);
       }
     }
   } catch (error) {

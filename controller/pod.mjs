@@ -1,4 +1,4 @@
-import { sessionFinalizer, sessionMount, sessionVolume } from "./session-storage.mjs";
+import { sessionFinalizer, sessionMappings, sessionMount, sessionVolume } from "./session-storage.mjs";
 import { readFileSync } from "node:fs";
 import { mountMappings } from "./profile-mounts.mjs";
 import { relayShape } from "./mcp-relay.mjs";
@@ -190,6 +190,11 @@ export function requiredProfileMounts(profile) {
       const sourceName = volume.secret?.secretName ?? volume.configMap?.name ?? mount.name;
       const source = claim ? pvcSource(claim.claimName, subPath) :
         `${Object.keys(volume)[0] ?? "Volume"} ${sourceName}${subPath ? ":/" + subPath : ""}`;
+      if (mount.name === sessionVolume) {
+        rows.push({ label: "Session storage", source: pvcSource(claim.claimName, "slots/<pod>"),
+          destination: mount.mountPath, access: "rw", container: container.name });
+        continue;
+      }
       rows.push({
         label: mount.name, source, destination: mount.mountPath, container: container.name,
         access: mount.readOnly || claim?.readOnly || volume.secret || volume.configMap ||
@@ -197,8 +202,17 @@ export function requiredProfileMounts(profile) {
       });
     }
   }
+  // The launcher links each harness's session directories into the pod's slot.
+  if (profile.sessionPersistence) {
+    for (const { harness, configDir, directory } of sessionMappings(profile.sessionPersistence)) {
+      rows.push({ label: `${harnessNames[harness]} ${directory.replace("_", " ")}`, source: `Session storage:/<workspace>/${harness}/${directory}`,
+        destination: `${configDir}/${directory}`, access: "rw", container: "main", link: true });
+    }
+  }
   return rows;
 }
+
+const harnessNames = { claude: "Claude", codex: "Codex" };
 
 function pvcSource(claim, subPath) {
   return `PVC ${claim}:/${subPath ?? ""}`;

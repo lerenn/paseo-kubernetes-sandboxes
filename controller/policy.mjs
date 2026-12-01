@@ -219,7 +219,7 @@ export function createPolicy(config) {
     sessionPersistence ? [sessionPersistence.claimName] : []));
   for (const profile of profiles.values()) {
     const otherClaims = [profile.worktree, profile.repository, profile.sharedHome,
-      ...profile.trustedSharedProjects?.projects ?? [],
+      ...profile.trustedSharedProjects?.projects ?? [], ...Object.values(profile.optionalMounts ?? {}),
       ...profile.podSpec?.volumes?.map(({ persistentVolumeClaim }) => persistentVolumeClaim) ?? []];
     if (otherClaims.some((mapping) => mapping && sessionClaims.has(mapping.claimName))) {
       throw new Error("A session PVC cannot also be used for other sandbox mounts.");

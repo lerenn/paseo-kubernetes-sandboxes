@@ -136,7 +136,7 @@ For vCluster deployments the host operator owns admission for translated Pods an
 
 The chart can manage a Namespace with `namespace.create: true` and `namespace.labels`. Use a single release to own each Namespace. The raw chart defaults to managing it, while the shared example uses `namespace.create: false` because the install steps use pre-provisioned namespaces. Keep `create: false` for a Namespace managed externally or by another Helm release. Omit the privileged enforcement label from chart-managed labels. Set it separately only after the Docker admission gate above.
 
-Declare new claims in the release that uses them and keep referencing their names through the profile mappings or `gateway.stateClaimName`.
+Declare new claims in the release that uses them and keep referencing their names through the profile mappings, `controller.sessionStorage.claimName` or `gateway.stateClaimName`.
 
 ```yaml
 persistentVolumeClaims:
@@ -301,6 +301,46 @@ To allow edits, define exact entries in `controllers.<id>.profile.optionalMounts
 Provision the PVC and its approved paths before enabling the option. Keep the claim limited to approved data, and keep subpath parent directories under administrator control. Reserve `allowSensitive: true` for explicitly approved credential or hidden paths. Kubernetes resolves subpaths inside the PVC.
 
 Selections persist per backend principal and profile in a dedicated controller ConfigMap. Keep the ConfigMap across controller upgrades. A change replaces unclaimed standbys for that profile and principal. Assigned pods use their current mounts until recreation.
+
+### Workspace session persistence
+
+Every backend requires session storage. It keeps Claude Code's `projects` directory and Codex's `sessions` and `archived_sessions` directories for each workspace, so an agent resumes the same session ID after its pod is replaced. The harness keeps its effective config directory and continues to use the existing settings and credential mounts. Codex rebuilds its lookup state from rollout files when it resumes by ID. Codex databases, Claude file-history checkpoints and other harness files stay on their existing storage.
+
+```yaml
+controllers:
+  standard:
+    sessionStorage:
+      claimName: paseo-workspace-sessions
+      gid: 1000                               # default
+      claudeConfigDir: /home/paseo/.claude    # default
+      codexConfigDir: /home/paseo/.codex      # default
+    profile:
+      container:
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000
+          runAsGroup: 1000
+```
+
+Set each config directory to the absolute in-pod path the harness resolves. Claude uses `CLAUDE_CONFIG_DIR` or `$HOME/.claude`. Codex uses `CODEX_HOME` or `$HOME/.codex`. If you use a custom path, set the matching environment override on the workspace image or profile. The image must give the sandbox UID a writable config directory and provide `ln -sT` and `readlink`. Create these directories in the image before mounting individual provider files, so that the container runtime keeps the parent directories' ownership. The launcher leaves pre-existing session directories in place and reports a conflict, so migrate session data before you use an image that prepopulates those paths.
+
+Provision a separate retained PVC for each backend. The filesystem must support writable Kubernetes subPath mounts, atomic same-filesystem rename and directory fsync. Use ReadWriteMany when the controller and workspace pods can run on different nodes. Initialize the claim root as UID `10001`, the session GID and mode `2700`. The chart runs the controller with that UID and GID. Set the workspace's effective GID to the same GID, and leave pod-level `fsGroup` unset. On a network filesystem, check that nodes can mount private subdirectories and that workloads cannot connect directly to the storage export. Verify this from both Standard and Docker workloads before rollout. The controller refuses to start without the mount or when its directory-sync check fails.
+
+The claim has three directories, all owned by the controller:
+
+- `workspaces/<workspace>`: a workspace's session state while no pod holds it
+- `slots/<pod>`: one empty, pod-private directory created just before each pod
+- `bindings/<workspace>`: a durable record of the pod that currently holds the workspace
+
+Warm and cold pods follow the same path. Each pod's `main` container mounts only `slots/<pod>` at `/var/run/paseo-sessions`. Sidecars, the Docker daemon and other pods have no such mount. When a workspace is bound to a pod, the controller first records the binding. That happens after claim for a warm pod and after creation for a cold pod. The controller then moves the workspace directory into the slot and allows commands only after that. The workspace ID is the storage key, independent of the checkout path or prepared worktree. **Kubernetes Sandbox → Profiles → Mounts** lists the slot and the harness directories it links as required, locked mounts.
+
+Stop, idle cleanup, eviction, replacement and archive all keep the data. The controller never deletes session state. Each pod carries the `paseo.dev/session-writer` finalizer. When a bound pod is deleted, the controller waits for Kubernetes to report that the main container has terminated. Only then does it move the state back to `workspaces/`, clear the binding and remove the finalizer. A replacement pod cannot bind the workspace while the binding names another pod. A node partition or loss can leave termination unconfirmed. In that case, keep the finalizer and fence the node or storage with the cluster's procedure before recovery. If the finalizer is removed and the Pod disappears, the controller preserves its binding and blocks replacement. Confirm the old writer is fenced, pause the controller, move the retained workspace directory from its slot back to `workspaces/`, and clear the corresponding binding before resuming launches. Before replacing the session PVC or uninstalling a backend, drain its workspaces and warm pods while the controller is running, so that it can clear their finalizers.
+
+To upgrade, add `controllers.<id>.sessionStorage` to shared installation values, or `controller.sessionStorage` to direct Helm values. Helm rejects a backend without a claim reference. Pods created before the upgrade have no slot. Paseo asks you to stop and relaunch them, and their earlier conversations are not carried over automatically. To keep a conversation, export it from the old pod before stopping it. Then use the controller's stable workspace pod name, or the `paseo.dev/assignment` label of a claimed warm pod, as the key under `workspaces/` on the new claim. Import only that workspace's files into `claude/projects`, `codex/sessions` or `codex/archived_sessions` below that key, and preserve filenames, Claude project directory names and Codex dated paths. Give the workspace and harness parent directories UID 10001, the sandbox GID and mode 2710, and give the harness data directories the same ownership with mode 2770. Keep the original ownership of their contents. Keep the originals until a same-ID resume succeeds, and keep the backend release name and principal stable so that the controller resolves the same key.
+
+For Docker backends, render the updated generated admission policy with the pinned images, and update any host-side guard for the translated pod shape. Check that the policy allows only `slots/<pod name>` on the main container, requires the finalizer, and denies the session volume in the Docker sidecar.
+
+This covers native Claude Code session resume and Codex app-server thread resume. Paseo's daemon-local Claude transcript import, replay and rewind still need a workspace-scoped read integration to see files kept only on the backend. Other harnesses need their own storage mapping and a same-session replacement test before they are added.
 
 ### Lifecycle
 
