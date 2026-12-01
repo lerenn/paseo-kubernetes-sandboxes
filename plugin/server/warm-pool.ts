@@ -11,6 +11,7 @@ export function createWarmPoolPublisher(configuration: () => Promise<Configurati
   const executable = process.env.PASEO_SANDBOX_PROJECT_CLI;
   const daemonHost = process.env.PASEO_SANDBOX_PROJECT_DAEMON;
   const providerFiles = process.env.PASEO_SANDBOX_PROVIDER_FILES;
+  const gitFiles = process.env.PASEO_SANDBOX_GIT_CREDENTIAL_FILES;
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let previous: Promise<unknown> = Promise.resolve();
@@ -25,7 +26,10 @@ export function createWarmPoolPublisher(configuration: () => Promise<Configurati
           throw new Error("Trusted warm pools require daemon inventory and provider revision settings.");
         }
         const files = z.array(z.string().startsWith("/")).parse(JSON.parse(providerFiles));
-        const changed = await Promise.all(files.map(async (path) => {
+        const gitByConnection = z.record(z.string(), z.record(z.string(), z.array(z.string().startsWith("/"))))
+          .parse(JSON.parse(gitFiles ?? "{}"));
+        const trackedFiles = [...new Set([...files, ...(gitByConnection[connection.id]?.[profile] ?? [])])];
+        const changed = await Promise.all(trackedFiles.map(async (path) => {
           if (posix.normalize(path) !== path || await realpath(path) !== path) throw new Error("Invalid provider path.");
           const info = await stat(path, { bigint: true });
           if (!info.isFile()) throw new Error("Invalid provider file.");

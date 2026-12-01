@@ -323,3 +323,43 @@ Assigned workspace launches require the saved Gateway and its profile grant. To 
 5. Check **Workspaces** and **Profiles** after saving to verify that the assignments and scopes match the inventory. Once all migrated daemons use the Gateway and any remaining direct streams have drained, remove direct routes and legacy token digests, and turn off `controller.allowDirectMigration`. Verify the Gateway still returns the expected profiles. A rollback to direct connections requires restoring both the previous plugin version and backed-up host settings and infrastructure as a pair.
 
 For pre-0.5 clone-mode workspaces, preserve pod-local changes and move the checkout to shared storage before enabling launches. Inventory earlier pods, RBAC, SSH Secrets and per-sandbox PVCs before removal.
+
+## Experimental prepared checkout
+
+Create `sandbox-prepared-worktree.json` in the Paseo daemon home, or set
+`PASEO_SANDBOX_PREPARED_WORKTREE_CONFIG` to an alternate absolute path. Use a
+daemon-private JSON file with `projectId`, `repo`, `worktreeRoot`,
+`connectionId`, and `profile`. Use canonical paths and put `worktreeRoot`
+inside the shared worktree volume and dedicate that pool to a single Paseo daemon. This opt-in mode prepares one checkout from
+the cached `origin/main` for the selected trusted, unprivileged profile.
+Matching New workspace requests open it as an existing checkout. The normal
+creation path applies when the prepared checkout is unavailable. Remove the
+configuration file to disable the pool. Reload the plugin after editing it.
+
+Paseo treats claimed checkouts as external. Archive leaves their branches and
+directories on disk. The pool cleans up failed or retired, unclaimed checkouts
+when their branch and commit still match and Git reports a clean directory.
+Checkouts with tracked changes, untracked files, or ignored files are retained
+for inspection. A retained failed checkout pauses replenishment until an operator
+preserves its contents and removes the failed checkout and its generated branch.
+Kubernetes pod readiness is independent of checkout preparation.
+
+To run project-owned setup before publishing a prepared checkout, set
+`setup.script` to the approved absolute script path inside the source checkout.
+Optionally set `setup.verifyFile` to a checkout-relative marker that the
+script creates. The plugin runs setup on the daemon with
+`PASEO_WORKTREE_PATH` and `PASEO_SOURCE_CHECKOUT_PATH`. A failed setup keeps
+the checkout out of the pool. Daemon logs identify the failure stage and any script exit status. For Anyshift Monorepo, use
+`.paseo/setup-worktree.sh` and verify `.asdev/env`.
+
+Grant Git credential access per profile with explicit read-only
+`controller.profile.sharedHome.mounts` entries for only the helper
+configuration and credential files required by that profile. The installation
+supplies the files and configures its Git transport. Set
+`PASEO_SANDBOX_GIT_CREDENTIAL_FILES` on the daemon to a JSON object keyed by
+Gateway connection ID and profile ID, for example
+`{"standard":{"standard":["/home/paseo/.config/git-credentials/sandbox"]}}`.
+Use the canonical daemon paths of the mounted files. The publisher includes
+their file metadata in that profile's pool revision, causing the controller
+to replace unclaimed standby pods when the files change. The plugin does not
+read credential contents.
