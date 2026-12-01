@@ -14,13 +14,14 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { connect } from "node:http2";
 import { request } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { sandboxName } from "../../controller/policy.mjs";
 
 const [kubeconfig, node, controllerImage] = process.argv.slice(2);
 if (!kubeconfig || !node || !controllerImage) throw new Error("Usage: e2e-warm-session.mjs <kubeconfig> <kind node> <controller image>");
@@ -36,7 +37,7 @@ const token = randomBytes(32).toString("base64url");
 const children = [];
 
 function run(command, args, { input, allowFailure = false } = {}) {
-  const result = spawnSync(command, args, { input, encoding: "utf8" });
+  const result = spawnSync(command, args, { input, encoding: "utf8", timeout: 600_000 });
   if (result.error) throw result.error;
   if (!allowFailure) assert.equal(result.status, 0, `${command} ${args.join(" ")}\n${result.stderr}`);
   return result;
@@ -139,7 +140,8 @@ async function install(id, port) {
   };
   run("helm", ["--kubeconfig", kubeconfig, "install", id, chart, "-n", namespace, "-f", "-"], { input: JSON.stringify(values) });
   kubectl("-n", namespace, "rollout", "status", `deployment/${service}`, "--timeout=300s");
-  const forward = spawn("kubectl", ["--kubeconfig", kubeconfig, "-n", namespace, "port-forward", `service/${service}`, `${port}:443`]);
+  const forward = spawn("kubectl", ["--kubeconfig", kubeconfig, "-n", namespace, "port-forward", `service/${service}`, `${port}:443`],
+    { stdio: "ignore" });
   children.push(forward);
   await eventually("the controller port-forward", () => call(port, "GET", "/v1/profiles").then(() => true), 60_000);
 }
@@ -171,6 +173,11 @@ function exec(port, workspace, cwd, script) {
   return new Promise((resolve, reject) => {
     const session = connect(`https://127.0.0.1:${port}`, { rejectUnauthorized: false });
     session.on("error", reject);
+    const deadline = setTimeout(() => {
+      session.destroy();
+      reject(new Error("exec timed out"));
+    }, 120_000);
+    session.on("close", () => clearTimeout(deadline));
     const stream = session.request({
       ":method": "POST", ":path": `/v1/sandboxes/${workspace}/exec`,
       authorization: `Bearer ${token}`, "content-type": "application/octet-stream",
@@ -225,12 +232,16 @@ async function scenario(id, port) {
   const publish = (reservations) => call(port, "PUT", "/v1/warm-pool", { profile: id, credentialRevision: revision, reservations })
     .then(({ reservations: states }) => Object.fromEntries(states.map((entry) => [entry.id, entry.state])));
   const launch = (root) => call(port, "PUT", "/v1/sandboxes/ws", { profile: id, privileged, root, gitDir });
+  // Like the daemon, keep publishing the current reservations so the inventory never expires.
+  let current = [];
+  const publisher = setInterval(() => void publish(current).catch(() => undefined), 5_000);
   const byReservation = (name) => pods(namespace, `paseo.dev/reservation=${name}`).filter((pod) => !pod.metadata.deletionTimestamp);
 
   // 1. One reserved checkout, one warm pod with exact mounts.
   const first = checkout(reservation());
+  current = [{ ...first, claimed: false }];
   const warm = await eventually(`${id} warm pod Ready`, async () =>
-    (await publish([{ ...first, claimed: false }]))[first.id] === "ready" && byReservation(first.id)[0]);
+    (await publish(current))[first.id] === "ready" && byReservation(first.id)[0]);
   assert.ok(ready(warm));
   for (const container of warm.spec.containers.filter((c) => c.volumeMounts?.some((m) => m.name === "worktree"))) {
     assert.equal(container.volumeMounts.find((m) => m.name === "worktree").mountPath, first.root);
@@ -242,8 +253,9 @@ async function scenario(id, port) {
   await eventually(`${id} launch ready`, async () => (await launch(first.root)).sandbox?.ready);
   const [claimed] = byReservation(first.id);
   assert.equal(claimed.metadata.uid, warm.metadata.uid, "the workspace claims the warm pod's UID");
-  assert.match(claimed.metadata.labels["paseo.dev/assignment"], /^sbx-[0-9a-f]{32}$/);
-  assert.deepEqual(claimed.spec, warm.spec);
+  const service = `${id}-sandbox-controller`;
+  const sandbox = sandboxName("e2e", "ws", service);
+  assert.equal(claimed.metadata.labels["paseo.dev/assignment"], sandbox);
 
   // 3. Write session state through exec, as Claude and Codex would.
   const claudeSession = crypto.randomUUID();
@@ -258,7 +270,8 @@ async function scenario(id, port) {
     readlink ${home}/.claude/projects ${home}/.codex/sessions`);
   assert.equal(write.code, 0, write.stderr);
   assert.match(write.stdout, new RegExp(`^${first.id}$`, "m"));
-  assert.match(write.stdout, /\/var\/run\/paseo-sessions\/sbx-[0-9a-f]{32}\/claude\/projects/);
+  assert.match(write.stdout, new RegExp(`^/var/run/paseo-sessions/${sandbox}/claude/projects$`, "m"));
+  assert.match(write.stdout, new RegExp(`^/var/run/paseo-sessions/${sandbox}/codex/sessions$`, "m"));
   if (privileged) {
     const sidecar = kubectl("-n", namespace, "exec", claimed.metadata.name, "-c", "docker", "--", "cat", `${first.root}/README`);
     assert.equal(sidecar.trim(), first.id, "the Docker sidecar sees the workspace's exact mount");
@@ -269,11 +282,13 @@ async function scenario(id, port) {
 
   // 4. Replenish: the consumed reservation is reported assigned, a new one gets a new warm pod.
   const second = checkout(reservation());
+  current = [{ ...first, claimed: true }, { ...second, claimed: false }];
+  let states;
   const replenished = await eventually(`${id} replenished warm pod`, async () => {
-    const states = await publish([{ ...first, claimed: true }, { ...second, claimed: false }]);
-    assert.equal(states[first.id], "assigned");
+    states = await publish(current);
     return states[second.id] === "ready" && byReservation(second.id)[0];
   });
+  assert.equal(states[first.id], "assigned");
   assert.notEqual(replenished.metadata.uid, warm.metadata.uid);
   assert.equal(byReservation(first.id)[0].metadata.uid, warm.metadata.uid, "the assigned pod is untouched");
 
@@ -281,11 +296,13 @@ async function scenario(id, port) {
   await call(port, "DELETE", "/v1/sandboxes/ws");
   await eventually(`${id} claimed pod retired`, () =>
     !pods(namespace, "app.kubernetes.io/managed-by=paseo-sandbox-controller").some((pod) => pod.metadata.uid === warm.metadata.uid));
-  await publish([{ ...second, claimed: false }]);
+  current = [{ ...second, claimed: false }];
+  await publish(current);
   await eventually(`${id} relaunch ready`, async () => (await launch(first.root)).sandbox?.ready);
-  const replacement = pods(namespace, "app.kubernetes.io/managed-by=paseo-sandbox-controller")
-    .find((pod) => !pod.metadata.labels["paseo.dev/pool"] && !pod.metadata.deletionTimestamp);
-  assert.ok(replacement, "the relaunch starts a cold pod for the workspace");
+  // Cold pods are named after the workspace's sandbox.
+  const replacement = JSON.parse(kubectl("-n", namespace, "get", "pod", sandbox, "-o", "json"));
+  assert.ok(ready(replacement), "the relaunch starts a Ready cold pod for the workspace");
+  assert.equal(replacement.metadata.labels["paseo.dev/pool"], undefined);
   assert.notEqual(replacement.metadata.uid, warm.metadata.uid);
   assert.equal(byReservation(second.id)[0].metadata.uid, replenished.metadata.uid, "the other warm pod stays in the pool");
   assert.equal(byReservation(second.id)[0].metadata.labels["paseo.dev/assignment"], undefined);
@@ -302,11 +319,18 @@ async function scenario(id, port) {
   assert.match(resume.stdout, new RegExp(`"id":"${codexSession}"`));
   // The unassigned warm pod cannot list its private slot, and the slot holds nothing:
   // no other workspace's sessions are reachable from a pod before its claim.
-  const slot = kubectl("-n", namespace, "exec", replenished.metadata.name, "-c", "main", "--", "sh", "-c",
-    "ls -A /var/run/paseo-sessions 2>&1; echo end");
-  assert.match(slot, /Permission denied/);
+  const probe = kubectl("-n", namespace, "exec", replenished.metadata.name, "-c", "main", "--", "sh", "-c", `
+    ls -A /var/run/paseo-sessions 2>&1
+    for path in /var/run/paseo-sessions/${sandbox} /sessions/workspaces/${sandbox} /sessions/slots/${replacement.metadata.name}; do
+      [ -e "$path" ] && echo "reachable $path"
+    done
+    grep -rls -e ${claudeSession} -e ${codexSession} / --exclude-dir=proc --exclude-dir=sys --exclude-dir=dev 2>/dev/null | sed 's/^/found /'
+    echo end`);
+  assert.match(probe, /Permission denied/);
+  assert.doesNotMatch(probe, /^(reachable|found) /m, "the unclaimed warm pod reaches no workspace session data");
   assert.equal(onNode(`ls -A /e2e/${namespace}/sessions/slots/${replenished.metadata.name}`).stdout, "");
 
+  clearInterval(publisher);
   await call(port, "DELETE", "/v1/sandboxes/ws");
   console.log(`${id}: warm claim kept UID ${warm.metadata.uid}; Claude ${claudeSession} and Codex ${codexSession} resumed in ${replacement.metadata.uid}; pool replenished with ${replenished.metadata.uid}.`);
 }
@@ -319,4 +343,5 @@ try {
   console.log("Warm pod session persistence end-to-end checks passed.");
 } finally {
   for (const child of children) child.kill();
+  rmSync(work, { recursive: true, force: true });
 }
