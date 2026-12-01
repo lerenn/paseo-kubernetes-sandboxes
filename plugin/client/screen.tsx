@@ -351,7 +351,7 @@ export function SandboxScreen({ theme, layout }: PluginScreenProps) {
         </ScrollView>
       </View>
       <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: pad }}>
-        <View style={{ width: "100%", maxWidth: tab === "profiles" ? undefined : 820, marginHorizontal: "auto", gap: 20 }}>
+        <View style={{ width: "100%", maxWidth: tab === "connection" ? 820 : undefined, marginHorizontal: "auto", gap: 20 }}>
           {(error || settings.saveError) && <Text accessibilityRole="alert" style={{ ...text, color: theme.colors.statusDanger }}>{error ?? settings.saveError}</Text>}
           {tab === "connection" && <Card theme={theme} icon="Shield" title="Execution policy" description="Applies to new launches on this Paseo host.">
             <SettingsSwitch label="Require a sandbox profile"
