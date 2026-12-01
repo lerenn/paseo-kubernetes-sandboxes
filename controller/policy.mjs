@@ -160,7 +160,7 @@ function validateProfile(name, profile) {
         !Number.isInteger(gid) || gid < 1 || gid > 2147483647 ||
         !Number.isInteger(uid) || uid < 1 || uid === sessionControllerUID || gid !== group ||
         pod?.securityContext?.fsGroup !== undefined || pod?.shareProcessNamespace ||
-        [profile.worktree, profile.repository, ...profile.trustedSharedProjects?.projects ?? [],
+        [profile.worktree, profile.repository,
           profile.sharedHome].some((mapping) => mapping && (mapping.claimName === claimName ||
             (mapping.basePath && targets.some((path) => pathsOverlap(mapping.basePath, path))))) ||
         [...profile.container?.volumeMounts ?? [], ...profile.sharedHome?.mounts ?? []].some(({ mountPath }) =>
@@ -219,7 +219,7 @@ export function createPolicy(config) {
     sessionPersistence ? [sessionPersistence.claimName] : []));
   for (const profile of profiles.values()) {
     const otherClaims = [profile.worktree, profile.repository, profile.sharedHome,
-      ...profile.trustedSharedProjects?.projects ?? [], ...Object.values(profile.optionalMounts ?? {}),
+      ...Object.values(profile.optionalMounts ?? {}),
       ...profile.podSpec?.volumes?.map(({ persistentVolumeClaim }) => persistentVolumeClaim) ?? []];
     if (otherClaims.some((mapping) => mapping && sessionClaims.has(mapping.claimName))) {
       throw new Error("A session PVC cannot also be used for other sandbox mounts.");

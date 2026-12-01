@@ -292,6 +292,9 @@ for (const change of [
 // from the controller. Spec, annotations, owner references and every other label stay frozen.
 const warmPod = pod(gitPath);
 warmPod.metadata.name = "sbx-" + "1".repeat(32);
+// The pod-private session slot follows the pod name.
+const warmSlot = warmPod.spec.containers[0].volumeMounts.find((m) => m.name === "session-storage");
+if (warmSlot) warmSlot.subPath = "slots/" + warmPod.metadata.name;
 // A real owner keeps the garbage collector from deleting the fixture while it is patched.
 install(["-n", guest, "create", "service", "clusterip", controller, "--clusterip=None"]);
 warmPod.metadata.ownerReferences[0].uid = JSON.parse(kubectl(["-n", guest, "get", "service", controller, "-o", "json"])).metadata.uid;
@@ -315,6 +318,11 @@ patchWarm(assign("sbx-" + "2".repeat(32)), { dryRun: false });
 patchWarm(assign("sbx-" + "3".repeat(32)), { denied: updateDenial });
 patchWarm({ metadata: { labels: { "paseo.dev/assignment": null } } }, { denied: updateDenial });
 kubectl(["--as", identity, "-n", guest, "delete", "pod", warmPod.metadata.name, "--wait=false"]);
+// No session writer ever ran in this fixture, so release its finalizer.
+if (kubectl(["-n", guest, "get", "pod", warmPod.metadata.name, "--ignore-not-found", "-o", "name"]).trim()) {
+  kubectl(["-n", guest, "patch", "pod", warmPod.metadata.name, "--type=json",
+    "-p", JSON.stringify([{ op: "remove", path: "/metadata/finalizers" }])]);
+}
 kubectl(["-n", guest, "delete", "service", controller, "--wait=false"]);
 
 const typeChecking = JSON.parse(kubectl(["get", "validatingadmissionpolicy", policyName, "-o", "json"]));
