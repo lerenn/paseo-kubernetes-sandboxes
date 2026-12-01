@@ -320,14 +320,33 @@ The controller mounts only `data/`, at `/sessions`, and refuses to start if it i
 **Session-claim admission.** Every backend installs a ValidatingAdmissionPolicy and binding for its namespace, named `paseo-session-claim-<hash>`. Installing a backend therefore needs permission to create cluster-scoped admission policies. The policy applies to any pod that references the session claim, under any volume name, and admits only three shapes:
 
 - sandbox pods created by the controller's ServiceAccount, named `sbx-<32 hex>`, carrying the session finalizer, where only `main` mounts the claim, once, at `/var/run/paseo-sessions` with subPath `data/slots/<own name>`, and runs as the sandbox UID and GID;
-- the controller's pods, created by the ReplicaSet controller for the controller's ReplicaSet, with the pinned image and ServiceAccount, running as UID `10001`, with `/sessions` mounted from subPath `data`;
-- the bootstrap Job's pod, created by the Job controller for the chart's Job, with the pinned image and exact command, UID `10001`, the session GID, no capabilities and the claim root at `/claim`.
+- the controller's pods, created by the ReplicaSet controller for the controller's ReplicaSet. They must use the controller image's repository, the image's own entrypoint, the controller's environment, configuration ConfigMap and volumes, and the controller ServiceAccount. They run as UID `10001` with no capabilities and no host namespaces, with `/sessions` mounted from subPath `data`;
+- the bootstrap Job's pod, created by the Job controller for the chart's Job. It runs `sh /controller/session-bootstrap.sh <gid>` from the controller image's repository, as UID `10001` and the session GID, with no capabilities and the claim root at `/claim`.
 
-Any other pod that references the claim is denied, whether it comes from a workload controller, Argo CD, a Job or a person. Ephemeral containers are always denied on such pods, so `kubectl debug` cannot reach the claim through a sandbox pod's volume. Updates must leave the pod spec unchanged; metadata changes such as finalizer removal stay allowed. If your cluster doesn't use per-controller ServiceAccount credentials, set `controller.profile.admission.replicaSetControllerUsername` and `jobControllerUsername` to the usernames shown in the API server audit log. On Docker backends with guest admission, the Docker guard also admits the bootstrap Job's pod.
+The policies pin the controller image's repository rather than one tag, and the bootstrap script ships inside that image. A new release's controller and bootstrap pods therefore still pass the previous release's policy during an upgrade.
+
+Any other pod that references the claim is denied, whether it comes from a workload controller, Argo CD, a Job or a person. Ephemeral containers are always denied on such pods, so `kubectl debug` cannot reach the claim through a sandbox pod's volume. Updates must leave the pod spec unchanged; metadata changes such as finalizer removal stay allowed. If your cluster doesn't use per-controller ServiceAccount credentials, set `controller.profile.admission.replicaSetControllerUsername` and `jobControllerUsername` to the usernames shown in the API server audit log. On Docker backends with guest admission, the Docker guard also admits the bootstrap Job's pod. When upgrading a Docker backend with guest admission from v0.8.1 or earlier, apply the new Docker guard first, because the old one has no rule for the bootstrap Job:
+
+```sh
+helm template <release> <chart> -n <namespace> -f values.yaml --show-only templates/docker-admission.yaml | kubectl apply -f -
+```
+
+The Docker guard freezes every `paseo.dev/*` annotation on sandbox pods. Other annotations may change, so annotations that vCluster or a CNI add after creation, such as Multus network status, are accepted.
+
+**Trust boundary.** The policy checks pod shapes, not every route to the data. Treat these as access to all session data on the backend, and grant them only to trusted operators:
+
+- creating pods or workloads in the backend namespace, because such a pod can use the controller's ServiceAccount;
+- `pods/exec` into the controller pod.
+
+Use RBAC and Pod Security to block the routes the policy doesn't see:
+
+- PersistentVolumeClaims whose `dataSource` is the session claim, such as a CSI clone;
+- VolumeSnapshots of the session claim;
+- inline `nfs` or `hostPath` volumes that point at the storage. Pod Security `restricted` blocks these.
 
 Anyone who can bypass admission, such as a cluster administrator, can still mount the claim root and rename or replace `data/`, because the root has no sticky bit. The controller's mount stays bound to the original directory. New pods resolve `data/slots/<pod>` by path, though, so a replaced `data/` fails closed: the slot is missing or owned by root, and every command exits 126.
 
-**Upgrade from v0.7.0 or v0.8.0.** Those versions keep `workspaces/`, `slots/` and `bindings/` in the claim root. The bootstrap Job moves them into `data/` with atomic renames, but only once the root's `slots/` and `bindings/` are empty, which means the backend is drained. Otherwise it fails the upgrade and asks you to drain. It never deletes anything, and it stops rather than nesting old state inside an existing `data/<dir>`. Before upgrading, while the old controller is still running, set `warmPoolCount: 0` and stop every workspace on the backend. Wait until no sandbox pod remains, so that the controller can clear each pod's finalizer. Then upgrade, and restore `warmPoolCount`.
+**Upgrade from v0.7.0 or v0.8.0.** Those versions keep `workspaces/`, `slots/` and `bindings/` in the claim root. The bootstrap Job moves them into `data/` with atomic renames, but only once the root's `slots/` and `bindings/` are empty, which means the backend is drained. Otherwise it fails the upgrade and asks you to drain. It never deletes anything, and it stops rather than nesting old state inside an existing `data/<dir>`. Before upgrading, while the old controller is still running, pause launches, set `warmPoolCount: 0` and stop every workspace on the backend. A workspace launched during the upgrade could leave part of its state in the old layout. Wait until no sandbox pod remains, so that the controller can clear each pod's finalizer. Then upgrade, and restore `warmPoolCount`.
 
 `data/` holds three directories, all owned by the controller:
 

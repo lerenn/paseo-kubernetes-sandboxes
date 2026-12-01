@@ -7,14 +7,16 @@ values=config/installation-values.example.yaml
 image=${BOOTSTRAP_IMAGE:-node:22-bookworm-slim}
 dir=$(mktemp -d)
 trap 'docker run --rm -v "$dir:/w" "$image" rm -rf /w/claims; rm -rf "$dir"' EXIT
-scripts/helm-installation "$values" standard template standard "$chart" -n standard --show-only templates/session-bootstrap.yaml \
-  | yq -r '.spec.template.spec.containers[0].command[2]' > "$dir/script.sh"
+command=$(scripts/helm-installation "$values" standard template standard "$chart" -n standard \
+  --show-only templates/session-bootstrap.yaml | yq -o=json -I=0 '.spec.template.spec.containers[0].command')
+test "$command" = '["sh","/controller/session-bootstrap.sh","1000"]'
+cp controller/session-bootstrap.sh "$dir/script.sh"
 
 # prepare <name> <shell run as root to build the claim root>
 prepare() { docker run --rm -v "$dir:/w" "$image" sh -ec "mkdir -p /w/claims/$1 && cd /w/claims/$1 && $2"; }
 bootstrap() {
   docker run --rm --user 10001:1000 --cap-drop ALL --security-opt no-new-privileges \
-    -v "$dir/claims/$1:/claim" -v "$dir/script.sh:/script.sh:ro" "$image" sh /script.sh
+    -v "$dir/claims/$1:/claim" -v "$dir/script.sh:/script.sh:ro" "$image" sh /script.sh 1000
 }
 inspect() { docker run --rm -v "$dir:/w" "$image" sh -c "cd /w/claims/$1 && $2"; }
 
@@ -53,4 +55,8 @@ test -z "$(inspect rooted 'ls -A')"
 prepare kubelet 'chmod 0777 . && mkdir data && chmod 0755 data'
 if bootstrap kubelet 2> "$dir/err"; then echo "root-owned data/ accepted" >&2; exit 1; fi
 grep -q 'not owned by UID 10001' "$dir/err"
+# The drain check treats an unreadable legacy directory as an error, not as empty.
+prepare unreadable 'mkdir -p slots/sbx-ccc && chown -R 10001:1000 . && chmod 2700 . && chown 0:0 slots && chmod 0700 slots'
+if bootstrap unreadable 2> "$dir/err"; then echo "unreadable slots/ treated as drained" >&2; exit 1; fi
+grep -q "Cannot read the claim root's slots/" "$dir/err"
 echo "Session bootstrap script passed every claim-root case."

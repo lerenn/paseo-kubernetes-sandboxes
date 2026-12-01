@@ -276,32 +276,15 @@ never deletes anything, and its exact command is pinned by the session-claim pol
 {{- define "sandbox.sessionBootstrap" -}}
 {{- $profiles := include "sandbox.workspaceProfiles" . | fromJson -}}
 {{- $gid := int (first (values $profiles)).sessionPersistence.gid -}}
-{{- $script := printf `set -eu
-cd /claim
-for d in slots bindings; do
-  if [ -d "$d" ] && [ -n "$(ls -A "$d")" ]; then
-    echo "The claim root still has a v0.7.0/v0.8.0 $d/ in use. Drain the backend first: set warmPoolCount to 0, stop every workspace and wait until no sandbox pod remains." >&2; exit 1
-  fi
-done
-if [ ! -e data ] && [ ! -w . ]; then
-  echo "The session claim root is $(stat -c '%%U:%%G mode %%a' .) and UID 10001 cannot create data/ in it. Prepare it once: create data/ as UID 10001, GID %d, mode 2700 (for example, before the first install, from a one-off root pod or on the storage server), or give UID 10001 write access to the claim root. See docs/setup-advanced.md#workspace-session-persistence." >&2; exit 1
-fi
-if [ ! -e data ]; then mkdir data; fi
-if [ "$(stat -c '%%u' data)" != 10001 ]; then
-  echo "data/ exists but is not owned by UID 10001. Fix its owner, then retry." >&2; exit 1
-fi
-chgrp %d data
-chmod 2700 data
-if [ "$(stat -c '%%u %%g %%a' data)" != "10001 %d 2700" ]; then
-  echo "data/ must be UID 10001, GID %d, mode 2700." >&2; exit 1
-fi
-for d in workspaces slots bindings; do
-  [ -e "$d" ] || continue
-  if [ -e "data/$d" ]; then echo "Both $d/ and data/$d/ exist. Merge them by hand." >&2; exit 1; fi
-  mv -T "$d" "data/$d"
-done
-echo "Session storage data/ is ready."` $gid $gid $gid $gid -}}
-{{- dict "name" (printf "%s-session-bootstrap" (include "sandbox.controllerName" .) | trunc 63 | trimSuffix "-") "command" (list "sh" "-c" $script) | toJson -}}
+{{- /* The script ships in the controller image, so the command stays the same across
+releases and the previous release's policy still admits the next upgrade's Job. */ -}}
+{{- dict "name" (printf "%s-session-bootstrap" (include "sandbox.controllerName" .) | trunc 63 | trimSuffix "-") "command" (list "sh" "/controller/session-bootstrap.sh" (toString $gid)) | toJson -}}
+{{- end -}}
+
+{{- /* The controller image's repository, without its tag or digest. Policies pin the
+repository rather than one release, so an upgrade's new pods pass the old policy too. */}}
+{{- define "sandbox.imageRepository" -}}
+{{- regexReplaceAll "(@sha256:[a-f0-9]+|:[^:/@]+)$" (include "sandbox.image" .) "" -}}
 {{- end -}}
 
 {{- /* CEL for the session bootstrap Job's pod, shared by every policy that admits it.
@@ -323,7 +306,8 @@ object.spec.volumes.exists(v, v.name == 'session-storage' && has(v.persistentVol
 (!has(object.spec.hostPID) || !object.spec.hostPID) &&
 (!has(object.spec.hostIPC) || !object.spec.hostIPC) &&
 size(object.spec.containers) == 1 &&
-object.spec.containers.all(c, c.name == 'bootstrap' && c.image == {{ include "sandbox.image" .root | toJson }} &&
+object.spec.containers.all(c, c.name == 'bootstrap' &&
+  c.image.matches({{ printf "^%s[:@][^/]+$" (regexQuoteMeta (include "sandbox.imageRepository" .root)) | toJson }}) &&
   has(c.command) && c.command == {{ $bootstrap.command | toJson }} && !has(c.args) &&
   !has(c.env) && !has(c.envFrom) && !has(c.lifecycle) && !has(c.ports) &&
   has(c.volumeMounts) && size(c.volumeMounts) == 1 &&

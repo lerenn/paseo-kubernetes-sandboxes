@@ -236,8 +236,8 @@ const bootstrapJob = (() => {
   return JSON.parse(spawnSync("yq", ["-o=json", "."], { input: rendered.stdout, encoding: "utf8" }).stdout);
 })();
 assert.equal(bootstrapJob.metadata.name, controller + "-session-bootstrap");
-const staticGuard = (text) => text.replace("expression: \"['REPLACE_WITH_THE_RENDERED_BOOTSTRAP_COMMAND']\"",
-  "expression: " + JSON.stringify(JSON.stringify(bootstrapJob.spec.template.spec.containers[0].command)));
+const staticGuard = (text) => text;
+assert.deepEqual(bootstrapJob.spec.template.spec.containers[0].command, ["sh", "/controller/session-bootstrap.sh", "1000"]);
 const bootstrapPod = () => ({
   apiVersion: "v1", kind: "Pod",
   metadata: { name: bootstrapJob.metadata.name + "-abcde", ownerReferences: [
@@ -278,7 +278,7 @@ dryRun(controllerPod, { user: replicasetController, denied: policyDenial });
 dryRun(bootstrapPod(), { user: jobController });
 dryRun(bootstrapPod(), { user: "test-author", denied: policyDenial });
 for (const change of [
-  (p) => { p.spec.containers[0].command[2] += "\nrm -rf /claim/data"; },
+  (p) => { p.spec.containers[0].command = ["sh", "-c", "rm -rf /claim/data"]; },
   (p) => { p.spec.containers[0].securityContext.capabilities.add = ["DAC_OVERRIDE"]; },
   (p) => { p.spec.containers[0].securityContext.runAsUser = 0; },
   (p) => { p.spec.containers[0].volumeMounts[0].subPath = "data"; },
@@ -464,6 +464,19 @@ function checkSessionStorage() {
   patch([{ op: "remove", path: "/metadata/finalizers" }]);
   patch([{ op: "add", path: "/metadata/labels/example.com~1other", value: "x" }], { denied: /only metadata updates/ });
   patch([{ op: "add", path: "/metadata/annotations/paseo.dev~1worktree", value: "/other" }], { denied: /only metadata updates/ });
+  // Back-synced annotations, such as vCluster copying Multus network status from the host pod,
+  // may change from any identity. paseo.dev/* annotations stay frozen in both directions.
+  const adminPatch = (body, options) => kubectl(["-n", guest, "patch", "pod", writer.metadata.name,
+    "--type=json", "--dry-run=server", "-p", JSON.stringify(body)], options);
+  adminPatch([{ op: "add", path: "/metadata/annotations/k8s.v1.cni.cncf.io~1network-status", value: "[]" }]);
+  patch([{ op: "add", path: "/metadata/annotations/k8s.v1.cni.cncf.io~1network-status", value: "[]" }]);
+  adminPatch([{ op: "add", path: "/metadata/annotations/paseo.dev~1extra", value: "x" }], { denied: /only metadata updates/ });
+  adminPatch([{ op: "remove", path: "/metadata/annotations/paseo.dev~1profile" }], { denied: /only metadata updates/ });
+  adminPatch([{ op: "replace", path: "/metadata/annotations/paseo.dev~1worktree", value: "/other" }], { denied: /only metadata updates/ });
+  if (generated) {
+    adminPatch([{ op: "add", path: "/metadata/annotations/container.apparmor.security.beta.kubernetes.io~1main", value: "unconfined" }],
+      { denied: /The Docker guest/ });
+  }
   kubectl(["-n", guest, "patch", "pod", writer.metadata.name, "--type=json", "-p",
     JSON.stringify([{ op: "remove", path: "/metadata/finalizers" }])]);
   kubectl(["-n", guest, "delete", "pod", writer.metadata.name, "--ignore-not-found", "--grace-period=0", "--force", "--wait=false"]);

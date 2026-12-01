@@ -115,7 +115,11 @@ spec:
         (!has(request.subResource) || request.subResource == '') &&
         (request.operation != 'UPDATE' || (object.spec == oldObject.spec &&
           (!object.metadata.name.startsWith('sbx-') ||
-            (object.metadata.annotations == oldObject.metadata.annotations &&
+            ((!has(object.metadata.annotations) || object.metadata.annotations.all(k, !k.startsWith('paseo.dev/') ||
+                (has(oldObject.metadata.annotations) && k in oldObject.metadata.annotations &&
+                 oldObject.metadata.annotations[k] == object.metadata.annotations[k]))) &&
+             (!has(oldObject.metadata.annotations) || oldObject.metadata.annotations.all(k, !k.startsWith('paseo.dev/') ||
+                (has(object.metadata.annotations) && k in object.metadata.annotations))) &&
              object.metadata.ownerReferences == oldObject.metadata.ownerReferences &&
              (object.metadata.labels == oldObject.metadata.labels ||
               (request.userInfo.username == {{ printf "system:serviceaccount:%s:%s" $.Release.Namespace $controller | toJson }} &&

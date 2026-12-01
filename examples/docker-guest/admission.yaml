@@ -19,10 +19,6 @@ spec:
       expression: "'paseo-docker-sandbox-controller'"
     - name: sharedHomeClaim
       expression: "'paseo-home'"
-    - name: bootstrapCommand
-      # The chart's session bootstrap Job command, copied exactly from:
-      #   helm template ... | yq 'select(.kind == "Job") | .spec.template.spec.containers[0].command' -o json
-      expression: "['REPLACE_WITH_THE_RENDERED_BOOTSTRAP_COMMAND']"
     - name: sessionClaim
       # The backend's required session PVC. Only its data/ directory is ever mounted.
       expression: "'paseo-workspace-sessions'"
@@ -44,7 +40,11 @@ spec:
         (!has(request.subResource) || request.subResource == '') &&
         (request.operation != 'UPDATE' || (object.spec == oldObject.spec &&
           (!object.metadata.name.startsWith('sbx-') ||
-            (object.metadata.annotations == oldObject.metadata.annotations &&
+            ((!has(object.metadata.annotations) || object.metadata.annotations.all(k, !k.startsWith('paseo.dev/') ||
+                (has(oldObject.metadata.annotations) && k in oldObject.metadata.annotations &&
+                 oldObject.metadata.annotations[k] == object.metadata.annotations[k]))) &&
+             (!has(oldObject.metadata.annotations) || oldObject.metadata.annotations.all(k, !k.startsWith('paseo.dev/') ||
+                (has(object.metadata.annotations) && k in object.metadata.annotations))) &&
              object.metadata.ownerReferences == oldObject.metadata.ownerReferences &&
              (object.metadata.labels == oldObject.metadata.labels ||
               (request.userInfo.username == 'system:serviceaccount:paseo-docker-guest:paseo-docker-sandbox-controller' &&
@@ -188,10 +188,12 @@ spec:
           size(variables.pod.volumes.filter(v, has(v.persistentVolumeClaim))) == 1 &&
           variables.pod.volumes.exists(v, v.name == 'session-storage' && has(v.persistentVolumeClaim) &&
             v.persistentVolumeClaim.claimName == variables.sessionClaim) &&
+          (!has(variables.pod.initContainers) || size(variables.pod.initContainers) == 0) &&
+          (!has(variables.pod.ephemeralContainers) || size(variables.pod.ephemeralContainers) == 0) &&
           size(variables.pod.containers) == 1 &&
           variables.pod.containers.all(c, c.name == 'bootstrap' &&
             c.image == 'registry.example.invalid/paseo-controller@sha256:1111111111111111111111111111111111111111111111111111111111111111' &&
-            has(c.command) && c.command == variables.bootstrapCommand && !has(c.args) &&
+            has(c.command) && c.command == ['sh', '/controller/session-bootstrap.sh', '1000'] && !has(c.args) &&
             !has(c.env) && !has(c.envFrom) && !has(c.lifecycle) && !has(c.ports) &&
             has(c.volumeMounts) && size(c.volumeMounts) == 1 &&
             c.volumeMounts[0].name == 'session-storage' && c.volumeMounts[0].mountPath == '/claim' &&
