@@ -84,8 +84,10 @@ function certificates(namespace, service) {
 
 function storage(namespace) {
   onNode(`set -e
-    mkdir -p /e2e/${namespace}/sessions /e2e/data/worktrees/abcd1234 /e2e/data/src/repo/.git
-    chown 10001:1000 /e2e/${namespace}/sessions && chmod 2700 /e2e/${namespace}/sessions
+    mkdir -p /e2e/${namespace}/sessions/data /e2e/data/worktrees/abcd1234 /e2e/data/src/repo/.git
+    # Only data/ is initialized; the claim root is world-writable, as Longhorn's share manager leaves it.
+    chmod 0777 /e2e/${namespace}/sessions
+    chown 10001:1000 /e2e/${namespace}/sessions/data && chmod 2700 /e2e/${namespace}/sessions/data
     chown -R 1000:1000 /e2e/data`);
   // Separate claims, as in real installations: a pod cannot mount one claim as two volumes.
   for (const [name, path] of [["sessions", `/e2e/${namespace}/sessions`], ["worktrees", "/e2e/data"], ["repositories", "/e2e/data"]]) {
@@ -140,10 +142,18 @@ async function install(id, port) {
   };
   run("helm", ["--kubeconfig", kubeconfig, "install", id, chart, "-n", namespace, "-f", "-"], { input: JSON.stringify(values) });
   kubectl("-n", namespace, "rollout", "status", `deployment/${service}`, "--timeout=300s");
-  const forward = spawn("kubectl", ["--kubeconfig", kubeconfig, "-n", namespace, "port-forward", `service/${service}`, `${port}:443`],
-    { stdio: "ignore" });
-  children.push(forward);
-  await eventually("the controller port-forward", () => call(port, "GET", "/v1/profiles").then(() => true), 60_000);
+  await forward(namespace, port);
+}
+
+// A port-forward follows one controller pod; start a new one after a controller restart.
+const forwards = new Map();
+async function forward(namespace, port) {
+  forwards.get(port)?.kill();
+  const child = spawn("kubectl", ["--kubeconfig", kubeconfig, "-n", namespace, "port-forward",
+    `service/${namespace}-sandbox-controller`, `${port}:443`], { stdio: "ignore" });
+  forwards.set(port, child);
+  children.push(child);
+  await eventually("the controller port-forward", () => call(port, "GET", "/v1/profiles").then(() => true), 120_000);
 }
 
 function call(port, method, path, body) {
@@ -221,6 +231,15 @@ function exec(port, workspace, cwd, script) {
 }
 
 async function scenario(id, port) {
+  const stops = [];
+  try {
+    await steps(id, port, stops);
+  } finally {
+    for (const stop of stops) stop();
+  }
+}
+
+async function steps(id, port, stops) {
   const namespace = id;
   const privileged = id === "docker";
   const reservation = () => randomBytes(16).toString("hex");
@@ -235,6 +254,7 @@ async function scenario(id, port) {
   // Like the daemon, keep publishing the current reservations so the inventory never expires.
   let current = [];
   const publisher = setInterval(() => void publish(current).catch(() => undefined), 5_000);
+  stops.push(() => clearInterval(publisher));
   const byReservation = (name) => pods(namespace, `paseo.dev/reservation=${name}`).filter((pod) => !pod.metadata.deletionTimestamp);
 
   // 1. One reserved checkout, one warm pod with exact mounts.
@@ -321,16 +341,32 @@ async function scenario(id, port) {
   // no other workspace's sessions are reachable from a pod before its claim.
   const probe = kubectl("-n", namespace, "exec", replenished.metadata.name, "-c", "main", "--", "sh", "-c", `
     ls -A /var/run/paseo-sessions 2>&1
-    for path in /var/run/paseo-sessions/${sandbox} /sessions/workspaces/${sandbox} /sessions/slots/${replacement.metadata.name}; do
+    for path in /var/run/paseo-sessions/${sandbox} /sessions/workspaces/${sandbox} /sessions/slots/${replacement.metadata.name} /sessions/data; do
       [ -e "$path" ] && echo "reachable $path"
     done
+    # grep exits 1 when nothing matches; the final echo keeps the probe's exit status 0.
     grep -rls -e ${claudeSession} -e ${codexSession} / --exclude-dir=proc --exclude-dir=sys --exclude-dir=dev 2>/dev/null | sed 's/^/found /'
     echo end`);
   assert.match(probe, /Permission denied/);
   assert.doesNotMatch(probe, /^(reachable|found) /m, "the unclaimed warm pod reaches no workspace session data");
-  assert.equal(onNode(`ls -A /e2e/${namespace}/sessions/slots/${replenished.metadata.name}`).stdout, "");
+  assert.equal(onNode(`ls -A /e2e/${namespace}/sessions/data/slots/${replenished.metadata.name}`).stdout, "");
+  assert.match(onNode(`ls /e2e/${namespace}/sessions/data/bindings`).stdout, new RegExp(`^${sandbox}$`, "m"));
 
-  clearInterval(publisher);
+  // 7. Longhorn regression: the share manager resets the claim root to 0777 on every start.
+  // The controller must still start, and the same sessions must still resume.
+  onNode(`chmod 0777 /e2e/${namespace}/sessions && chown 0:0 /e2e/${namespace}/sessions`);
+  kubectl("-n", namespace, "rollout", "restart", `deployment/${service}`);
+  kubectl("-n", namespace, "rollout", "status", `deployment/${service}`, "--timeout=300s");
+  await forward(namespace, port);
+  await publish(current);
+  await eventually(`${id} launch after controller restart`, async () => (await launch(first.root)).sandbox?.ready);
+  const afterRestart = await exec(port, "ws", first.root, `cat ${claudeFile} ${codexFile}`);
+  assert.equal(afterRestart.code, 0, afterRestart.stderr);
+  assert.match(afterRestart.stdout, new RegExp(`"sessionId":"${claudeSession}"`));
+  assert.match(afterRestart.stdout, new RegExp(`"id":"${codexSession}"`));
+  assert.equal(JSON.parse(kubectl("-n", namespace, "get", "pod", sandbox, "-o", "json")).metadata.uid,
+    replacement.metadata.uid, "a controller restart keeps the workspace pod");
+
   await call(port, "DELETE", "/v1/sandboxes/ws");
   console.log(`${id}: warm claim kept UID ${warm.metadata.uid}; Claude ${claudeSession} and Codex ${codexSession} resumed in ${replacement.metadata.uid}; pool replenished with ${replenished.metadata.uid}.`);
 }

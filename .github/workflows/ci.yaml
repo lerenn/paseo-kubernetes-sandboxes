@@ -155,6 +155,7 @@ jobs:
       - uses: azure/setup-helm@v4
       - name: Warm claim, session persistence and replenishment on Kubernetes (Standard and Docker)
         run: |
+          set -o pipefail
           docker build -f controller/Dockerfile -t paseo-controller:e2e .
           kind create cluster --name e2e --image kindest/node:v1.34.0@sha256:7416a61b42b1662ca6ca89f02028ac133a309a2a30ba309614e8ec94d976dc5a \
             --kubeconfig "$RUNNER_TEMP/e2e.kubeconfig" --wait 90s
@@ -166,6 +167,7 @@ jobs:
           node .github/scripts/e2e-warm-session.mjs "$RUNNER_TEMP/e2e.kubeconfig" e2e-control-plane paseo-controller:e2e | tee "$RUNNER_TEMP/e2e.log"
           grep -q '^standard: warm claim kept UID' "$RUNNER_TEMP/e2e.log"
           grep -q '^docker: warm claim kept UID' "$RUNNER_TEMP/e2e.log"
+          grep -q '^Warm pod session persistence end-to-end checks passed.$' "$RUNNER_TEMP/e2e.log"
   version:
     runs-on: ubuntu-latest
     steps:
