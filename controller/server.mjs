@@ -1,3 +1,4 @@
+import { compatibleSandboxApi, IncompatibleSandboxApi, sandboxApi, sandboxApiHeader } from "./sandbox-api.mjs";
 import { directorySyncMode, storageMount, sessionControllerUID, sessionFinalizer, sessionMappings, sessionStorageRoot, sessionStorage, sessionWriterStopped } from "./session-storage.mjs";
 import { readFileSync } from "node:fs";
 import { createSecureServer } from "node:http2";
@@ -7,7 +8,7 @@ import { createPolicy, podProfileRevision, sandboxName } from "./policy.mjs";
 import { readTLS, reloadTLS } from "./tls.mjs";
 import { createMountSelections, MountUpdateError } from "./profile-mounts.mjs";
 import { buildPod, label, managedBy, requiredProfileMounts } from "./pod.mjs";
-import { createWarmPool, createWithSlot } from "./warm-pool.mjs";
+import { claimOrCold, createWarmPool, createWithSlot } from "./warm-pool.mjs";
 
 const config = JSON.parse(readFileSync(process.env.CONTROLLER_CONFIG, "utf8"));
 const policy = createPolicy(config);
@@ -140,7 +141,14 @@ const tlsOptions = () => ({
 });
 const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (request, response) => {
   const path = request.url;
+  // Every response, including command streams, carries this controller's sandbox API level.
+  response.setHeader(sandboxApiHeader, String(sandboxApi));
   if (request.method === "GET" && path === "/healthz") return send(response, 200, { ok: true, type: "controller" });
+  if (!compatibleSandboxApi(request.headers[sandboxApiHeader])) {
+    const error = new IncompatibleSandboxApi("Gateway", request.headers[sandboxApiHeader]);
+    console.error(error.message);
+    return send(response, 409, { error: error.message });
+  }
   const asserted = request.headers["x-paseo-backend-principal"];
   const principal = asserted === undefined
     ? policy.authenticateDirect(request.headers.authorization)
@@ -268,7 +276,7 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
       }
       if (!pod) await storage.requireUnbound(name);
       if (!pod && desiredProfile.warmPoolCount > 0) {
-        pod = await warmPool.claim(principal, body.profile, name, { root: body.root, gitDir: body.gitDir });
+        pod = await claimOrCold(warmPool, principal, body.profile, name, { root: body.root, gitDir: body.gitDir });
       }
       if (!pod) {
         try {

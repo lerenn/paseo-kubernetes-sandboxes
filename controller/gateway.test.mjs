@@ -24,7 +24,7 @@ async function listen(server) {
   return `https://127.0.0.1:${server.address().port}`;
 }
 
-async function fixture(t, { commandFixture = false, launchFailure } = {}) {
+async function fixture(t, { commandFixture = false, launchFailure, controllerApi } = {}) {
   const state = mkdtempSync(join(tmpdir(), "paseo-gateway-"));
   t.after(() => rmSync(state, { recursive: true, force: true }));
   const openssl = (...args) => execFileSync("openssl", args, { cwd: state, stdio: "ignore" });
@@ -64,6 +64,8 @@ async function fixture(t, { commandFixture = false, launchFailure } = {}) {
       assert.equal(req.headers.authorization, undefined);
       const owner = policy.authenticateGateway(req.socket, req.headers["x-paseo-backend-principal"]);
       accesses.push([name, req.method, req.url, owner]);
+      assert.equal(req.headers["x-paseo-sandbox-api"], "2");
+      if (controllerApi !== undefined) res.setHeader("x-paseo-sandbox-api", controllerApi);
       const reply = (status, data) => {
         res.writeHead(status, { "content-type": "application/json" });
         res.end(JSON.stringify(data));
@@ -143,14 +145,14 @@ async function fixture(t, { commandFixture = false, launchFailure } = {}) {
   }
   await start();
   t.after(stop);
-  function call(method, path, user, data) {
+  function call(method, path, user, data, headers = {}) {
     return new Promise((resolve, reject) => {
       const req = request(url + path, { method, ca, agent: false, headers: {
-        ...auth(token(user)), ...(data ? { "content-type": "application/json" } : {}),
+        ...auth(token(user)), ...(data ? { "content-type": "application/json" } : {}), ...headers,
       } }, async (res) => {
         const chunks = [];
         for await (const chunk of res) chunks.push(chunk);
-        resolve([res.statusCode, JSON.parse(Buffer.concat(chunks))]);
+        resolve(Object.defineProperty([res.statusCode, JSON.parse(Buffer.concat(chunks))], "headers", { value: res.headers }));
       });
       req.on("error", reject);
       req.end(data ? JSON.stringify(data) : undefined);
@@ -299,4 +301,29 @@ test("gateway scopes mount reads and edits to authorized aliases and forwards on
   assert.ok(accesses.some(([backend, method, path, owner]) =>
     backend === "safe" && method === "PUT" && path === "/v1/profiles/shared/mounts" && owner === "alice"));
   assert.ok(!readdirSync(state).some((file) => file.endsWith(".json")));
+});
+
+test("gateway and controllers refuse an unsupported sandbox API level loudly and accept older peers", { timeout: 10000 }, async (t) => {
+  const current = await fixture(t, { controllerApi: "2" });
+  const launch = { profile: "standard", root: "/workspace/example" };
+  const response = await current.call("PUT", path, "A", launch);
+  const [status] = response;
+  const { headers } = response;
+  assert.equal(status, 200);
+  assert.equal(headers["x-paseo-sandbox-api"], "2");
+  // A plugin from before the handshake sends no header; a future plugin is told what to install.
+  assert.equal((await current.call("GET", "/v1/profiles", "A"))[0], 200);
+  const [refused, refusal] = await current.call("GET", "/v1/profiles", "A", undefined, { "x-paseo-sandbox-api": "3" });
+  assert.equal(refused, 409);
+  assert.match(refusal.error, /Paseo plugin speaks sandbox API 3, but this Gateway supports 2/);
+
+  // A controller on an unsupported level fails every operation with its backend and both levels named.
+  const skewed = await fixture(t, { controllerApi: "3" });
+  for (const [method, target, data] of [["GET", "/v1/profiles"], ["PUT", path, launch]]) {
+    const [code, body] = await skewed.call(method, target, "A", data);
+    assert.equal(code, 502, method + " " + target);
+    assert.match(body.error, /controller for backend safe speaks sandbox API 3, but this Gateway supports 2\. Upgrade the Gateway and every backend/);
+  }
+  // The refused launch saved no route, so the Gateway reports no sandbox without contacting the controller.
+  assert.deepEqual(await skewed.call("GET", path, "A"), [200, { sandbox: null }]);
 });

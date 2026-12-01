@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { request as httpsRequest } from "node:https";
 import { z } from "zod";
-import { sandboxProfile } from "../shared/contracts.js";
+import { compatibleSandboxApi, sandboxApi, sandboxApiHeader, sandboxProfile, supportedSandboxApis } from "../shared/contracts.js";
 import type { Connection } from "../shared/settings.js";
 
 export class ControllerError extends Error {
@@ -43,6 +43,7 @@ export function call<T>(c: Connection, method: string, path: string, body?: unkn
         rejectUnauthorized: true,
         timeout: timeoutMs,
         headers: {
+          [sandboxApiHeader]: String(sandboxApi),
           ...(token ? { authorization: `Bearer ${token}` } : {}),
           ...(payload ? { "content-type": "application/json", "content-length": Buffer.byteLength(payload) } : {}),
         },
@@ -58,6 +59,10 @@ export function call<T>(c: Connection, method: string, path: string, body?: unkn
         });
         res.on("end", () => {
           const status = res.statusCode ?? 0;
+          if (!compatibleSandboxApi(res.headers[sandboxApiHeader])) {
+            return reject(new ControllerError(status, `The Gateway speaks sandbox API ${String(res.headers[sandboxApiHeader])}, ` +
+              `but this plugin supports ${supportedSandboxApis.join(", ")}. Install the plugin release that matches the Gateway.`));
+          }
           let parsed;
           try {
             parsed = JSON.parse(Buffer.concat(chunks).toString());

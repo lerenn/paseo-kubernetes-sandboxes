@@ -109,6 +109,7 @@ try {
   fail("the HTTPS endpoint did not verify as a Sandbox Gateway", 77);
 }
 const stream = session.request({
+  "x-paseo-sandbox-api": "2",
   ":method": "POST",
   ...(options.privileged === undefined ? {} : { "x-paseo-sandbox-privileged": options.privileged }),
   ...(options.profile ? { "x-paseo-sandbox-profile": options.profile } : {}),
