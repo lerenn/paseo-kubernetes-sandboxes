@@ -1,3 +1,4 @@
+import type { PluginHookRequests } from "@getpaseo/plugin/server";
 import { executionChoice, executionKey } from "../shared/execution.js";
 import { isConfigured, type Configuration } from "../shared/settings.js";
 import type { profiles } from "./controller.js";
@@ -9,7 +10,12 @@ export async function workspaceCreationExecution(
 ) {
   const explicit = metadata?.[executionKey];
   const raw = explicit === undefined ? config.defaultExecution : explicit;
-  if (raw === null && explicit === undefined) return;
+  if (raw === null && explicit === undefined) {
+    if (config.requireSandboxProfile) {
+      throw new Error("This host requires a sandbox profile. Select one in Execution before creating the workspace.");
+    }
+    return;
+  }
 
   const choice = executionChoice.safeParse(raw);
   if (!choice.success) throw new Error("Select a valid Execution option for this host.");
@@ -31,4 +37,15 @@ export async function workspaceCreationExecution(
     throw new Error(`${label} profile is unavailable or its privilege changed. Choose an option in Execution.`);
   }
   return choice.data;
+}
+
+export async function prepareWorkspaceCreation(
+  config: Configuration,
+  request: PluginHookRequests["workspace.create.before"],
+  discover: typeof profiles,
+) {
+  const choice = await workspaceCreationExecution(config, request.metadata, discover);
+  if (choice === undefined) return;
+  // Paseo persists this route before starting the workspace's native setup.
+  return { ...request, metadata: { ...request.metadata, [executionKey]: choice } };
 }

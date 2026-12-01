@@ -8,7 +8,7 @@ import { wrapFor, type LaunchInput } from "./server/hooks.js";
 import { executionChoice, executionKey, executionProfiles, withWorkspaceExecution } from "./shared/execution.js";
 import type { PaseoApi } from "@getpaseo/client";
 import { createWarmPoolPublisher } from "./server/warm-pool.js";
-import { workspaceCreationExecution } from "./server/workspace-creation.js";
+import { prepareWorkspaceCreation, workspaceCreationExecution } from "./server/workspace-creation.js";
 import { checkRoutingChange } from "./server/routing.js";
 
 function state(sandbox: SandboxStatus): SandboxState {
@@ -160,13 +160,8 @@ export default function contribute(server: PluginServerContext) {
   });
 
   const removers = [
-    server.addHook("workspace.create.before", async ({ request }) => {
-      // Resolve untouched drafts here so even a submit before settings load uses the host's policy.
-      const choice = await workspaceCreationExecution(await configuration(), request.metadata, profiles);
-      if (choice !== undefined && request.metadata?.[executionKey] === undefined) {
-        return { ...request, metadata: { ...request.metadata, [executionKey]: choice } };
-      }
-    }),
+    server.addHook("workspace.create.before", async ({ request }) =>
+      prepareWorkspaceCreation(await configuration(), request, profiles)),
     server.addHook("agent.open.before", async ({ request }, { paseo }) => {
       const wrap = await launch({
         workspaceId: request.workspaceId,

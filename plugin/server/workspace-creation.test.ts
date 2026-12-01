@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { executionKey, withWorkspaceExecution } from "../shared/execution.js";
 import { settingsSchema } from "../shared/settings.js";
-import { workspaceCreationExecution } from "./workspace-creation.js";
+import { prepareWorkspaceCreation, workspaceCreationExecution } from "./workspace-creation.js";
 
 const preferred = { connectionId: "gateway", profile: "standard", privileged: false };
 const alternate = { connectionId: "gateway", profile: "alternate", privileged: false };
@@ -47,4 +47,18 @@ test("current host policy rejects Local even when the preference was previously 
   assert.equal(await workspaceCreationExecution(local, undefined, profiles), "local");
   await assert.rejects(workspaceCreationExecution({ ...local, requireSandboxProfile: true }, {}, profiles), /requires a sandbox profile/);
   await assert.rejects(workspaceCreationExecution({ ...config, requireSandboxProfile: true }, { [executionKey]: "local" }, profiles), /requires a sandbox profile/);
+});
+
+test("native setup receives the chosen workspace metadata and original source", async () => {
+  const request = {
+    workspaceId: "workspace",
+    source: { kind: "directory" as const, path: "/workspace" },
+    metadata: { extra: "kept" },
+  };
+  const selected = await prepareWorkspaceCreation(config, request, profiles);
+  assert.deepEqual(selected, { ...request, metadata: { extra: "kept", [executionKey]: preferred } });
+  assert.equal(selected?.source, request.source);
+  await assert.rejects(prepareWorkspaceCreation(
+    { ...config, defaultExecution: null, requireSandboxProfile: true }, request, profiles,
+  ), /Select one in Execution before creating the workspace/);
 });
