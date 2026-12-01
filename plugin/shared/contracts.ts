@@ -92,6 +92,7 @@ export const profileMounts = z.object({
     container: z.string(),
     access: mountAccess,
     mapping: z.boolean().optional(),
+    link: z.boolean().optional(),
   })),
   optional: z.array(z.object({
     id: profileId,

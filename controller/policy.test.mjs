@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createPolicy, sandboxName, volumeSubPath } from "./policy.mjs";
+import { requiredProfileMounts } from "./pod.mjs";
 
 const profile = { image: "sandbox:test", worktree: { claimName: "shared", basePath: "/worktrees", subPath: "paseo" } };
 const unsetResources = (kind, name) => ({ kind, name, requests: {}, limits: {} });
@@ -119,4 +120,50 @@ test("shared home requires explicit, isolated per-profile mounts", () => {
   assert.throws(() => policyFor({
     ...optedIn, sharedHome: { ...sharedHome, mounts: [mount, { ...mount, mountPath: "/home/paseo/alias", access: "rw" }] },
   }), /sources must be disjoint/);
+});
+
+test("session storage claims and effective session paths stay private to the controller and main container", () => {
+  const sessionPersistence = {
+    claimName: "agent-sessions",
+    gid: 1000,
+    harnesses: { claude: { configDir: "/home/paseo/.claude" }, codex: { configDir: "/home/paseo/.codex" } },
+  };
+  const enabled = {
+    ...profile,
+    sessionPersistence,
+    container: { securityContext: { runAsUser: 1000, runAsGroup: 1000 } },
+  };
+  const policyFor = (spec, restricted = profile) =>
+    createPolicy({ ...config, profiles: { default: spec, restricted } });
+  assert.equal(policyFor(enabled).profileFor("daemon", "default"), enabled);
+  assert.throws(() => policyFor(enabled, { ...profile, worktree: {
+    ...profile.worktree, claimName: sessionPersistence.claimName,
+  } }), /cannot also be used for other sandbox mounts/);
+  assert.throws(() => policyFor({
+    ...enabled,
+    container: {
+      ...enabled.container,
+      volumeMounts: [{ name: "shared", mountPath: "/home/paseo/.codex/sessions" }],
+    },
+  }), /disjoint session directories/);
+  assert.throws(() => policyFor({
+    ...enabled, sessionPersistence: { ...sessionPersistence, harnesses: { unknown: { configDir: "/config" } } },
+  }), /supported harnesses/);
+  assert.throws(() => policyFor({
+    ...enabled, podSpec: { securityContext: { fsGroup: 1000 } },
+  }), /without fsGroup/);
+  assert.throws(() => policyFor(enabled, {
+    ...enabled, container: { securityContext: { runAsUser: 1001, runAsGroup: 1000 } },
+  }), /same UID/);
+  assert.throws(() => policyFor({
+    ...enabled, optionalMounts: { data: { claimName: sessionPersistence.claimName, subPath: "data", mountPath: "/home/paseo/mounts/data" } },
+  }), /dedicated PVCs/);
+  const rows = requiredProfileMounts(enabled);
+  assert.deepEqual(rows.filter(({ source }) => /[Ss]ession/.test(source)).map(({ label, source, destination, container }) =>
+    [label, source, destination, container]), [
+    ["Session storage", "PVC agent-sessions:/slots/<pod>", "/var/run/paseo-sessions", "main"],
+    ["Claude projects", "Session storage:/<workspace>/claude/projects", "/home/paseo/.claude/projects", "main"],
+    ["Codex sessions", "Session storage:/<workspace>/codex/sessions", "/home/paseo/.codex/sessions", "main"],
+    ["Codex archived sessions", "Session storage:/<workspace>/codex/archived_sessions", "/home/paseo/.codex/archived_sessions", "main"],
+  ]);
 });

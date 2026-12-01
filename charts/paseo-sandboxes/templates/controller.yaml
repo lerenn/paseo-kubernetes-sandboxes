@@ -58,6 +58,7 @@ spec:
 {{- $workspaceProfiles := include "sandbox.workspaceProfiles" . | fromJson }}
 {{- $mountSelections := false }}
 {{- $mountsName := printf "%s-mounts" ($name | trunc 56 | trimSuffix "-") }}
+{{- $sessions := (first (values $workspaceProfiles)).sessionPersistence }}
 {{- range $profile := $workspaceProfiles }}
 {{- if $profile.optionalMounts }}
 {{- $mountSelections = true }}
@@ -166,6 +167,10 @@ spec:
             {{- end }}
             - name: CONTROLLER_SERVICE
               value: {{ $name | quote }}
+            {{- if (default dict (default dict .Values.controller).sessionStorage).nfsSyncExport }}
+            - name: SESSION_STORAGE_NFS_SYNC_EXPORT
+              value: "true"
+            {{- end }}
             - name: GATEWAY_CLIENT_CA_FILE
               value: /gateway-trust/ca.crt
             - name: SANDBOX_NAMESPACE
@@ -180,7 +185,8 @@ spec:
               port: https
           securityContext:
             runAsNonRoot: true
-            runAsUser: 1000
+            runAsUser: 10001
+            runAsGroup: {{ int $sessions.gid }}
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities:
@@ -201,7 +207,12 @@ spec:
               readOnly: true
             - name: tmp
               mountPath: /tmp
+            - name: session-storage
+              mountPath: /sessions
       volumes:
+        - name: session-storage
+          persistentVolumeClaim:
+            claimName: {{ $sessions.claimName | quote }}
         - name: config
           configMap:
             name: {{ $name }}

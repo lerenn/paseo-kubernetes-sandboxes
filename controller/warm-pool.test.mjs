@@ -32,6 +32,7 @@ test("claims the same Ready UID once, replenishes, and retains assignments acros
       }
     },
     async createPod(pod) {
+      assert.ok(slots.has(pod.metadata.name), "the session slot exists before the pod");
       pod.metadata.uid = pod.metadata.name + "-uid";
       pod.metadata.resourceVersion = String(++version);
       pod.status = { phase: "Pending" };
@@ -54,8 +55,10 @@ test("claims the same Ready UID once, replenishes, and retains assignments acros
   };
   const ready = (pod) => { pod.status = { phase: "Running", conditions: [{ type: "Ready", status: "True" }] }; };
   let optional = [];
+  const slots = new Set();
+  const storage = { async prepareSlot(name) { slots.add(name); }, created() {}, async retire() {} };
   const create = () => createWarmPool({
-    kube, owner, selector: "instance", owns: () => true,
+    kube, owner, storage, selector: "instance", owns: () => true,
     effectiveMounts: (principal, name) => principal === "daemon" && name === "standard" ? optional : [],
   });
   let pool = create();

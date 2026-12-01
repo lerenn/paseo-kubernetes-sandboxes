@@ -1,3 +1,4 @@
+import { sessionCommand } from "./session-storage.mjs";
 import { randomBytes } from "node:crypto";
 import { posix } from "node:path";
 import WebSocket from "ws";
@@ -121,7 +122,7 @@ function exitCode(payload) {
 
 // Serves one exec request: the client's frames drive a pod process; its output goes back as frames.
 // `open` is injectable (tests); `track(+1|-1)` reports activity to the idle sweeper.
-export function serveExec(request, response, { root, namespace, pod, open, track = () => {}, keepEnvironment = [] }) {
+export function serveExec(request, response, { root, namespace, pod, open, track = () => {}, keepEnvironment = [], sessions }) {
   const id = randomBytes(8).toString("hex");
   let conn = null;
   let remote = null;
@@ -184,6 +185,7 @@ export function serveExec(request, response, { root, namespace, pod, open, track
     try { spec = parseStart(payload, root); } catch (error) { return reply(400, error.message); }
     clearTimeout(startTimer);
     for (const name of keepEnvironment) delete spec.env[name];
+    if (sessions) spec.command = sessionCommand(sessions, spec.command);
     remote = remoteCommand(id, spec);
     track(1);
     started = true;

@@ -1,3 +1,4 @@
+import { directorySyncMode, storageMount, sessionControllerUID, sessionFinalizer, sessionMappings, sessionStorageRoot, sessionStorage, sessionWriterStopped } from "./session-storage.mjs";
 import { readFileSync } from "node:fs";
 import { createSecureServer } from "node:http2";
 import { kubeOpener, serveExec } from "./exec.mjs";
@@ -6,7 +7,7 @@ import { absolutePath, createPolicy, pathsOverlap, podProfileRevision, sandboxNa
 import { readTLS, reloadTLS } from "./tls.mjs";
 import { createMountSelections, MountUpdateError } from "./profile-mounts.mjs";
 import { buildPod, label, managedBy, requiredProfileMounts } from "./pod.mjs";
-import { createWarmPool, ProjectAccessError } from "./warm-pool.mjs";
+import { createWarmPool, createWithSlot, ProjectAccessError } from "./warm-pool.mjs";
 
 const config = JSON.parse(readFileSync(process.env.CONTROLLER_CONFIG, "utf8"));
 const policy = createPolicy(config);
@@ -54,7 +55,24 @@ const mounts = await createMountSelections({
     mountRecord = await kube.saveConfigMapData(mountRecord, { "selections.json": JSON.stringify(next) });
   },
 });
-const warmPool = createWarmPool({ kube, owner, selector, owns, effectiveMounts: mounts.effective });
+const persistenceProfiles = Object.values(config.profiles).map(({ sessionPersistence }) => sessionPersistence);
+if (persistenceProfiles.some((profile) => !profile?.harnesses.claude || !profile.harnesses.codex)) {
+  throw new Error("Every backend profile requires durable Claude and Codex session storage. Upgrade the backend configuration.");
+}
+const [{ claimName, gid }] = persistenceProfiles;
+if (persistenceProfiles.some((profile) => profile.claimName !== claimName || profile.gid !== gid)) {
+  throw new Error("Profiles on the same controller must share session storage and GID.");
+}
+const storageMountInfo = storageMount(readFileSync("/proc/self/mountinfo", "utf8"), sessionStorageRoot);
+if (!storageMountInfo) {
+  throw new Error("Mount the durable session PVC at " + sessionStorageRoot + " before starting the controller.");
+}
+const directorySync = directorySyncMode(storageMountInfo, {
+  nfsSyncExport: process.env.SESSION_STORAGE_NFS_SYNC_EXPORT === "true",
+});
+console.log("Session storage", storageMountInfo.fsType, "uses directory sync mode", directorySync + ".");
+const storage = await sessionStorage(sessionStorageRoot, { uid: sessionControllerUID, gid, directorySync });
+const warmPool = createWarmPool({ kube, owner, selector, owns, storage, effectiveMounts: mounts.effective });
 const hasWarmPools = Object.values(config.profiles).some((profile) => profile.trustedSharedProjects && profile.warmPoolCount);
 
 // Activity of each sandbox, in memory: a sandbox with no running command for its profile's idle time is deleted.
@@ -192,10 +210,10 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
         body = await readBody(request);
         const profile = policy.profileFor(principal, body.profile);
         if (!profile) return send(response, 403, { error: "Profile is unavailable for this credential." });
-        desiredProfile = profile;
         if (body.privileged !== undefined && body.privileged !== Boolean(profile.docker?.enabled)) {
           return send(response, 409, { error: "Sandbox profile privilege changed. Select the profile again in Paseo." });
         }
+        desiredProfile = profile;
         usesPool = Boolean(profile.trustedSharedProjects && profile.warmPoolCount);
         if (usesPool && (!absolutePath(body.root) || (body.gitDir !== undefined &&
             (!absolutePath(body.gitDir) || !body.gitDir.endsWith("/.git") || pathsOverlap(body.root, body.gitDir))))) {
@@ -236,11 +254,14 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
           return send(response, 409, { error: "Profile settings changed. Stop the sandbox and launch again." });
         }
         if (response.destroyed) return;
+        const mappings = sessionMappings(profile.sessionPersistence);
+        await storage.activate(pod.metadata.name, name, mappings);
         touch(name, 1);
         response.once("close", () => touch(name, -1));
         return serveExec(request, response, {
           root: pod.metadata.annotations["paseo.dev/worktree"], namespace, pod: pod.metadata.name, open: openExec,
           keepEnvironment: profile.docker?.enabled ? ["DOCKER_HOST", "DOCKER_CONTEXT"] : [],
+          sessions: { mappings, workspace: name },
         });
       }
       if (request.method === "GET") return send(response, 200, { sandbox: status(pod) });
@@ -248,6 +269,7 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
         if (pod) await kube.deletePod(pod);
         return send(response, 202, { sandbox: null });
       }
+      if (!pod) await storage.requireUnbound(name);
       if (!pod && usesPool) {
         const profileName = desired.metadata.annotations["paseo.dev/profile"];
         pod = await warmPool.claim(principal, profileName, name, desired, poolRevision);
@@ -256,7 +278,7 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
       if (!pod) {
         try {
           const optional = mounts.effective(principal, body.profile);
-          pod = await kube.createPod(optional.length
+          pod = await createWithSlot(kube, storage, optional.length
             ? buildPod(name, principal, body.profile, desiredProfile, body, owner, undefined, optional)
             : desired);
         } catch (error) {
@@ -267,6 +289,9 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
       }
       if (Object.entries(desired.metadata.annotations).some(([key, value]) => pod.metadata.annotations?.[key] !== value) || !owns(pod, principal)) {
         return send(response, 409, { error: "Remove the existing sandbox before changing its profile or workspace paths." });
+      }
+      if (!pod.metadata.deletionTimestamp) {
+        await storage.activate(pod.metadata.name, name, sessionMappings(desiredProfile.sessionPersistence));
       }
       touch(name);
       return send(response, 200, { sandbox: status(pod) });
@@ -299,3 +324,53 @@ async function schedulePools() {
   setTimeout(schedulePools, hasWarmPools ? 1000 : 60_000).unref();
 }
 void schedulePools();
+
+function canRetireStorage(pod) {
+  return pod.metadata.deletionTimestamp && pod.metadata.finalizers?.includes(sessionFinalizer) &&
+    ((pod.metadata.labels[label.pool] && !pod.metadata.labels[label.assignment]) || sessionWriterStopped(pod));
+}
+
+// The workspace whose session state a pod's slot holds: the claimed workspace of a
+// warm pod, the pod itself for a cold pod, and none for an unclaimed warm pod.
+function slotWorkspace(pod) {
+  const labels = pod.metadata.labels ?? {};
+  return labels[label.assignment] ?? (labels[label.pool] ? undefined : pod.metadata.name);
+}
+
+async function scheduleSessionRetirement() {
+  try {
+    const live = new Set();
+    for await (const candidate of kube.listPods(selector)) {
+      live.add(candidate.metadata.name);
+      if (!canRetireStorage(candidate)) continue;
+      const workspace = slotWorkspace(candidate);
+      try {
+        await withSandbox(workspace ?? candidate.metadata.name, async () => {
+          const pod = await kube.getPod(candidate.metadata.name);
+          if (!pod || pod.metadata.uid !== candidate.metadata.uid ||
+              !owns(pod, pod.metadata.labels?.[label.principal]) ||
+              !canRetireStorage(pod)) return;
+          await storage.retire(pod.metadata.name, slotWorkspace(pod));
+          await kube.removeFinalizer(pod, sessionFinalizer);
+        });
+      } catch (error) {
+        console.error("Could not retire sandbox session storage:", candidate.metadata.name, error.message);
+      }
+    }
+    // Only unbound slots can be reclaimed from API absence alone.
+    for (const podName of await storage.unboundOrphans(live)) {
+      try {
+        await withSandbox(podName, async () => {
+          if (await kube.getPod(podName) || storage.isCreating(podName)) return;
+          await storage.retire(podName);
+        });
+      } catch (error) {
+        console.error("Could not release orphaned session storage:", podName, error.message);
+      }
+    }
+  } catch (error) {
+    console.error("Session storage retirement failed.", error.message);
+  }
+  setTimeout(scheduleSessionRetirement, 1000).unref();
+}
+void scheduleSessionRetirement();

@@ -26,6 +26,8 @@
 {{- $tls := include "sandbox.backendTLSNames" $ | fromJson }}
 {{- $controllerImage := include "sandbox.image" $ }}
 {{- $relay := $profile.mcpRelay }}
+{{- $sessions := $profile.sessionPersistence }}
+{{- $sandboxSecurity := mergeOverwrite (deepCopy (default dict (default dict $profile.podSpec).securityContext)) (default dict (default dict $profile.container).securityContext) }}
 {{- $relayShape := $.Files.Get "files/mcp-relay.json" | fromJson }}
 {{- range list $controllerImage $profile.image $profile.docker.image }}
 {{- if not (regexMatch "^[^@[:space:]]+@sha256:[a-f0-9]{64}$" .) }}
@@ -167,22 +169,28 @@ spec:
               (e.name == 'SANDBOX_NAMESPACE' && has(e.valueFrom) && has(e.valueFrom.fieldRef) &&
                 e.valueFrom.fieldRef.fieldPath == 'metadata.namespace')) &&
             has(c.securityContext) &&
+            has(c.securityContext.runAsUser) && c.securityContext.runAsUser == 10001 &&
+            has(c.securityContext.runAsGroup) && c.securityContext.runAsGroup == {{ int $sessions.gid }} &&
             (!has(c.securityContext.privileged) || !c.securityContext.privileged) &&
             has(c.securityContext.allowPrivilegeEscalation) && !c.securityContext.allowPrivilegeEscalation &&
             has(c.securityContext.capabilities) && c.securityContext.capabilities.drop == ['ALL'] &&
             (!has(c.securityContext.capabilities.add) || size(c.securityContext.capabilities.add) == 0) &&
             has(c.securityContext.seccompProfile) && c.securityContext.seccompProfile.type == 'RuntimeDefault' &&
-            has(c.volumeMounts) && size(c.volumeMounts) == 5 &&
+            has(c.volumeMounts) && size(c.volumeMounts) == 6 &&
             c.volumeMounts.all(m, !has(m.subPathExpr) && !has(m.subPath) &&
               (!has(m.mountPropagation) || m.mountPropagation == 'None') &&
-              ((m.name == 'config' && m.mountPath == '/config' && m.readOnly) ||
+              ((m.name == 'session-storage' && m.mountPath == '/sessions' && (!has(m.readOnly) || !m.readOnly)) ||
+               (m.name == 'config' && m.mountPath == '/config' && m.readOnly) ||
                (m.name == 'tls' && m.mountPath == '/tls' && m.readOnly) ||
                (m.name == 'gateway-trust' && m.mountPath == '/gateway-trust' && m.readOnly) ||
                (m.name == 'tmp' && m.mountPath == '/tmp') ||
                (m.name.startsWith('kube-api-access-') &&
                  m.mountPath == '/var/run/secrets/kubernetes.io/serviceaccount' && m.readOnly)))) &&
-          has(variables.pod.volumes) && size(variables.pod.volumes) == 5 &&
+          has(variables.pod.volumes) && size(variables.pod.volumes) == 6 &&
           variables.pod.volumes.all(v,
+            (v.name == 'session-storage' && has(v.persistentVolumeClaim) &&
+              v.persistentVolumeClaim.claimName == {{ $sessions.claimName | toJson }} &&
+              (!has(v.persistentVolumeClaim.readOnly) || !v.persistentVolumeClaim.readOnly)) ||
             (v.name == 'config' && has(v.configMap) && v.configMap.name == variables.controller && !has(v.configMap.items)) ||
             (v.name == 'tls' && has(v.secret) && v.secret.secretName == {{ $tls.serving | toJson }} && !has(v.secret.items)) ||
             (v.name == 'gateway-trust' && has(v.secret) && v.secret.secretName == {{ $tls.ca | toJson }} &&
@@ -206,10 +214,12 @@ spec:
           has(variables.pod.automountServiceAccountToken) && !variables.pod.automountServiceAccountToken &&
           variables.pod.serviceAccountName == 'default' &&
           variables.pod.restartPolicy == 'Never' &&
+          has(object.metadata.finalizers) && object.metadata.finalizers == ['paseo.dev/session-writer'] &&
+          (!has(variables.pod.securityContext) || !has(variables.pod.securityContext.fsGroup)) &&
           variables.workspaceMount &&
           (variables.repositoryPath == '' || variables.repositoryMount) &&
           size(variables.pod.volumes) == (variables.repositoryPath == '' ? 3 : 4) +
-            (size(variables.sharedHomeMounts) == 0 ? 0 : 1){{ if $relay }} + 1{{ end }} &&
+            (size(variables.sharedHomeMounts) == 0 ? 0 : 1){{ if $relay }} + 1{{ end }} + 1 &&
           variables.pod.volumes.all(v,
             {{- if $relay }}
             (v.name == {{ $relayShape.name | toJson }} && has(v.secret) &&
@@ -218,6 +228,9 @@ spec:
               v.secret.items[0].key == 'ca.crt' && v.secret.items[0].path == 'ca.crt' &&
               (!has(v.secret.optional) || !v.secret.optional)) ||
             {{- end }}
+            (v.name == 'session-storage' && has(v.persistentVolumeClaim) &&
+              v.persistentVolumeClaim.claimName == {{ $sessions.claimName | toJson }} &&
+              (!has(v.persistentVolumeClaim.readOnly) || !v.persistentVolumeClaim.readOnly)) ||
             (v.name == 'worktree' && has(v.persistentVolumeClaim) && v.persistentVolumeClaim.claimName == {{ $worktree.claimName | toJson }}) ||
             (v.name == 'repository' && variables.repositoryMount && has(v.persistentVolumeClaim) && v.persistentVolumeClaim.claimName == {{ default "" $repository.claimName | toJson }}) ||
             (v.name == 'shared-home' && size(variables.sharedHomeMounts) > 0 &&
@@ -268,7 +281,15 @@ spec:
               has(c.securityContext.capabilities) && c.securityContext.capabilities.drop == ['ALL'] &&
               (!has(c.securityContext.capabilities.add) || size(c.securityContext.capabilities.add) == 0) &&
               has(c.securityContext.seccompProfile) && c.securityContext.seccompProfile.type == 'RuntimeDefault' &&
-              size(c.volumeMounts) == (variables.repositoryPath == '' ? 2 : 3) + size(variables.sharedHomeMounts) &&
+              (has(c.securityContext.runAsUser) ? c.securityContext.runAsUser :
+                (has(variables.pod.securityContext) && has(variables.pod.securityContext.runAsUser) ? variables.pod.securityContext.runAsUser : 0)) == {{ int $sandboxSecurity.runAsUser }} &&
+              (has(c.securityContext.runAsGroup) ? c.securityContext.runAsGroup :
+                (has(variables.pod.securityContext) && has(variables.pod.securityContext.runAsGroup) ? variables.pod.securityContext.runAsGroup : 0)) == {{ int $sessions.gid }} &&
+              size(c.volumeMounts) == (variables.repositoryPath == '' ? 2 : 3) + size(variables.sharedHomeMounts) + 1 &&
+              c.volumeMounts.exists(m, m.name == 'session-storage' &&
+                m.mountPath == '/var/run/paseo-sessions' &&
+                has(m.subPath) && m.subPath == 'slots/' + object.metadata.name &&
+                (!has(m.readOnly) || !m.readOnly)) &&
               c.volumeMounts.filter(m, m.name == 'shared-home').size() == size(variables.sharedHomeMounts) &&
               c.volumeMounts.all(m, m.name != 'shared-home' ||
                 (m.mountPath in variables.sharedHomeMounts && has(m.subPath) &&

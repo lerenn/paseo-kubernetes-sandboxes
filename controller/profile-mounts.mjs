@@ -1,4 +1,5 @@
 import { absolutePath, pathsOverlap, profileRevision } from "./policy.mjs";
+import { sessionMappings, sessionMount } from "./session-storage.mjs";
 
 const id = /^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$/;
 const optionalRoot = "/home/paseo/mounts";
@@ -24,12 +25,15 @@ export function validateOptionalMounts(profile) {
   const claims = [
     ...mappings.map(({ claimName }) => claimName),
     profile.sharedHome?.claimName,
+    profile.sessionPersistence?.claimName,
     ...(profile.podSpec?.volumes ?? []).map((volume) => volume.persistentVolumeClaim?.claimName),
   ];
   const reserved = [
     ...mappings.map(({ basePath }) => basePath),
     ...(profile.sharedHome?.mounts ?? []).map(({ mountPath }) => mountPath),
     ...(profile.container?.volumeMounts ?? []).map(({ mountPath }) => mountPath),
+    ...(profile.sessionPersistence ? [sessionMount, ...sessionMappings(profile.sessionPersistence)
+      .map(({ configDir, directory }) => configDir + "/" + directory)] : []),
   ];
   const seen = [];
   for (const [name, mount] of Object.entries(options)) {

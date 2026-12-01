@@ -84,7 +84,7 @@ jobs:
           fi
           yq eval '.controller as $controller | .profiles.standard = ($controller.profile | del(.id)) |
             .profiles.standard.image = $controller.image |
-            .principals = $controller.principals | del(.controller) |
+            .principals = $controller.principals | .controller = {"sessionStorage": $controller.sessionStorage} |
             .tlsSecretName = "legacy-serving" | .resources.requests.cpu = "123m"' \
             "$RUNNER_TEMP/standard-values.yaml" > "$RUNNER_TEMP/legacy-values.yaml"
           helm template standard "$chart" -n standard -f "$RUNNER_TEMP/legacy-values.yaml" > "$RUNNER_TEMP/legacy-render.yaml"

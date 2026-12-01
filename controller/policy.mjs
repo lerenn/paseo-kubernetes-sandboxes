@@ -1,4 +1,5 @@
 import { validateOptionalMounts } from "./profile-mounts.mjs";
+import { knownSessionHarness, sessionControllerUID, sessionMappings, sessionMount, sessionVolume } from "./session-storage.mjs";
 import { parseUpstream, relayShape } from "./mcp-relay.mjs";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { posix } from "node:path";
@@ -142,6 +143,34 @@ function validateProfile(name, profile) {
   if (profile.repository) validateVolume(profile.repository);
   if (profile.sharedHome !== undefined) validateSharedHome(profile);
   validateOptionalMounts(profile);
+  if (profile.sessionPersistence !== undefined) {
+    const { claimName, gid, harnesses } = profile.sessionPersistence ?? {};
+    if (!harnesses || typeof harnesses !== "object" || Array.isArray(harnesses) ||
+        !Object.keys(harnesses).length || Object.entries(harnesses).some(([harness, mapping]) =>
+          !knownSessionHarness(harness) || !absolutePath(mapping?.configDir) || Object.keys(mapping).length !== 1)) {
+      throw new Error("Session persistence requires supported harnesses with absolute config directories.");
+    }
+    const security = profile.container?.securityContext;
+    const uid = security?.runAsUser ?? pod?.securityContext?.runAsUser;
+    const group = security?.runAsGroup ?? pod?.securityContext?.runAsGroup;
+    const statePaths = sessionMappings({ harnesses }).map(({ configDir, directory }) => configDir + "/" + directory);
+    const targets = [sessionMount, ...statePaths];
+    if (typeof claimName !== "string" || !identifier.test(claimName) ||
+        targets.some((path, i) => targets.slice(0, i).some((other) => pathsOverlap(path, other))) ||
+        !Number.isInteger(gid) || gid < 1 || gid > 2147483647 ||
+        !Number.isInteger(uid) || uid < 1 || uid === sessionControllerUID || gid !== group ||
+        pod?.securityContext?.fsGroup !== undefined || pod?.shareProcessNamespace ||
+        [profile.worktree, profile.repository, ...profile.trustedSharedProjects?.projects ?? [],
+          profile.sharedHome].some((mapping) => mapping && (mapping.claimName === claimName ||
+            (mapping.basePath && targets.some((path) => pathsOverlap(mapping.basePath, path))))) ||
+        [...profile.container?.volumeMounts ?? [], ...profile.sharedHome?.mounts ?? []].some(({ mountPath }) =>
+          targets.some((path) => pathsOverlap(mountPath, path))) ||
+        pod?.volumes?.some((volume) => volume.name === sessionVolume || volume.persistentVolumeClaim?.claimName === claimName) ||
+        [profile.container, ...profile.sidecars ?? [], ...pod?.initContainers ?? []].some((container) =>
+          [...container?.volumeMounts ?? [], ...container?.volumeDevices ?? []].some(({ name }) => name === sessionVolume))) {
+      throw new Error("Session persistence requires a dedicated PVC, disjoint session directories, and explicit non-root sandbox UID and matching GID without fsGroup.");
+    }
+  }
 }
 
 function containerResources(kind, name, resources) {
@@ -186,6 +215,20 @@ export function createPolicy(config) {
   const profiles = new Map(Object.entries(config.profiles ?? {}));
   for (const [name, profile] of profiles) validateProfile(name, profile);
   if (!profiles.size) throw new Error("Configure at least one shared-worktree profile.");
+  const sessionClaims = new Set([...profiles.values()].flatMap(({ sessionPersistence }) =>
+    sessionPersistence ? [sessionPersistence.claimName] : []));
+  for (const profile of profiles.values()) {
+    const otherClaims = [profile.worktree, profile.repository, profile.sharedHome,
+      ...profile.trustedSharedProjects?.projects ?? [], ...Object.values(profile.optionalMounts ?? {}),
+      ...profile.podSpec?.volumes?.map(({ persistentVolumeClaim }) => persistentVolumeClaim) ?? []];
+    if (otherClaims.some((mapping) => mapping && sessionClaims.has(mapping.claimName))) {
+      throw new Error("A session PVC cannot also be used for other sandbox mounts.");
+    }
+  }
+  // A workspace can move between profiles, so its harness files must stay writable by one UID.
+  const sessionUIDs = new Set([...profiles.values()].flatMap((profile) => profile.sessionPersistence
+    ? [profile.container?.securityContext?.runAsUser ?? profile.podSpec?.securityContext?.runAsUser] : []));
+  if (sessionUIDs.size > 1) throw new Error("Profiles that share session storage must run the sandbox as the same UID.");
 
   const principals = new Map();
   const tokens = new Set();

@@ -60,7 +60,7 @@ select_values() {
         ($backend | pick(["imageRepository", "imagePullSecrets", "internalTLS", "namespace", "persistentVolumeClaims"])) +
         ($backend | pick(["deploymentImage"]) | with_entries(.key = "image")) +
         {"controller": ($backend | pick(["image", "profile", "principals", "resources", "tlsSecretName",
-          "gatewayClientCASecretName", "allowDirectMigration", "retainLegacyServingTLS", "mcpRelay"]))}
+          "gatewayClientCASecretName", "allowDirectMigration", "retainLegacyServingTLS", "mcpRelay", "sessionStorage"]))}
       )
     ) | .installation.role = strenv(PASEO_HELM_ROLE)
   ' -- "$values" || {

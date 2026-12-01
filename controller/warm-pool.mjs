@@ -6,12 +6,29 @@ import { trustedProjectMounts } from "./project-mounts.mjs";
 
 export class ProjectAccessError extends Error {}
 
+// Create a pod with its pod-private session slot. A rejected create leaves no pod
+// that could write to the slot, so the empty slot is released.
+export async function createWithSlot(kube, storage, pod) {
+  const { name } = pod.metadata;
+  try {
+    await storage.prepareSlot(name);
+    return await kube.createPod(pod);
+  } catch (error) {
+    if (error instanceof KubernetesError && [400, 403, 422].includes(error.status)) {
+      await storage.retire(name);
+    }
+    throw error;
+  } finally {
+    storage.created(name);
+  }
+}
+
 export function podReady(pod) {
   return !pod.metadata.deletionTimestamp &&
     pod.status?.conditions?.some(({ type, status }) => type === "Ready" && status === "True");
 }
 
-export function createWarmPool({ kube, owner, selector, owns, effectiveMounts = () => [] }) {
+export function createWarmPool({ kube, owner, selector, owns, storage, effectiveMounts = () => [] }) {
   const inventory = new Map();
   const startupGrace = Date.now() + 30_000;
   const operations = new Map();
@@ -74,7 +91,7 @@ export function createWarmPool({ kube, owner, selector, owns, effectiveMounts = 
       const pod = buildPod(name, principal, profileName, profile, { root: "/" }, owner, current.mounts, optional);
       pod.metadata.labels[label.pool] = profileName;
       pod.metadata.annotations["paseo.dev/pool-revision"] = revision;
-      await kube.createPod(pod);
+      await createWithSlot(kube, storage, pod);
     }
   }
 

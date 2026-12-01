@@ -75,8 +75,11 @@ function MountDetails({ theme, revision, target }: {
       destination: mount.mapping ? `Base: ${mount.destination}` : mount.destination,
       access: accessLabel(mount.access),
       container: mount.container,
-      requirement: "Required",
-      actions: null,
+      requirement: mount.link ? "Required · Linked" : "Required",
+      actions: (
+        <Button theme={theme} label="Locked" icon="Lock" disabled
+          accessibilityLabel={`Mount ${mount.label} is required and locked`} onPress={() => {}} />
+      ),
     })) ?? []),
     ...(mounts?.optional.map((mount) => ({
       key: `optional:${mount.id}`,

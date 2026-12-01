@@ -108,6 +108,13 @@ export function kubeClient({ namespace, connection }) {
     claimPod: (pod, labels, annotations) => call("PATCH", podPath(pod.metadata.name), {
       metadata: { resourceVersion: pod.metadata.resourceVersion, uid: pod.metadata.uid, labels, annotations },
     }, "application/merge-patch+json"),
+    removeFinalizer: (pod, finalizer) => call("PATCH", podPath(pod.metadata.name), {
+      metadata: {
+        resourceVersion: pod.metadata.resourceVersion,
+        uid: pod.metadata.uid,
+        finalizers: pod.metadata.finalizers.filter((value) => value !== finalizer),
+      },
+    }, "application/merge-patch+json").catch(ignoreNotFound),
     deletePod: (pod, compareVersion = false) => call("DELETE", podPath(pod.metadata.name), {
       apiVersion: "v1",
       kind: "DeleteOptions",
