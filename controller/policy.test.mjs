@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createPolicy, sandboxName, volumeSubPath } from "./policy.mjs";
-import { requiredProfileMounts } from "./pod.mjs";
+import { buildPod, requiredProfileMounts } from "./pod.mjs";
 
 const profile = { image: "sandbox:test", worktree: { claimName: "shared", basePath: "/worktrees", subPath: "paseo" } };
 const unsetResources = (kind, name) => ({ kind, name, requests: {}, limits: {} });
@@ -155,13 +155,16 @@ test("session storage claims and effective session paths stay private to the con
   assert.throws(() => policyFor(enabled, {
     ...enabled, container: { securityContext: { runAsUser: 1001, runAsGroup: 1000 } },
   }), /same UID/);
+  const slotPod = buildPod("sbx-" + "a".repeat(32), "daemon", "default", enabled, { root: "/worktrees/one" }, { name: "backend" });
+  assert.equal(slotPod.spec.containers[0].volumeMounts.find(({ name }) => name === "session-storage").subPath,
+    "data/slots/sbx-" + "a".repeat(32));
   assert.throws(() => policyFor({
     ...enabled, optionalMounts: { data: { claimName: sessionPersistence.claimName, subPath: "data", mountPath: "/home/paseo/mounts/data" } },
   }), /dedicated PVCs/);
   const rows = requiredProfileMounts(enabled);
   assert.deepEqual(rows.filter(({ source }) => /[Ss]ession/.test(source)).map(({ label, source, destination, container }) =>
     [label, source, destination, container]), [
-    ["Session storage", "PVC agent-sessions:/slots/<pod>", "/var/run/paseo-sessions", "main"],
+    ["Session storage", "PVC agent-sessions:/data/slots/<pod>", "/var/run/paseo-sessions", "main"],
     ["Claude projects", "Session storage:/<workspace>/claude/projects", "/home/paseo/.claude/projects", "main"],
     ["Codex sessions", "Session storage:/<workspace>/codex/sessions", "/home/paseo/.codex/sessions", "main"],
     ["Codex archived sessions", "Session storage:/<workspace>/codex/archived_sessions", "/home/paseo/.codex/archived_sessions", "main"],

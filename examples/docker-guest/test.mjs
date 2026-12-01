@@ -54,7 +54,7 @@ const profile = {
   docker: { enabled: true, image: image("docker-dind", "3"), sizeLimit: "10Gi" },
   podSpec: { serviceAccountName: "default" },
 };
-const sessionStorage = { claimName: "paseo-transcripts" };
+const sessionStorage = { claimName: "paseo-workspace-sessions" };
 const withSessionStorage = (spec) => ({
   ...spec,
   container: { ...spec.container, securityContext: { runAsUser: 1000, runAsGroup: 1000 } },
@@ -64,8 +64,8 @@ const withSessionStorage = (spec) => ({
   },
 });
 const profileName = generated ? "guest" : "docker";
+Object.assign(profile, withSessionStorage(profile));
 if (generated) {
-  Object.assign(profile, withSessionStorage(profile));
   Object.assign(profile.worktree, { claimName: "fixture-worktree", basePath: "/fixture/trees", subPath: "nested/worktrees" });
   Object.assign(profile.repository, { claimName: "fixture-repository", basePath: "/fixture/repos", subPath: "nested/repos" });
   Object.assign(profile.docker, { socketGroup: 1000, storageDriver: "overlay2", sizeLimit: "5Gi" });
@@ -117,7 +117,7 @@ const controllerPod = {
 const storedController = structuredClone(controllerPod);
 const storedMain = storedController.spec.containers[0];
 Object.assign(storedMain.securityContext, { runAsUser: 10001, runAsGroup: 1000 });
-storedMain.volumeMounts.push({ name: "session-storage", mountPath: "/sessions" });
+storedMain.volumeMounts.push({ name: "session-storage", mountPath: "/sessions", subPath: "data" });
 storedController.spec.volumes.push({
   name: "session-storage", persistentVolumeClaim: { claimName: sessionStorage.claimName },
 });
@@ -253,7 +253,8 @@ function dryRun(object, { namespace = guest, user = identity, denied } = {}) {
 const ordinary = { apiVersion: "v1", kind: "Pod", metadata: { name: "ordinary" },
   spec: { containers: [{ name: "main", image: "registry.example.invalid/ordinary:1" }] } };
 const policyDenial = /The Docker guest admits only/;
-dryRun(generated ? storedController : controllerPod, { user: replicasetController });
+dryRun(storedController, { user: replicasetController });
+dryRun(controllerPod, { user: replicasetController, denied: policyDenial });
 await eventually(() => dryRun(ordinary, { user: "test-author", denied: policyDenial }));
 dryRun(pod(), { denied: /violates PodSecurity/ });
 kubectl(["label", "namespace", guest, "pod-security.kubernetes.io/enforce=privileged", "--overwrite"]);
@@ -294,7 +295,7 @@ const warmPod = pod(gitPath);
 warmPod.metadata.name = "sbx-" + "1".repeat(32);
 // The pod-private session slot follows the pod name.
 const warmSlot = warmPod.spec.containers[0].volumeMounts.find((m) => m.name === "session-storage");
-if (warmSlot) warmSlot.subPath = "slots/" + warmPod.metadata.name;
+if (warmSlot) warmSlot.subPath = "data/slots/" + warmPod.metadata.name;
 // A real owner keeps the garbage collector from deleting the fixture while it is patched.
 install(["-n", guest, "create", "service", "clusterip", controller, "--clusterip=None"]);
 warmPod.metadata.ownerReferences[0].uid = JSON.parse(kubectl(["-n", guest, "get", "service", controller, "-o", "json"])).metadata.uid;
@@ -380,15 +381,71 @@ for (const change of [
   change(changed);
   dryRun(changed, { denied: policyDenial });
 }
+// Session storage: only main mounts its own slot under data/, the controller mounts only data/,
+// the finalizer is required at CREATE, and the controller may later remove it.
+function checkSessionStorage() {
+  const transcriptPod = withHome;
+  dryRun(storedController, { user: replicasetController });
+  const controllerSession = (c) => c.spec.containers[0].volumeMounts.find((m) => m.name === "session-storage");
+  for (const change of [
+    (c) => { delete controllerSession(c).subPath; },
+    (c) => { controllerSession(c).subPath = ""; },
+    (c) => { controllerSession(c).subPath = "data/slots"; },
+    (c) => { controllerSession(c).subPath = "other"; },
+    (c) => { controllerSession(c).readOnly = true; },
+    (c) => { delete controllerSession(c).subPath; controllerSession(c).subPathExpr = "data"; },
+    (c) => { c.spec.volumes.find((v) => v.name === "session-storage").persistentVolumeClaim.claimName = "other"; },
+    (c) => { c.spec.containers[0].volumeMounts.push({ name: "session-storage", mountPath: "/root-view" }); },
+    (c) => { c.spec.volumes.push({ name: "extra", persistentVolumeClaim: { claimName: sessionStorage.claimName } }); },
+  ]) {
+    const rootController = structuredClone(storedController);
+    change(rootController);
+    dryRun(rootController, { user: replicasetController, denied: /The Docker guest admits only|Invalid value|must be unique/ });
+  }
+  for (const change of [
+    (p) => delete p.spec.containers[0].volumeMounts.find((m) => m.name === "session-storage").subPath,
+    (p) => p.spec.containers[0].volumeMounts.find((m) => m.name === "session-storage").subPath = "data/slots/sbx-" + "1".repeat(32),
+    (p) => p.spec.containers[0].volumeMounts.find((m) => m.name === "session-storage").subPath = "slots/" + p.metadata.name,
+    (p) => p.spec.containers[0].volumeMounts.find((m) => m.name === "session-storage").subPath = "data/workspaces/" + p.metadata.name,
+    (p) => p.spec.containers[0].volumeMounts.find((m) => m.name === "session-storage").subPath = "data",
+    (p) => p.spec.containers[0].volumeMounts.find((m) => m.name === "session-storage").mountPath = "/home/paseo/.claude",
+    (p) => p.spec.volumes.find((v) => v.name === "session-storage").persistentVolumeClaim.claimName = "other",
+    (p) => p.spec.containers[1].volumeMounts.push(
+      p.spec.containers[0].volumeMounts.find((m) => m.name === "session-storage")),
+    (p) => { p.metadata.finalizers = []; },
+    (p) => { p.spec.containers[0].securityContext.runAsUser = 10001; },
+    (p) => { p.spec.containers[0].securityContext.runAsGroup = 0; },
+    (p) => { p.metadata.finalizers.push("example.com/other"); },
+  ]) {
+    const changed = transcriptPod();
+    change(changed);
+    dryRun(changed, { denied: policyDenial });
+  }
+
+  // The controller removes only its session finalizer after the main container stops.
+  // That metadata update stays allowed, while other metadata on sandbox pods stays frozen.
+  const writer = transcriptPod();
+  kubectl(["--as", identity, "-n", guest, "create", "-f", "-"], { input: JSON.stringify(writer) });
+  const patch = (body, options) => kubectl(["--as", identity, "-n", guest, "patch", "pod", writer.metadata.name,
+    "--type=json", "--dry-run=server", "-p", JSON.stringify(body)], options);
+  patch([{ op: "remove", path: "/metadata/finalizers" }]);
+  patch([{ op: "add", path: "/metadata/labels/example.com~1other", value: "x" }], { denied: /only metadata updates/ });
+  patch([{ op: "add", path: "/metadata/annotations/paseo.dev~1worktree", value: "/other" }], { denied: /only metadata updates/ });
+  kubectl(["-n", guest, "patch", "pod", writer.metadata.name, "--type=json", "-p",
+    JSON.stringify([{ op: "remove", path: "/metadata/finalizers" }])]);
+  kubectl(["-n", guest, "delete", "pod", writer.metadata.name, "--ignore-not-found", "--grace-period=0", "--force", "--wait=false"]);
+}
 const standardWithHome = pod(undefined, { ...optedIn, docker: undefined });
 dryRun(standardWithHome, { namespace: standard });
+checkSessionStorage();
 if (!generated) {
   const staged = installChart(optedIn);
   const newPolicy = staged.match(/validatingadmissionpolicy.admissionregistration.k8s.io\/([^ ]+)/)[1];
-  const alteredController = structuredClone(controllerPod);
+  const alteredController = structuredClone(storedController);
   alteredController.spec.containers[0].env = [];
   await eventually(() => dryRun(alteredController, { user: replicasetController, denied: new RegExp(newPolicy) }));
-  dryRun(withHome(), { denied: new RegExp(newPolicy) });
+  // During the guard migration both policies admit the session-enabled sandbox pod.
+  dryRun(withHome());
   kubectl(["delete", "validatingadmissionpolicybinding", policyName]);
   await eventually(() => dryRun(pod(gitPath, withSessionStorage(optedIn))));
   dryRun(storedController, { user: replicasetController });
@@ -420,41 +477,18 @@ if (generated) {
     change(altered);
     dryRun(altered, { denied: policyDenial });
   }
+  // With an acknowledged sync NFS export the controller gets one more environment variable.
+  installChart(optedIn, "--set", "controller.sessionStorage.nfsSyncExport=true");
+  const syncController = structuredClone(storedController);
+  syncController.spec.containers[0].env.push({ name: "SESSION_STORAGE_NFS_SYNC_EXPORT", value: "true" });
+  await eventually(() => dryRun(syncController, { user: replicasetController }));
+  dryRun(storedController, { user: replicasetController, denied: policyDenial });
+  const wrongSync = structuredClone(syncController);
+  wrongSync.spec.containers[0].env.at(-1).value = "false";
+  dryRun(wrongSync, { user: replicasetController, denied: policyDenial });
   installChart({ ...optedIn, mcpRelayEnabled: false }, ...relayArgs);
   await eventually(() => dryRun(withHome()));
   dryRun(relayed(), { denied: policyDenial });
 
-  const transcriptPod = withHome;
-  dryRun(storedController, { user: replicasetController });
-  for (const change of [
-    (p) => delete p.spec.containers[0].volumeMounts.find((m) => m.name === "session-storage").subPath,
-    (p) => p.spec.containers[0].volumeMounts.find((m) => m.name === "session-storage").subPath = "slots/sbx-" + "1".repeat(32),
-    (p) => p.spec.containers[0].volumeMounts.find((m) => m.name === "session-storage").subPath = "workspaces/" + p.metadata.name,
-    (p) => p.spec.containers[0].volumeMounts.find((m) => m.name === "session-storage").mountPath = "/home/paseo/.claude",
-    (p) => p.spec.volumes.find((v) => v.name === "session-storage").persistentVolumeClaim.claimName = "other",
-    (p) => p.spec.containers[1].volumeMounts.push(
-      p.spec.containers[0].volumeMounts.find((m) => m.name === "session-storage")),
-    (p) => { p.metadata.finalizers = []; },
-    (p) => { p.spec.containers[0].securityContext.runAsUser = 10001; },
-    (p) => { p.spec.containers[0].securityContext.runAsGroup = 0; },
-    (p) => { p.metadata.finalizers.push("example.com/other"); },
-  ]) {
-    const changed = transcriptPod();
-    change(changed);
-    dryRun(changed, { denied: policyDenial });
-  }
-
-  // The controller removes only its session finalizer after the main container stops.
-  // That metadata update stays allowed, while other metadata on sandbox pods stays frozen.
-  const writer = transcriptPod();
-  kubectl(["--as", identity, "-n", guest, "create", "-f", "-"], { input: JSON.stringify(writer) });
-  const patch = (body, options) => kubectl(["--as", identity, "-n", guest, "patch", "pod", writer.metadata.name,
-    "--type=json", "--dry-run=server", "-p", JSON.stringify(body)], options);
-  patch([{ op: "remove", path: "/metadata/finalizers" }]);
-  patch([{ op: "add", path: "/metadata/labels/example.com~1other", value: "x" }], { denied: /only metadata updates/ });
-  patch([{ op: "add", path: "/metadata/annotations/paseo.dev~1worktree", value: "/other" }], { denied: /only metadata updates/ });
-  kubectl(["-n", guest, "patch", "pod", writer.metadata.name, "--type=json", "-p",
-    JSON.stringify([{ op: "remove", path: "/metadata/finalizers" }])]);
-  kubectl(["-n", guest, "delete", "pod", writer.metadata.name, "--ignore-not-found", "--grace-period=0", "--force", "--wait=false"]);
 }
 console.log("Docker guest allowed and denied admission cases passed with server-side dry-run.");

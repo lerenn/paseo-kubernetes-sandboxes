@@ -17,6 +17,16 @@ export function sessionMappings({ harnesses }) {
     (harnessState.get(harness) ?? []).map((directory) => ({ harness, configDir, directory })));
 }
 
+// All session state lives in this controller-owned directory of the session PVC,
+// never in the claim root. RWX provisioners may reset the export root's mode (Longhorn's
+// share-manager sets it to 0777 on every start), so the root's mode is never relied on.
+// The controller mounts only this directory, and each pod mounts only its own slot.
+export const sessionDataDirectory = "data";
+
+export function sessionSlotSubPath(podName) {
+  return sessionDataDirectory + "/slots/" + podName;
+}
+
 export function knownSessionHarness(harness) {
   return harnessState.has(harness);
 }
@@ -78,7 +88,7 @@ export async function sessionStorage(root, { uid, gid, directorySync = "fsync" }
   // the per-harness data directories reached through that sandbox's subPath mount.
   const info = await stat(root);
   if (info.uid !== uid || info.gid !== gid || (info.mode & 0o7777) !== 0o2700) {
-    throw new Error("Session PVC root must belong to the controller UID and sandbox GID, with mode 2700.");
+    throw new Error("The session PVC's data/ directory must exist and belong to the controller UID 10001 and the sandbox GID, with mode 2700. Create it with the bootstrap step, or move a v0.7.0/v0.8.0 root into it. See docs/setup-advanced.md#workspace-session-persistence.");
   }
   async function ensureDirectory(path, mode) {
     try { await mkdir(path, { mode }); }
