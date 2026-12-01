@@ -152,6 +152,9 @@ test("session storage claims and effective session paths stay private to the con
   assert.throws(() => policyFor({
     ...enabled, podSpec: { securityContext: { fsGroup: 1000 } },
   }), /without fsGroup/);
+  assert.throws(() => policyFor(enabled, {
+    ...enabled, container: { securityContext: { runAsUser: 1001, runAsGroup: 1000 } },
+  }), /same UID/);
   assert.throws(() => policyFor({
     ...enabled, optionalMounts: { data: { claimName: sessionPersistence.claimName, subPath: "data", mountPath: "/home/paseo/mounts/data" } },
   }), /dedicated PVCs/);

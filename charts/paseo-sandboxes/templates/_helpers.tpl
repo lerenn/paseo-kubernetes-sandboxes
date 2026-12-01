@@ -127,8 +127,11 @@
   {{- if not (and (kindIs "map" $storage) (kindIs "string" $storage.claimName) (regexMatch (include "sandbox.profileIDPattern" $) $storage.claimName)) -}}
     {{- fail "Set controller.sessionStorage.claimName to a dedicated, initialized session PVC before installing or upgrading a backend." -}}
   {{- end -}}
-  {{- if omit $storage "claimName" "gid" "claudeConfigDir" "codexConfigDir" -}}
-    {{- fail "controller.sessionStorage accepts claimName, gid, claudeConfigDir and codexConfigDir." -}}
+  {{- if omit $storage "claimName" "gid" "claudeConfigDir" "codexConfigDir" "nfsSyncExport" -}}
+    {{- fail "controller.sessionStorage accepts claimName, gid, claudeConfigDir, codexConfigDir and nfsSyncExport." -}}
+  {{- end -}}
+  {{- if and (hasKey $storage "nfsSyncExport") (not (kindIs "bool" $storage.nfsSyncExport)) -}}
+    {{- fail "controller.sessionStorage.nfsSyncExport must be true or false." -}}
   {{- end -}}
   {{- $gid := get (merge $storage (dict "gid" 1000)) "gid" -}}
   {{- $harnesses := dict "claude" (dict "configDir" (default "/home/paseo/.claude" $storage.claudeConfigDir)) "codex" (dict "configDir" (default "/home/paseo/.codex" $storage.codexConfigDir)) -}}

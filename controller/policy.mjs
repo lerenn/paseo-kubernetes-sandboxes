@@ -225,6 +225,10 @@ export function createPolicy(config) {
       throw new Error("A session PVC cannot also be used for other sandbox mounts.");
     }
   }
+  // A workspace can move between profiles, so its harness files must stay writable by one UID.
+  const sessionUIDs = new Set([...profiles.values()].flatMap((profile) => profile.sessionPersistence
+    ? [profile.container?.securityContext?.runAsUser ?? profile.podSpec?.securityContext?.runAsUser] : []));
+  if (sessionUIDs.size > 1) throw new Error("Profiles that share session storage must run the sandbox as the same UID.");
 
   const principals = new Map();
   const tokens = new Set();

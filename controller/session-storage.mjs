@@ -37,13 +37,43 @@ async function exists(path) {
   }
 }
 
-async function syncDirectory(path) {
+// Parse /proc/self/mountinfo for the mount at exactly `path`.
+export function storageMount(mountinfo, path) {
+  for (const line of mountinfo.split("\n")) {
+    const fields = line.split(" ");
+    const separator = fields.indexOf("-");
+    if (separator < 0 || fields[4] !== path) continue;
+    const options = new Set([...fields[5].split(","), ...(fields[separator + 3] ?? "").split(",")]);
+    return { fsType: fields[separator + 1], options };
+  }
+  return undefined;
+}
+
+// Directory fsync makes renames and links durable. An NFS server exported with `sync`
+// commits namespace operations to stable storage before it replies, and some NFS
+// servers reject fsync on directories. Skip it only for a hard NFS mount whose export
+// the administrator has acknowledged as sync; every other mount must pass fsync.
+export function directorySyncMode(mount, { nfsSyncExport = false } = {}) {
+  if (!mount) throw new Error("Mount the durable session PVC before starting the controller.");
+  if (!nfsSyncExport) return "fsync";
+  if (!/^nfs4?$/.test(mount.fsType)) {
+    throw new Error("controller.sessionStorage.nfsSyncExport applies only to NFS session storage, but the mount is " + mount.fsType + ".");
+  }
+  if (mount.options.has("soft") || mount.options.has("softerr")) {
+    throw new Error("controller.sessionStorage.nfsSyncExport requires a hard NFS mount. Remove the soft mount option.");
+  }
+  return "nfs-sync-export";
+}
+
+async function fsyncDirectory(path) {
   const directory = await open(path, "r");
   try { await directory.sync(); }
   finally { await directory.close(); }
 }
 
-export async function sessionStorage(root, { uid, gid }) {
+export async function sessionStorage(root, { uid, gid, directorySync = "fsync" }) {
+  if (!["fsync", "nfs-sync-export"].includes(directorySync)) throw new Error("Unknown session storage sync mode.");
+  const syncDirectory = directorySync === "fsync" ? fsyncDirectory : async () => {};
   // The controller owns structural directories. The sandbox group can write only
   // the per-harness data directories reached through that sandbox's subPath mount.
   const info = await stat(root);

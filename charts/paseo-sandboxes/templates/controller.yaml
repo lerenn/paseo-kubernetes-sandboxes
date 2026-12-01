@@ -167,6 +167,10 @@ spec:
             {{- end }}
             - name: CONTROLLER_SERVICE
               value: {{ $name | quote }}
+            {{- if (default dict (default dict .Values.controller).sessionStorage).nfsSyncExport }}
+            - name: SESSION_STORAGE_NFS_SYNC_EXPORT
+              value: "true"
+            {{- end }}
             - name: GATEWAY_CLIENT_CA_FILE
               value: /gateway-trust/ca.crt
             - name: SANDBOX_NAMESPACE

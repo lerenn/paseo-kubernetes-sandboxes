@@ -37,6 +37,9 @@ controllers:
     sessionStorage:
       # Pre-provision and initialize a separate claim in this backend namespace.
       claimName: paseo-workspace-sessions
+      # Set only for a hard NFS mount of an export verified to use `sync`. The controller
+      # then skips directory fsync, which some NFS servers reject. Otherwise leave unset.
+      # nfsSyncExport: true
     profile:
       id: standard
       worktree:
@@ -95,6 +98,9 @@ controllers:
     sessionStorage:
       # Pre-provision and initialize a separate claim in this backend namespace.
       claimName: paseo-workspace-sessions
+      # Set only for a hard NFS mount of an export verified to use `sync`. The controller
+      # then skips directory fsync, which some NFS servers reject. Otherwise leave unset.
+      # nfsSyncExport: true
     profile:
       id: docker
       # admission:

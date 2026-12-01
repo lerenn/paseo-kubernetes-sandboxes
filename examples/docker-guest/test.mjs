@@ -235,7 +235,7 @@ for (const [namespace, username, name] of [
   [guest, "test-author", "alternate-author"],
   [standard, identity, "test-author"],
 ]) {
-  install(["-n", namespace, "create", "role", name, "--verb=create", "--resource=pods"]);
+  install(["-n", namespace, "create", "role", name, "--verb=create,get,patch", "--resource=pods"]);
   install(["-n", namespace, "create", "rolebinding", name, "--role=" + name, "--user=" + username]);
 }
 install(["-n", guest, "create", "serviceaccount", controller]);
@@ -373,6 +373,8 @@ if (generated) {
       privileged: true, allowPrivilegeEscalation: true,
     }),
     (p) => p.spec.containers[2].command = ["/bin/sh"],
+    (p) => p.spec.containers[2].volumeMounts.push(
+      p.spec.containers[0].volumeMounts.find((m) => m.name === "session-storage")),
   ]) {
     const altered = relayed();
     change(altered);
@@ -392,10 +394,27 @@ if (generated) {
     (p) => p.spec.volumes.find((v) => v.name === "session-storage").persistentVolumeClaim.claimName = "other",
     (p) => p.spec.containers[1].volumeMounts.push(
       p.spec.containers[0].volumeMounts.find((m) => m.name === "session-storage")),
+    (p) => { p.metadata.finalizers = []; },
+    (p) => { p.spec.containers[0].securityContext.runAsUser = 10001; },
+    (p) => { p.spec.containers[0].securityContext.runAsGroup = 0; },
+    (p) => { p.metadata.finalizers.push("example.com/other"); },
   ]) {
     const changed = transcriptPod();
     change(changed);
     dryRun(changed, { denied: policyDenial });
   }
+
+  // The controller removes only its session finalizer after the main container stops.
+  // That metadata update stays allowed, while other metadata on sandbox pods stays frozen.
+  const writer = transcriptPod();
+  kubectl(["--as", identity, "-n", guest, "create", "-f", "-"], { input: JSON.stringify(writer) });
+  const patch = (body, options) => kubectl(["--as", identity, "-n", guest, "patch", "pod", writer.metadata.name,
+    "--type=json", "--dry-run=server", "-p", JSON.stringify(body)], options);
+  patch([{ op: "remove", path: "/metadata/finalizers" }]);
+  patch([{ op: "add", path: "/metadata/labels/example.com~1other", value: "x" }], { denied: /only metadata updates/ });
+  patch([{ op: "add", path: "/metadata/annotations/paseo.dev~1worktree", value: "/other" }], { denied: /only metadata updates/ });
+  kubectl(["-n", guest, "patch", "pod", writer.metadata.name, "--type=json", "-p",
+    JSON.stringify([{ op: "remove", path: "/metadata/finalizers" }])]);
+  kubectl(["-n", guest, "delete", "pod", writer.metadata.name, "--ignore-not-found", "--grace-period=0", "--force", "--wait=false"]);
 }
 console.log("Docker guest allowed and denied admission cases passed with server-side dry-run.");

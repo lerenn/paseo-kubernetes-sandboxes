@@ -27,6 +27,7 @@
 {{- $controllerImage := include "sandbox.image" $ }}
 {{- $relay := $profile.mcpRelay }}
 {{- $sessions := $profile.sessionPersistence }}
+{{- $sandboxSecurity := mergeOverwrite (deepCopy (default dict (default dict $profile.podSpec).securityContext)) (default dict (default dict $profile.container).securityContext) }}
 {{- $relayShape := $.Files.Get "files/mcp-relay.json" | fromJson }}
 {{- range list $controllerImage $profile.image $profile.docker.image }}
 {{- if not (regexMatch "^[^@[:space:]]+@sha256:[a-f0-9]{64}$" .) }}
@@ -280,6 +281,10 @@ spec:
               has(c.securityContext.capabilities) && c.securityContext.capabilities.drop == ['ALL'] &&
               (!has(c.securityContext.capabilities.add) || size(c.securityContext.capabilities.add) == 0) &&
               has(c.securityContext.seccompProfile) && c.securityContext.seccompProfile.type == 'RuntimeDefault' &&
+              (has(c.securityContext.runAsUser) ? c.securityContext.runAsUser :
+                (has(variables.pod.securityContext) && has(variables.pod.securityContext.runAsUser) ? variables.pod.securityContext.runAsUser : 0)) == {{ int $sandboxSecurity.runAsUser }} &&
+              (has(c.securityContext.runAsGroup) ? c.securityContext.runAsGroup :
+                (has(variables.pod.securityContext) && has(variables.pod.securityContext.runAsGroup) ? variables.pod.securityContext.runAsGroup : 0)) == {{ int $sessions.gid }} &&
               size(c.volumeMounts) == (variables.repositoryPath == '' ? 2 : 3) + size(variables.sharedHomeMounts) + 1 &&
               c.volumeMounts.exists(m, m.name == 'session-storage' &&
                 m.mountPath == '/var/run/paseo-sessions' &&

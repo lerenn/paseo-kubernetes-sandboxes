@@ -1,4 +1,4 @@
-import { sessionControllerUID, sessionFinalizer, sessionMappings, sessionStorageRoot, sessionStorage, sessionWriterStopped } from "./session-storage.mjs";
+import { directorySyncMode, storageMount, sessionControllerUID, sessionFinalizer, sessionMappings, sessionStorageRoot, sessionStorage, sessionWriterStopped } from "./session-storage.mjs";
 import { readFileSync } from "node:fs";
 import { createSecureServer } from "node:http2";
 import { kubeOpener, serveExec } from "./exec.mjs";
@@ -63,11 +63,15 @@ const [{ claimName, gid }] = persistenceProfiles;
 if (persistenceProfiles.some((profile) => profile.claimName !== claimName || profile.gid !== gid)) {
   throw new Error("Profiles on the same controller must share session storage and GID.");
 }
-const mountInfo = readFileSync("/proc/self/mountinfo", "utf8").split("\n");
-if (!mountInfo.some((entry) => entry.split(" ")[4] === sessionStorageRoot)) {
+const storageMountInfo = storageMount(readFileSync("/proc/self/mountinfo", "utf8"), sessionStorageRoot);
+if (!storageMountInfo) {
   throw new Error("Mount the durable session PVC at " + sessionStorageRoot + " before starting the controller.");
 }
-const storage = await sessionStorage(sessionStorageRoot, { uid: sessionControllerUID, gid });
+const directorySync = directorySyncMode(storageMountInfo, {
+  nfsSyncExport: process.env.SESSION_STORAGE_NFS_SYNC_EXPORT === "true",
+});
+console.log("Session storage", storageMountInfo.fsType, "uses directory sync mode", directorySync + ".");
+const storage = await sessionStorage(sessionStorageRoot, { uid: sessionControllerUID, gid, directorySync });
 const warmPool = createWarmPool({ kube, owner, selector, owns, storage, effectiveMounts: mounts.effective });
 const hasWarmPools = Object.values(config.profiles).some((profile) => profile.trustedSharedProjects && profile.warmPoolCount);
 
