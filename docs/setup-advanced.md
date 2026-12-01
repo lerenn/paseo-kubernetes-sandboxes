@@ -344,6 +344,28 @@ For Docker backends, render the updated generated admission policy with the pinn
 
 This covers native Claude Code session resume and Codex app-server thread resume. Paseo's daemon-local Claude transcript import, replay and rewind still need a workspace-scoped read integration to see files kept only on the backend. Other harnesses need their own storage mapping and a same-session replacement test before they are added.
 
+#### Session fencing in a vCluster
+
+When the controller runs inside a vCluster, it only sees the guest pod. The vCluster pod syncer (checked against v0.37.6) removes finalizers when it translates the guest pod for the host. As a result, `paseo.dev/session-writer` exists only on the guest pod, and the guards must be split:
+
+- The guest guard requires the finalizer at CREATE and leaves finalizers editable on UPDATE.
+- The host guard enforces the session claim, the `slots/<pod name>` subPath on `main` only, and main's UID and GID.
+
+The controller releases a slot only when the guest pod's `main` status reports `terminated` with a container ID, and never from the phase alone. In a vCluster, that guest status is what the syncer last copied from the host pod. Fencing depends on two syncer behaviours, which Lab must re-verify on every vCluster upgrade:
+
+- **No new host pod is created for a guest pod that has already started.** If the host pod disappears and the guest pod is terminating or has a start time, the syncer deletes the guest pod instead of syncing it again. The finalizer then keeps the guest pod `Terminating`. A harness only runs after the guest pod is Ready, so a guest pod that holds session state always has a start time.
+- **Container status comes only from the host.** If the host pod is force-deleted, or the node is lost and PodGC removes the host pod, the guest pod keeps the last status the syncer copied. That status shows `main` running, so the slot stays bound and replacement stays blocked.
+
+There is a liveness gap. After a normal stop, the kubelet records the terminated status and then removes the host pod at once. If the syncer handles the removal first, the guest pod never gets the terminated status and stays `Terminating`. The workspace then cannot relaunch, even though its data is safe. To recover:
+
+1. Confirm in the host cluster that the host pod is gone, and that its node is healthy or has been fenced.
+2. Pause the controller.
+3. Move `slots/<pod>/<workspace>` back to `workspaces/<workspace>`.
+4. Remove `bindings/<workspace>` and the slot directory.
+5. Remove the guest finalizer and resume.
+
+Without the host-side checks, do not remove the guest finalizer.
+
 ### Lifecycle
 
 The controller names and owns sandbox pods per release, principal and workspace. It deletes a pod when the workspace is archived or stopped. An idle pod is eligible for deletion after the profile's `idleMinutes` interval, measured from its last launch or command completion. Open terminals and active commands keep the pod alive. Set `idleMinutes: 0` to retain idle pods until explicitly deleted. The controller scans once a minute and restarts the idle clock on rollout. Deleting the Helm release's Service also garbage-collects its sandbox pods. PersistentVolumeClaims pre-exist the chart and retain the worktrees.
