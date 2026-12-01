@@ -35,8 +35,8 @@ controllers:
     # Main workspace container image. deploymentImage overrides the controller binary image.
     image: ghcr.io/your-org/paseo-sandbox:stable
     sessionStorage:
-      # Pre-provision a separate claim in this backend namespace and create its data/
-      # directory as 10001:<gid>, mode 2700. The controller mounts only data/.
+      # Pre-provision a separate claim in this backend namespace with a root writable by
+      # UID 10001. The chart's bootstrap Job creates data/, the only directory mounted.
       claimName: paseo-workspace-sessions
       # Set only for a hard NFS mount of an export verified to use `sync`. The controller
       # then skips directory fsync, which some NFS servers reject. Otherwise leave unset.
@@ -91,8 +91,8 @@ controllers:
     # For guest admission, pin deploymentImage, image and profile.docker.image to approved digests.
     image: ghcr.io/your-org/paseo-sandbox-with-docker-cli:stable
     sessionStorage:
-      # Pre-provision a separate claim in this backend namespace and create its data/
-      # directory as 10001:<gid>, mode 2700. The controller mounts only data/.
+      # Pre-provision a separate claim in this backend namespace with a root writable by
+      # UID 10001. The chart's bootstrap Job creates data/, the only directory mounted.
       claimName: paseo-workspace-sessions
       # Set only for a hard NFS mount of an export verified to use `sync`. The controller
       # then skips directory fsync, which some NFS servers reject. Otherwise leave unset.

@@ -168,12 +168,13 @@ if (generated) {
   const withoutStorage = helm(enabled, "--set", "controller.sessionStorage.claimName=");
   assert.notEqual(withoutStorage.status, 0);
   assert.match(withoutStorage.stderr, /dedicated, initialized session PVC/);
-  const policyKinds = /^kind: ValidatingAdmissionPolicy(?:Binding)?$/gm;
+  // The opt-in Docker guest guard, next to the session-claim policy every backend renders.
+  const dockerGuard = /^  name: paseo-docker-guest-[0-9a-f]{16}$/gm;
+  const sessionGuard = /^  name: paseo-session-claim-[0-9a-f]{16}$/gm;
   const rendered = helm(enabled);
   assert.equal(rendered.status, 0, rendered.stderr);
-  assert.deepEqual(rendered.stdout.match(policyKinds), [
-    "kind: ValidatingAdmissionPolicy", "kind: ValidatingAdmissionPolicyBinding",
-  ]);
+  assert.equal(rendered.stdout.match(dockerGuard)?.length, 2);
+  assert.equal(rendered.stdout.match(sessionGuard)?.length, 2);
   assert.ok(rendered.stdout.includes(`request.userInfo.username == "${replicasetController}"`));
   assert.doesNotMatch(rendered.stdout, /"admission":/);
 
@@ -185,7 +186,8 @@ if (generated) {
   for (const inactive of [profile, { ...profile, admission: { enabled: false } }]) {
     const disabled = helm(inactive);
     assert.equal(disabled.status, 0, disabled.stderr);
-    assert.doesNotMatch(disabled.stdout, policyKinds);
+    assert.doesNotMatch(disabled.stdout, dockerGuard);
+    assert.equal(disabled.stdout.match(sessionGuard)?.length, 2);
   }
   const legacyRoot = helmValues({ profiles: { [profileName]: { ...profile, sessionPersistence: undefined } } }, "--set-json",
     `docker.admission=${JSON.stringify({ enabled: true, profile: profileName })}`);
@@ -227,14 +229,32 @@ if (generated) {
   }
 }
 
+// The chart's session bootstrap Job, which every guard must admit with its exact command.
+const bootstrapJob = (() => {
+  const rendered = helm(profile, "--show-only", "templates/session-bootstrap.yaml");
+  assert.equal(rendered.status, 0, rendered.stderr);
+  return JSON.parse(spawnSync("yq", ["-o=json", "."], { input: rendered.stdout, encoding: "utf8" }).stdout);
+})();
+assert.equal(bootstrapJob.metadata.name, controller + "-session-bootstrap");
+const staticGuard = (text) => text.replace("expression: \"['REPLACE_WITH_THE_RENDERED_BOOTSTRAP_COMMAND']\"",
+  "expression: " + JSON.stringify(JSON.stringify(bootstrapJob.spec.template.spec.containers[0].command)));
+const bootstrapPod = () => ({
+  apiVersion: "v1", kind: "Pod",
+  metadata: { name: bootstrapJob.metadata.name + "-abcde", ownerReferences: [
+    { apiVersion: "batch/v1", kind: "Job", name: bootstrapJob.metadata.name, uid: "fixture", controller: true }] },
+  spec: structuredClone(bootstrapJob.spec.template.spec),
+});
+const jobController = "system:serviceaccount:kube-system:job-controller";
+
 for (const namespace of [guest, standard]) install(["create", "namespace", namespace]);
 const applied = generated ? installChart(profile) :
-  kubectl(["apply", "-f", fileURLToPath(new URL("./admission.yaml", import.meta.url))]);
+  kubectl(["apply", "-f", "-"], { input: staticGuard(readFileSync(new URL("./admission.yaml", import.meta.url), "utf8")) });
 const policyName = applied.match(/validatingadmissionpolicy.admissionregistration.k8s.io\/([^ ]+)/)[1];
 
 for (const [namespace, username, name] of [
   [guest, identity, "docker-controller"],
   [guest, replicasetController, "replicaset-controller"],
+  [guest, jobController, "job-controller"],
   [guest, "test-author", "alternate-author"],
   [standard, identity, "test-author"],
 ]) {
@@ -255,6 +275,19 @@ const ordinary = { apiVersion: "v1", kind: "Pod", metadata: { name: "ordinary" }
 const policyDenial = /The Docker guest admits only/;
 dryRun(storedController, { user: replicasetController });
 dryRun(controllerPod, { user: replicasetController, denied: policyDenial });
+dryRun(bootstrapPod(), { user: jobController });
+dryRun(bootstrapPod(), { user: "test-author", denied: policyDenial });
+for (const change of [
+  (p) => { p.spec.containers[0].command[2] += "\nrm -rf /claim/data"; },
+  (p) => { p.spec.containers[0].securityContext.capabilities.add = ["DAC_OVERRIDE"]; },
+  (p) => { p.spec.containers[0].securityContext.runAsUser = 0; },
+  (p) => { p.spec.containers[0].volumeMounts[0].subPath = "data"; },
+  (p) => { p.metadata.ownerReferences[0].name = "other-job"; },
+]) {
+  const pod = bootstrapPod();
+  change(pod);
+  dryRun(pod, { user: jobController, denied: policyDenial });
+}
 await eventually(() => dryRun(ordinary, { user: "test-author", denied: policyDenial }));
 dryRun(pod(), { denied: /violates PodSecurity/ });
 kubectl(["label", "namespace", guest, "pod-security.kubernetes.io/enforce=privileged", "--overwrite"]);
@@ -350,7 +383,7 @@ const policy = createPolicy({
 const withHome = () => pod(gitPath, policy.profileFor("testing", profileName));
 dryRun(withHome(), { denied: policyDenial });
 const exactMounts = Object.fromEntries(sharedHome.mounts.map(({ mountPath, subPath, access }) => [mountPath, [subPath, access]]));
-const admission = readFileSync(new URL("./admission.yaml", import.meta.url), "utf8")
+const admission = staticGuard(readFileSync(new URL("./admission.yaml", import.meta.url), "utf8"))
   .replace('expression: "{}"', "expression: " + JSON.stringify(JSON.stringify(exactMounts)));
 if (generated) {
   installChart({ ...optedIn, sharedHome: {

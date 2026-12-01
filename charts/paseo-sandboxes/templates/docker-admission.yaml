@@ -22,6 +22,8 @@
 {{- if hasKey $admission "replicaSetControllerUsername" }}
 {{- $replicaSetUser = required "Set controller.profile.admission.replicaSetControllerUsername." $admission.replicaSetControllerUsername }}
 {{- end }}
+{{- $jobUser := "system:serviceaccount:kube-system:job-controller" }}
+{{- with $admission.jobControllerUsername }}{{ $jobUser = . }}{{ end }}
 {{- $controller := include "sandbox.controllerName" $ }}
 {{- $tls := include "sandbox.backendTLSNames" $ | fromJson }}
 {{- $controllerImage := include "sandbox.image" $ }}
@@ -334,8 +336,11 @@ spec:
                 (!has(m.readOnly) || !m.readOnly)) &&
               {{- end }}
               !has(c.securityContext.seccompProfile)))){{ if $relay }}){{ end }}
+        ) ||
+        (
+          {{- include "sandbox.sessionBootstrapPodCEL" (dict "root" $ "user" $jobUser) | nindent 10 }}
         )
-      message: "The Docker guest admits only its pinned controller deployment and Docker sandbox pod shape."
+      message: "The Docker guest admits only its pinned controller deployment, session bootstrap Job and Docker sandbox pod shape."
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

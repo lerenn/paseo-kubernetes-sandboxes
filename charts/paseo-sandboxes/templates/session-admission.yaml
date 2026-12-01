@@ -1,0 +1,115 @@
+{{- if eq (include "sandbox.installationRole" .) "backend" }}
+{{- /*
+Every backend guards its session claim. Only three pod shapes may reference it:
+sandbox pods that mount their own data/slots/<pod> slot, the controller's pods that
+mount data/, and the chart's bootstrap Job that prepares data/. Workload controllers,
+Jobs and debug containers that could otherwise mount the claim are denied.
+*/}}
+{{- $profiles := include "sandbox.workspaceProfiles" . | fromJson }}
+{{- $first := first (values $profiles) }}
+{{- $sessions := $first.sessionPersistence }}
+{{- $security := mergeOverwrite (deepCopy (default dict (default dict $first.podSpec).securityContext)) (default dict (default dict $first.container).securityContext) }}
+{{- $controller := include "sandbox.controllerName" . }}
+{{- $controllerImage := include "sandbox.image" . }}
+{{- $bootstrap := include "sandbox.sessionBootstrap" . | fromJson }}
+{{- $replicaSetUser := "system:serviceaccount:kube-system:replicaset-controller" }}
+{{- $jobUser := "system:serviceaccount:kube-system:job-controller" }}
+{{- with (default dict (default dict (default dict .Values.controller).profile).admission) }}
+{{- with .replicaSetControllerUsername }}{{ $replicaSetUser = . }}{{ end }}
+{{- with .jobControllerUsername }}{{ $jobUser = . }}{{ end }}
+{{- end }}
+{{- $name := printf "paseo-session-claim-%s" (printf "%s/%s" .Release.Namespace .Release.Name | sha256sum | trunc 16) }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $name }}
+  annotations:
+    helm.sh/resource-policy: keep
+    argocd.argoproj.io/sync-options: Prune=confirm,Delete=confirm
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods", "pods/ephemeralcontainers"]
+  matchConditions:
+    - name: references-session-claim
+      expression: >-
+        has(object.spec.volumes) && object.spec.volumes.exists(v,
+          has(v.persistentVolumeClaim) && v.persistentVolumeClaim.claimName == {{ $sessions.claimName | toJson }})
+  variables:
+    - name: sessionVolumes
+      expression: >-
+        object.spec.volumes.filter(v, has(v.persistentVolumeClaim) &&
+          v.persistentVolumeClaim.claimName == {{ $sessions.claimName | toJson }}).map(v, v.name)
+    - name: onlySessionVolume
+      expression: >-
+        size(variables.sessionVolumes) == 1 && variables.sessionVolumes[0] == 'session-storage'
+    - name: noInitMounts
+      expression: >-
+        !has(object.spec.initContainers) || object.spec.initContainers.all(c,
+          !has(c.volumeMounts) || c.volumeMounts.all(m, m.name != 'session-storage'))
+    - name: sandbox
+      expression: >-
+        request.userInfo.username == {{ printf "system:serviceaccount:%s:%s" .Release.Namespace $controller | toJson }} &&
+        object.metadata.name.matches('^sbx-[0-9a-f]{32}$') &&
+        has(object.metadata.finalizers) && 'paseo.dev/session-writer' in object.metadata.finalizers &&
+        variables.onlySessionVolume && variables.noInitMounts &&
+        object.spec.containers.all(c, c.name == 'main' || !has(c.volumeMounts) ||
+          c.volumeMounts.all(m, m.name != 'session-storage')) &&
+        object.spec.containers.exists(c, c.name == 'main' && has(c.volumeMounts) &&
+          c.volumeMounts.filter(m, m.name == 'session-storage').size() == 1 &&
+          c.volumeMounts.exists(m, m.name == 'session-storage' && m.mountPath == '/var/run/paseo-sessions' &&
+            has(m.subPath) && m.subPath == 'data/slots/' + object.metadata.name && !has(m.subPathExpr)) &&
+          (has(c.securityContext) && has(c.securityContext.runAsUser) ? c.securityContext.runAsUser :
+            (has(object.spec.securityContext) && has(object.spec.securityContext.runAsUser) ? object.spec.securityContext.runAsUser : 0)) == {{ int $security.runAsUser }} &&
+          (has(c.securityContext) && has(c.securityContext.runAsGroup) ? c.securityContext.runAsGroup :
+            (has(object.spec.securityContext) && has(object.spec.securityContext.runAsGroup) ? object.spec.securityContext.runAsGroup : 0)) == {{ int $sessions.gid }} &&
+          (!has(c.securityContext) || !has(c.securityContext.privileged) || !c.securityContext.privileged))
+    - name: controllerPod
+      expression: >-
+        request.userInfo.username == {{ $replicaSetUser | toJson }} &&
+        object.metadata.name.startsWith({{ printf "%s-" $controller | toJson }}) &&
+        has(object.metadata.ownerReferences) && size(object.metadata.ownerReferences) == 1 &&
+        object.metadata.ownerReferences[0].kind == 'ReplicaSet' &&
+        object.metadata.ownerReferences[0].name.startsWith({{ printf "%s-" $controller | toJson }}) &&
+        object.spec.serviceAccountName == {{ $controller | toJson }} &&
+        variables.onlySessionVolume &&
+        (!has(object.spec.initContainers) || size(object.spec.initContainers) == 0) &&
+        size(object.spec.containers) == 1 &&
+        object.spec.containers.all(c, c.name == 'controller' && c.image == {{ $controllerImage | toJson }} &&
+          has(c.volumeMounts) && c.volumeMounts.filter(m, m.name == 'session-storage').size() == 1 &&
+          c.volumeMounts.exists(m, m.name == 'session-storage' && m.mountPath == '/sessions' &&
+            has(m.subPath) && m.subPath == 'data' && !has(m.subPathExpr)) &&
+          has(c.securityContext) && has(c.securityContext.runAsUser) && c.securityContext.runAsUser == 10001 &&
+          (!has(c.securityContext.privileged) || !c.securityContext.privileged))
+    - name: bootstrapPod
+      expression: >-
+        {{- include "sandbox.sessionBootstrapPodCEL" (dict "root" $ "user" $jobUser) | nindent 8 }}
+  validations:
+    - expression: >-
+        (!has(request.subResource) || request.subResource != 'ephemeralcontainers') &&
+        (!has(object.spec.ephemeralContainers) || size(object.spec.ephemeralContainers) == 0)
+      message: "Pods that use the Paseo session claim cannot have ephemeral containers."
+    - expression: >-
+        request.operation == 'UPDATE' ? object.spec == oldObject.spec :
+          (variables.sandbox || variables.controllerPod || variables.bootstrapPod)
+      message: "Only Paseo sandbox pods, the Paseo controller and its session bootstrap Job may mount the session claim, each with its pinned subPath."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $name }}
+  annotations:
+    helm.sh/resource-policy: keep
+    argocd.argoproj.io/sync-options: Prune=confirm,Delete=confirm
+spec:
+  policyName: {{ $name }}
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
+{{- end }}

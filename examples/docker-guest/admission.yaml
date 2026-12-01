@@ -19,6 +19,10 @@ spec:
       expression: "'paseo-docker-sandbox-controller'"
     - name: sharedHomeClaim
       expression: "'paseo-home'"
+    - name: bootstrapCommand
+      # The chart's session bootstrap Job command, copied exactly from:
+      #   helm template ... | yq 'select(.kind == "Job") | .spec.template.spec.containers[0].command' -o json
+      expression: "['REPLACE_WITH_THE_RENDERED_BOOTSTRAP_COMMAND']"
     - name: sessionClaim
       # The backend's required session PVC. Only its data/ directory is ever mounted.
       expression: "'paseo-workspace-sessions'"
@@ -175,8 +179,33 @@ spec:
               size(c.volumeMounts) == 4 &&
               c.volumeMounts.exists(m, m.name == 'docker-state' && m.mountPath == '/var/lib/docker' && has(m.subPath) && m.subPath == 'docker') &&
               c.volumeMounts.exists(m, m.name == 'docker-state' && m.mountPath == '/var/lib/containerd' && has(m.subPath) && m.subPath == 'containerd'))))
+        ) ||
+        (
+          request.userInfo.username == 'system:serviceaccount:kube-system:job-controller' &&
+          has(object.metadata.ownerReferences) && size(object.metadata.ownerReferences) == 1 &&
+          object.metadata.ownerReferences[0].kind == 'Job' &&
+          object.metadata.ownerReferences[0].name == variables.controller + '-session-bootstrap' &&
+          size(variables.pod.volumes.filter(v, has(v.persistentVolumeClaim))) == 1 &&
+          variables.pod.volumes.exists(v, v.name == 'session-storage' && has(v.persistentVolumeClaim) &&
+            v.persistentVolumeClaim.claimName == variables.sessionClaim) &&
+          size(variables.pod.containers) == 1 &&
+          variables.pod.containers.all(c, c.name == 'bootstrap' &&
+            c.image == 'registry.example.invalid/paseo-controller@sha256:1111111111111111111111111111111111111111111111111111111111111111' &&
+            has(c.command) && c.command == variables.bootstrapCommand && !has(c.args) &&
+            !has(c.env) && !has(c.envFrom) && !has(c.lifecycle) && !has(c.ports) &&
+            has(c.volumeMounts) && size(c.volumeMounts) == 1 &&
+            c.volumeMounts[0].name == 'session-storage' && c.volumeMounts[0].mountPath == '/claim' &&
+            !has(c.volumeMounts[0].subPath) && !has(c.volumeMounts[0].subPathExpr) &&
+            has(c.securityContext) &&
+            has(c.securityContext.runAsUser) && c.securityContext.runAsUser == 10001 &&
+            has(c.securityContext.runAsGroup) && c.securityContext.runAsGroup == 1000 &&
+            has(c.securityContext.runAsNonRoot) && c.securityContext.runAsNonRoot &&
+            has(c.securityContext.allowPrivilegeEscalation) && !c.securityContext.allowPrivilegeEscalation &&
+            has(c.securityContext.capabilities) && c.securityContext.capabilities.drop == ['ALL'] &&
+            (!has(c.securityContext.capabilities.add) || size(c.securityContext.capabilities.add) == 0) &&
+            (!has(c.securityContext.privileged) || !c.securityContext.privileged))
         )
-      message: "The Docker guest admits only its pinned controller deployment and Docker sandbox pod shape."
+      message: "The Docker guest admits only its pinned controller deployment, session bootstrap Job and Docker sandbox pod shape."
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

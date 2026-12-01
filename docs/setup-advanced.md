@@ -302,34 +302,32 @@ Provision a separate retained PVC for each backend. The filesystem must support 
 
 Some NFS servers reject fsync on directories. Longhorn RWX volumes, for example, return `EREMOTEIO`. If the claim is a hard NFS mount of an export you have verified uses `sync`, set `sessionStorage.nfsSyncExport: true`. A server exporting with `sync` commits creates, renames and removals to stable storage before it replies, so the controller then skips directory fsync. The controller still refuses to start if the acknowledged storage is not mounted as NFS, or is mounted `soft` or `softerr`. Do not set it for an `async` export. Without it, the controller keeps requiring directory fsync and refuses to start when that fails. Workloads must not be able to reach the NFS server directly. Block sandbox egress to it, for example port 2049, with a NetworkPolicy.
 
-All session state lives in the claim's `data/` directory. The claim root's owner and mode don't matter: some RWX provisioners reset them, for example Longhorn's share-manager sets the export root to `0777` every time the share starts. Create `data/` once, before the first install, as UID `10001`, the session GID and mode `2700`. The provisioner doesn't touch it. For example, run this from a one-off Job that mounts the claim root at `/claim`:
+All session state lives in the claim's `data/` directory. The claim root's owner and mode don't matter: some RWX provisioners reset them, for example Longhorn's share-manager sets the export root to `0777` every time the share starts.
+
+The chart creates `data/` with a session bootstrap Job. It runs as a Helm `pre-install` and `pre-upgrade` hook, and as an Argo CD `PreSync` hook. The Job runs as UID `10001` and the session GID, with every capability dropped. It creates `data/` if it is missing, sets mode `2700`, and fails if `data/` ends up with any other owner, group or mode. The claim root must be writable by UID `10001`. Longhorn and NFS roots set to `0777`, and earlier Paseo roots owned by `10001`, already are. A fresh block-storage volume usually has a root owned by root with mode `0755`. There, the Job stops and prints the root's owner and mode, and nothing is changed. Prepare such a root once, either on the storage server or with a one-off pod that runs as root before the first install, when the session-claim policy doesn't exist yet. Create `data/` as `10001:<gid>` with mode `2700`, or give UID `10001` write access to the root.
+
+Argo CD runs the Job as a `PreSync` hook, both for charts and for manifests rendered with `helm template`, because `helm template` includes hooks. A selective sync skips hooks. If you use one, run the Job yourself after upgrading the rendered manifests and before the new controller rolls out:
 
 ```sh
-install -d -o 10001 -g <gid> -m 2700 /claim/data   # <gid> is sessionStorage.gid, default 1000
+helm template <release> <chart> -n <namespace> -f values.yaml --show-only templates/session-bootstrap.yaml |
+  kubectl -n <namespace> apply -f -
+kubectl -n <namespace> wait --for=condition=complete --timeout=5m job/<release>-sandbox-controller-session-bootstrap
+kubectl -n <namespace> delete job <release>-sandbox-controller-session-bootstrap
 ```
 
-The controller mounts only `data/`, at `/sessions`, and refuses to start if it is missing or has a different owner or mode. If `data/` is missing, kubelet creates it as root and the controller fails closed. Each pod's `main` container mounts only `data/slots/<pod>`. No workload mounts the claim root: the controller's own mount is pinned to `data`, the controller builds each pod with only its own slot. On Docker backends the admission guards enforce that. On Standard backends, namespace RBAC must stop anyone else from creating pods that mount the session claim. A world-writable claim root therefore exposes nothing that a workload can reach.
+The controller mounts only `data/`, at `/sessions`, and refuses to start if it is missing or has a different owner or mode. If `data/` is missing, kubelet creates it as root and the controller fails closed. Each pod's `main` container mounts only `data/slots/<pod>`.
 
-Anyone who can mount the claim root can still rename or replace `data/`, because the root has no sticky bit. Today that is only a cluster administrator or the bootstrap Job. The controller's mount stays bound to the original directory. New pods resolve `data/slots/<pod>` by path, though, so a replaced `data/` fails closed: the slot is missing or owned by root, and every command exits 126. Keep claim-root mounts restricted to the bootstrap Job.
+**Session-claim admission.** Every backend installs a ValidatingAdmissionPolicy and binding for its namespace, named `paseo-session-claim-<hash>`. Installing a backend therefore needs permission to create cluster-scoped admission policies. The policy applies to any pod that references the session claim, under any volume name, and admits only three shapes:
 
-**Upgrade from v0.7.0 or v0.8.0.** Those versions keep `workspaces/`, `slots/` and `bindings/` in the claim root. Move them once:
+- sandbox pods created by the controller's ServiceAccount, named `sbx-<32 hex>`, carrying the session finalizer, where only `main` mounts the claim, once, at `/var/run/paseo-sessions` with subPath `data/slots/<own name>`, and runs as the sandbox UID and GID;
+- the controller's pods, created by the ReplicaSet controller for the controller's ReplicaSet, with the pinned image and ServiceAccount, running as UID `10001`, with `/sessions` mounted from subPath `data`;
+- the bootstrap Job's pod, created by the Job controller for the chart's Job, with the pinned image and exact command, UID `10001`, the session GID, no capabilities and the claim root at `/claim`.
 
-1. While the old controller is still running, set `warmPoolCount: 0` and stop every workspace on the backend. Wait until no sandbox pod remains. The controller must stay up so that it can clear each pod's finalizer.
-2. Scale the controller to zero.
-3. In a one-off Job that mounts the claim root at `/claim`, run the script below. It stops if a destination already exists, instead of nesting old state inside new state:
+Any other pod that references the claim is denied, whether it comes from a workload controller, Argo CD, a Job or a person. Ephemeral containers are always denied on such pods, so `kubectl debug` cannot reach the claim through a sandbox pod's volume. Updates must leave the pod spec unchanged; metadata changes such as finalizer removal stay allowed. If your cluster doesn't use per-controller ServiceAccount credentials, set `controller.profile.admission.replicaSetControllerUsername` and `jobControllerUsername` to the usernames shown in the API server audit log. On Docker backends with guest admission, the Docker guard also admits the bootstrap Job's pod.
 
-   ```sh
-   set -e
-   install -d -o 10001 -g <gid> -m 2700 /claim/data
-   for d in workspaces slots bindings; do
-     [ -e "/claim/$d" ] || continue
-     if [ -e "/claim/data/$d" ]; then echo "data/$d already exists; merge by hand" >&2; exit 1; fi
-     mv -T "/claim/$d" "/claim/data/$d"
-   done
-   ```
+Anyone who can bypass admission, such as a cluster administrator, can still mount the claim root and rename or replace `data/`, because the root has no sticky bit. The controller's mount stays bound to the original directory. New pods resolve `data/slots/<pod>` by path, though, so a replaced `data/` fails closed: the slot is missing or owned by root, and every command exits 126.
 
-   Each `mv` is an atomic rename on the same filesystem. Nothing is deleted.
-4. Upgrade the backend and restore `warmPoolCount`.
+**Upgrade from v0.7.0 or v0.8.0.** Those versions keep `workspaces/`, `slots/` and `bindings/` in the claim root. The bootstrap Job moves them into `data/` with atomic renames, but only once the root's `slots/` and `bindings/` are empty, which means the backend is drained. Otherwise it fails the upgrade and asks you to drain. It never deletes anything, and it stops rather than nesting old state inside an existing `data/<dir>`. Before upgrading, while the old controller is still running, set `warmPoolCount: 0` and stop every workspace on the backend. Wait until no sandbox pod remains, so that the controller can clear each pod's finalizer. Then upgrade, and restore `warmPoolCount`.
 
 `data/` holds three directories, all owned by the controller:
 

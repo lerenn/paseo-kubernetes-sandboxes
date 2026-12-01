@@ -1,0 +1,178 @@
+// Checks the chart's session-claim admission policy on a disposable cluster.
+// Usage: node examples/session-admission/test.mjs <admin kubeconfig>
+// Pod requests are server-side dry-runs, except one sandbox pod that is created to test
+// ephemeral containers and finalizer removal, then removed.
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { setTimeout } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { buildPod } from "../../controller/pod.mjs";
+import { createPolicy } from "../../controller/policy.mjs";
+
+const [kubeconfig] = process.argv.slice(2);
+if (!kubeconfig) throw new Error("Pass the kubeconfig for a disposable Kubernetes cluster.");
+const namespace = "paseo-session-guard";
+const release = "standard";
+const root = fileURLToPath(new URL("../..", import.meta.url));
+
+function run(command, args, { input, denied } = {}) {
+  const result = spawnSync(command, args, { input, encoding: "utf8", cwd: root });
+  if (result.error) throw result.error;
+  if (denied) {
+    assert.notEqual(result.status, 0, `expected a denial: ${result.stdout}`);
+    assert.match(result.stderr, denied);
+  } else {
+    assert.equal(result.status, 0, result.stderr);
+  }
+  return result.stdout;
+}
+const kubectl = (args, options) => run("kubectl", ["--kubeconfig", kubeconfig, "--request-timeout=10s", ...args], options);
+
+const values = run("scripts/helm-installation", ["config/installation-values.example.yaml", "standard"]);
+const rendered = run("helm", ["template", release, "charts/paseo-sandboxes", "-n", namespace, "-f", "-"], { input: values });
+const objects = rendered.split(/^---$/m).map((doc) => doc.trim()).filter(Boolean)
+  .map((doc) => JSON.parse(run("yq", ["-o=json", "."], { input: doc }))).filter(Boolean);
+const find = (kind) => objects.filter((object) => object.kind === kind);
+const [policy] = find("ValidatingAdmissionPolicy");
+const [binding] = find("ValidatingAdmissionPolicyBinding");
+const [deployment] = find("Deployment");
+const [job] = find("Job");
+const config = JSON.parse(find("ConfigMap").find((map) => map.data?.["config.json"]).data["config.json"]);
+const controller = deployment.metadata.name;
+const [profileName] = Object.keys(config.profiles);
+const profile = createPolicy(config).profileFor(Object.keys(config.principals)[0], profileName);
+const claim = profile.sessionPersistence.claimName;
+assert.ok(policy && binding && job, "Every backend renders the session-claim policy, binding and bootstrap Job.");
+
+const users = {
+  controller: `system:serviceaccount:${namespace}:${controller}`,
+  replicaSet: "system:serviceaccount:kube-system:replicaset-controller",
+  job: "system:serviceaccount:kube-system:job-controller",
+  intruder: "system:serviceaccount:argocd:argocd-application-controller",
+};
+kubectl(["create", "namespace", namespace]);
+kubectl(["-n", namespace, "create", "serviceaccount", controller]);
+for (const [name, user] of Object.entries(users)) {
+  kubectl(["-n", namespace, "create", "role", name, "--verb=create,get,patch,update", "--resource=pods,pods/ephemeralcontainers"]);
+  kubectl(["-n", namespace, "create", "rolebinding", name, "--role=" + name, "--user=" + user]);
+}
+kubectl(["apply", "-f", "-"], { input: JSON.stringify({ apiVersion: "v1", kind: "List", items: [policy, binding] }) });
+
+const denied = /Only Paseo sandbox pods|ephemeral containers/;
+const dryRun = (pod, user, options) =>
+  kubectl(["--as", user, "-n", namespace, "create", "--dry-run=server", "-o", "json", "-f", "-"],
+    { input: JSON.stringify(pod), ...options });
+async function eventually(check) {
+  const deadline = Date.now() + 15_000;
+  for (;;) {
+    try { return check(); } catch (error) {
+      if (Date.now() >= deadline) throw error;
+      await setTimeout(250);
+    }
+  }
+}
+
+// Pod shapes as the controller, the ReplicaSet controller and the Job controller create them.
+const sandboxName = "sbx-" + "a".repeat(32);
+const sandbox = () => buildPod(sandboxName, "daemon", profileName, profile, { root: profile.worktree.basePath + "/example" },
+  { apiVersion: "v1", kind: "Service", name: controller, uid: "00000000-0000-4000-a000-000000000000" });
+const fromTemplate = (template, name, owner) => ({
+  apiVersion: "v1", kind: "Pod",
+  metadata: { name, ...structuredClone(template.metadata ?? {}), ownerReferences: [owner] },
+  spec: structuredClone(template.spec),
+});
+const controllerPod = () => fromTemplate(deployment.spec.template, controller + "-6f9d7c8b5-x2x2x",
+  { apiVersion: "apps/v1", kind: "ReplicaSet", name: controller + "-6f9d7c8b5", uid: "fixture", controller: true });
+const bootstrapPod = () => fromTemplate(job.spec.template, job.metadata.name + "-abcde",
+  { apiVersion: "batch/v1", kind: "Job", name: job.metadata.name, uid: "fixture", controller: true });
+const sessionMount = (pod, container = 0) => pod.spec.containers[container].volumeMounts.find((m) => m.name === "session-storage");
+
+// The three allowed shapes, and nothing else that references the claim.
+dryRun(sandbox(), users.intruder, { denied });
+dryRun(controllerPod(), users.intruder, { denied });
+dryRun(bootstrapPod(), users.intruder, { denied });
+await eventually(() => dryRun(sandbox(), users.controller));
+dryRun(controllerPod(), users.replicaSet);
+dryRun(bootstrapPod(), users.job);
+
+const unrelated = { apiVersion: "v1", kind: "Pod", metadata: { name: "unrelated" },
+  spec: { containers: [{ name: "app", image: "registry.example.invalid/app:1" }] } };
+dryRun(unrelated, users.intruder);
+const workload = { apiVersion: "v1", kind: "Pod", metadata: { name: "backup",
+  ownerReferences: [{ apiVersion: "apps/v1", kind: "ReplicaSet", name: "backup-1", uid: "fixture" }] },
+  spec: { volumes: [{ name: "anything", persistentVolumeClaim: { claimName: claim } }],
+    containers: [{ name: "app", image: "registry.example.invalid/app:1", volumeMounts: [{ name: "anything", mountPath: "/data" }] }] } };
+await eventually(() => dryRun(workload, users.replicaSet, { denied }));
+dryRun(workload, users.job, { denied });
+dryRun(workload, users.controller, { denied });
+
+for (const change of [
+  (p) => { delete sessionMount(p).subPath; },
+  (p) => { sessionMount(p).subPath = "data"; },
+  (p) => { sessionMount(p).subPath = "data/slots/sbx-" + "b".repeat(32); },
+  (p) => { delete sessionMount(p).subPath; sessionMount(p).subPathExpr = "data/slots/$(POD)"; },
+  (p) => { sessionMount(p).mountPath = "/claim"; },
+  (p) => { p.spec.containers[0].volumeMounts.push({ name: "session-storage", mountPath: "/root-view" }); },
+  (p) => { p.spec.volumes.push({ name: "second", persistentVolumeClaim: { claimName: claim } }); },
+  (p) => { p.spec.volumes.find((v) => v.name === "session-storage").name = "renamed";
+    sessionMount(p).name = "renamed"; },
+  (p) => { p.spec.containers.push({ name: "sidecar", image: "registry.example.invalid/app:1",
+    volumeMounts: [{ name: "session-storage", mountPath: "/s", subPath: "data/slots/" + sandboxName }] }); },
+  (p) => { p.spec.initContainers = [{ name: "init", image: "registry.example.invalid/app:1",
+    volumeMounts: [{ name: "session-storage", mountPath: "/s" }] }]; },
+  (p) => { p.metadata.finalizers = []; },
+  (p) => { p.spec.containers[0].securityContext.runAsUser = 10001; },
+  (p) => { p.spec.containers[0].securityContext.runAsGroup = 0; },
+  (p) => { p.spec.containers[0].securityContext.privileged = true; },
+  (p) => { p.metadata.name = "not-a-sandbox"; },
+]) {
+  const pod = sandbox();
+  change(pod);
+  dryRun(pod, users.controller, { denied: /Only Paseo sandbox pods|Invalid value|must be unique|Forbidden/ });
+}
+for (const change of [
+  (p) => { delete sessionMount(p).subPath; },
+  (p) => { sessionMount(p).subPath = "data/slots"; },
+  (p) => { p.spec.containers[0].image = "registry.example.invalid/other:1"; },
+  (p) => { p.spec.containers[0].securityContext.runAsUser = 0; },
+  (p) => { p.spec.serviceAccountName = "default"; },
+  (p) => { p.spec.initContainers = [{ name: "init", image: p.spec.containers[0].image }]; },
+]) {
+  const pod = controllerPod();
+  change(pod);
+  dryRun(pod, users.replicaSet, { denied });
+}
+for (const change of [
+  (p) => { p.spec.containers[0].command[2] += "\nrm -rf /claim/data"; },
+  (p) => { p.spec.containers[0].args = ["extra"]; },
+  (p) => { p.spec.containers[0].securityContext.capabilities.add = ["DAC_OVERRIDE"]; },
+  (p) => { p.spec.containers[0].securityContext.runAsUser = 0; },
+  (p) => { p.spec.containers[0].securityContext.allowPrivilegeEscalation = true; },
+  (p) => { sessionMount(p).subPath = "data"; },
+  (p) => { p.spec.containers[0].env = [{ name: "X", value: "1" }]; },
+  (p) => { p.metadata.ownerReferences[0].name = "other-job"; },
+]) {
+  const pod = bootstrapPod();
+  change(pod);
+  dryRun(pod, users.job, { denied });
+}
+
+// A real sandbox pod: debug containers cannot reach the claim, and the controller can
+// still remove its finalizer while the spec stays frozen.
+const live = sandbox();
+live.metadata.ownerReferences = [];
+kubectl(["--as", users.controller, "-n", namespace, "create", "-f", "-"], { input: JSON.stringify(live) });
+kubectl(["-n", namespace, "patch", "pod", sandboxName, "--subresource=ephemeralcontainers", "--type=strategic",
+  "--dry-run=server", "-p", JSON.stringify({ spec: { ephemeralContainers: [{ name: "debug", image: "busybox",
+    volumeMounts: [{ name: "session-storage", mountPath: "/everything" }] }] } })], { denied: /ephemeral containers/ });
+kubectl(["-n", namespace, "patch", "pod", sandboxName, "--subresource=ephemeralcontainers", "--type=strategic",
+  "--dry-run=server", "-p", JSON.stringify({ spec: { ephemeralContainers: [{ name: "debug", image: "busybox" }] } })],
+  { denied: /ephemeral containers/ });
+kubectl(["--as", users.controller, "-n", namespace, "patch", "pod", sandboxName, "--type=json", "--dry-run=server",
+  "-p", JSON.stringify([{ op: "remove", path: "/metadata/finalizers" }])]);
+kubectl(["-n", namespace, "patch", "pod", sandboxName, "--type=json",
+  "-p", JSON.stringify([{ op: "remove", path: "/metadata/finalizers" }])]);
+kubectl(["-n", namespace, "delete", "pod", sandboxName, "--ignore-not-found", "--grace-period=0", "--force", "--wait=false"]);
+kubectl(["delete", "-f", "-"], { input: JSON.stringify({ apiVersion: "v1", kind: "List", items: [binding, policy] }) });
+kubectl(["delete", "namespace", namespace, "--wait=false"]);
+console.log("Session-claim admission allowed only the sandbox, controller and bootstrap shapes, and denied ephemeral containers.");
