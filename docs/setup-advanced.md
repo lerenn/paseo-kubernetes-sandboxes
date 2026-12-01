@@ -331,7 +331,7 @@ Any other pod that references the claim is denied, whether it comes from a workl
 helm template <release> <chart> -n <namespace> -f values.yaml --show-only templates/docker-admission.yaml | kubectl apply -f -
 ```
 
-On sandbox pods, the Docker guard freezes every `paseo.dev/*` annotation and label and the `app.kubernetes.io/managed-by` and `app.kubernetes.io/instance` labels, in both directions. The only exception is the one-time `paseo.dev/assignment` label, which the controller adds when it claims a warm pod. Other annotations and labels may change, so metadata that vCluster or a CNI add after creation, such as Multus network status, is accepted.
+On sandbox pods, the Docker guard freezes every `paseo.dev/*` annotation and label and the `app.kubernetes.io/managed-by` and `app.kubernetes.io/instance` labels, in both directions. The only exception is the one-time `paseo.dev/assignment` label, which the controller adds when it claims a warm pod. Other annotations and labels may change, so metadata that vCluster or a CNI add after creation, such as Multus network status, is accepted. Select sandbox pods in NetworkPolicies and Services only by these frozen labels, `paseo.dev/*` and `app.kubernetes.io/managed-by` or `instance`. Anyone who can patch pods could add other labels to a sandbox pod and move it into a more permissive policy.
 
 **Trust boundary.** The policy checks pod shapes, not every route to the data. Treat these as access to all session data on the backend, and grant them only to trusted operators:
 
