@@ -97,8 +97,17 @@
     {{- $_ := set $profile "mcpRelay" (dict "upstreamURL" $relay.upstreamURL "caSecretName" $relay.caSecretName "image" (include "sandbox.image" $)) -}}
   {{- end -}}
   {{- $_ := unset $profile "mcpRelayEnabled" -}}
-  {{- if not (hasKey $profile "trustedSharedProjects") -}}
-    {{- $_ := unset $profile "warmPoolCount" -}}
+  {{- if hasKey $profile "trustedSharedProjects" -}}
+    {{- fail (printf "Profile %s: trustedSharedProjects was removed. Each warm pod now mounts exactly one prepared checkout, so delete trustedSharedProjects and keep warmPoolCount (see docs/setup-advanced.md#warm-pods)." $name) -}}
+  {{- end -}}
+  {{- if hasKey $profile "warmPoolCount" -}}
+    {{- $count := toJson $profile.warmPoolCount -}}
+    {{- if or (not (regexMatch "^(0|[1-9][0-9]{0,3})$" $count)) (gt (int64 $count) 64) -}}
+      {{- fail (printf "Profile %s warmPoolCount must be an integer between 0 and 64." $name) -}}
+    {{- end -}}
+    {{- if eq $count "0" -}}
+      {{- $_ := unset $profile "warmPoolCount" -}}
+    {{- end -}}
   {{- end -}}
   {{- if and $profile.sharedHome (hasKey $profile.sharedHome "providers") -}}
     {{- $providers := $profile.sharedHome.providers -}}

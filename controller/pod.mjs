@@ -14,6 +14,7 @@ export const label = {
   principal: "paseo.dev/principal",
   assignment: "paseo.dev/assignment",
   pool: "paseo.dev/pool",
+  reservation: "paseo.dev/reservation",
 };
 
 function restrictedContainer(container) {

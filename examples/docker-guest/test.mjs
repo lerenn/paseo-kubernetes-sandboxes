@@ -214,6 +214,9 @@ if (generated) {
   assert.notEqual(extraProfile.status, 0);
   assert.match(extraProfile.stderr, /Split the legacy profiles map/);
 
+  const warm = helm({ ...enabled, warmPoolCount: 2 });
+  assert.equal(warm.status, 0, warm.stderr);
+  assert.match(warm.stdout, /'paseo\.dev\/assignment' in object\.metadata\.labels/);
   const invalid = helm({ ...enabled, image: "registry.example.invalid/workspace:latest" });
   assert.notEqual(invalid.status, 0);
   assert.match(invalid.stderr, /requires digest-pinned/);
@@ -235,7 +238,7 @@ for (const [namespace, username, name] of [
   [guest, "test-author", "alternate-author"],
   [standard, identity, "test-author"],
 ]) {
-  install(["-n", namespace, "create", "role", name, "--verb=create,get,patch", "--resource=pods"]);
+  install(["-n", namespace, "create", "role", name, "--verb=create,get,patch,delete", "--resource=pods"]);
   install(["-n", namespace, "create", "rolebinding", name, "--role=" + name, "--user=" + username]);
 }
 install(["-n", guest, "create", "serviceaccount", controller]);
@@ -285,6 +288,35 @@ for (const change of [
   Object.assign(changedExecution.spec.containers[1], change);
   dryRun(changedExecution, { denied: policyDenial });
 }
+// A warm pod is created before any workspace exists and may only gain its assignment label, once,
+// from the controller. Spec, annotations, owner references and every other label stay frozen.
+const warmPod = pod(gitPath);
+warmPod.metadata.name = "sbx-" + "1".repeat(32);
+// A real owner keeps the garbage collector from deleting the fixture while it is patched.
+install(["-n", guest, "create", "service", "clusterip", controller, "--clusterip=None"]);
+warmPod.metadata.ownerReferences[0].uid = JSON.parse(kubectl(["-n", guest, "get", "service", controller, "-o", "json"])).metadata.uid;
+Object.assign(warmPod.metadata.labels, { "paseo.dev/pool": profileName, "paseo.dev/reservation": "a".repeat(32) });
+warmPod.metadata.annotations["paseo.dev/pool-revision"] = "b".repeat(64);
+kubectl(["--as", identity, "-n", guest, "create", "-f", "-"], { input: JSON.stringify(warmPod) });
+const updateDenial = /may only gain its workspace assignment once/;
+function patchWarm(patch, { user = identity, denied, dryRun = true } = {}) {
+  return kubectl(["--as", user, "-n", guest, "patch", "pod", warmPod.metadata.name, "--type=merge",
+    ...(dryRun ? ["--dry-run=server"] : []), "-p", JSON.stringify(patch)], { denied });
+}
+const assign = (value) => ({ metadata: { labels: { "paseo.dev/assignment": value } } });
+patchWarm(assign("sbx-" + "2".repeat(32)));
+patchWarm(assign("sbx-" + "2".repeat(32)), { user: "test-author", denied: updateDenial });
+patchWarm(assign("not-a-sandbox"), { denied: updateDenial });
+patchWarm({ metadata: { labels: { "paseo.dev/assignment": "sbx-" + "2".repeat(32), "paseo.dev/pool": "other" } } }, { denied: updateDenial });
+patchWarm({ metadata: { labels: { "paseo.dev/assignment": "sbx-" + "2".repeat(32) },
+  annotations: { "paseo.dev/worktree": profile.worktree.basePath + "/other" } } }, { denied: updateDenial });
+patchWarm({ metadata: { labels: { "paseo.dev/reservation": null } } }, { denied: updateDenial });
+patchWarm(assign("sbx-" + "2".repeat(32)), { dryRun: false });
+patchWarm(assign("sbx-" + "3".repeat(32)), { denied: updateDenial });
+patchWarm({ metadata: { labels: { "paseo.dev/assignment": null } } }, { denied: updateDenial });
+kubectl(["--as", identity, "-n", guest, "delete", "pod", warmPod.metadata.name, "--wait=false"]);
+kubectl(["-n", guest, "delete", "service", controller, "--wait=false"]);
+
 const typeChecking = JSON.parse(kubectl(["get", "validatingadmissionpolicy", policyName, "-o", "json"]));
 // Standalone API servers may omit policy status when the controller manager is absent.
 assert.deepEqual(typeChecking.status?.typeChecking?.expressionWarnings ?? [], []);

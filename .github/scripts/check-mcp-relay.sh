@@ -24,9 +24,8 @@ if helm template standard "$chart" -n standard -f "$RUNNER_TEMP/standard-values.
   exit 1
 fi
 
+# Warm pods are built by the controller with the same relay sidecar as cold pods; the chart renders no warm workload.
 helm template standard "$chart" -n standard -f "$RUNNER_TEMP/standard-values.yaml" \
   --set "$relay.upstreamURL=$endpoint,$relay.caSecretName=paseo-mcp-ca,controller.profile.warmPoolCount=1" |
-  yq -e 'select(.kind == "Deployment" and .metadata.annotations."paseo.dev/profile") |
-    .spec.template.spec | (.containers[1].name == "mcp-relay" and
-    .containers[1].readinessProbe.exec.command[2] == "--probe" and
-    .volumes[0].secret.secretName == "paseo-mcp-ca")' | grep -qx true
+  yq -e 'select(.kind == "Deployment" and .metadata.annotations."paseo.dev/profile")' | grep -q . && exit 1
+true

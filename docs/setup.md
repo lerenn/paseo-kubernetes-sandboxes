@@ -50,7 +50,7 @@ Set **Default for new workspaces** in the Profiles tab to preselect an authorize
 - [Optional profile mounts](setup-advanced.md#optional-profile-mounts)
 - [Workspace session persistence](setup-advanced.md#workspace-session-persistence)
 - [Existing workspaces](setup-advanced.md#existing-workspaces)
-- <a name="trusted-shared-project-standby-pods"></a>[Trusted shared-project standby pods](setup-advanced.md#trusted-shared-project-standby-pods)
+- <a name="warm-pods"></a>[Warm pods and prepared checkouts](setup-advanced.md#warm-pods)
 - <a name="optional-shared-daemon-home"></a>[Shared daemon home and migration](setup-advanced.md#optional-shared-daemon-home)
 - <a name="migrate-an-existing-daemon-home"></a>[Migrate an existing daemon home](setup-advanced.md#migrate-an-existing-daemon-home)
 - <a name="optional-docker-profile-for-trusted-workspaces"></a>[Docker install and admission](setup-advanced.md#optional-docker-profile-for-trusted-workspaces)
@@ -60,4 +60,3 @@ Set **Default for new workspaces** in the Profiles tab to preselect an authorize
 - <a name="paseo-mcp-tools-in-sandboxes"></a>[Paseo MCP relay](setup-advanced.md#paseo-mcp-tools-in-sandboxes)
 - <a name="lifecycle"></a>[Sandbox lifecycle](setup-advanced.md#lifecycle)
 - <a name="upgrade-from-direct-connections"></a>[Upgrade from direct connections](setup-advanced.md#upgrade-from-direct-connections)
-- [Prepared checkouts](setup-advanced.md#prepared-checkouts)

@@ -133,7 +133,7 @@ function MountDetails({ theme, revision, target }: {
             <Text style={text}>The controller resolves base destinations for each workspace or project.</Text>}
           {mounts.optional.length === 0 && <Text style={text}>No optional mounts are approved for this profile.</Text>}
           {mounts.editable && <Text style={text}>Mount edits apply to new pods. Assigned pods use their current mounts until recreation.
-            {mounts.warm ? " The controller replaces unclaimed standbys for this profile." : ""}</Text>}
+            {mounts.warm ? " The controller replaces unclaimed warm pods for this profile." : ""}</Text>}
         </>
       )}
     </View>

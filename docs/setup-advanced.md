@@ -12,33 +12,7 @@ Linked Git worktrees also need a `repository` mapping. The controller mounts the
 
 Set CPU, memory and ephemeral-storage requests and limits in `container.resources` for the main container, `sidecars[].resources` for ordinary sidecars, `docker.resources` for the managed Docker sidecar, and `podSpec.initContainers[].resources` for init containers. The Profiles table lists these administrator-configured values per container starting with controller and plugin v0.5.6. **Unset** means the field is omitted from the container configuration. Kubernetes admission can supply defaults. **Unavailable from controller** means the controller did not return resource metadata.
 
-Set `controller.profile.warmPoolCount` to the number of standby replicas for that backend profile. Omit it or set it to `0` to disable warming. Helm manages a separate Deployment that pulls only the profile's main image. Starting with chart v0.6.7, the Deployment and its standby pods use the `sbx-warm-` prefix. The pods carry the `app.kubernetes.io/component=image-warmer` label and belong to the Deployment through its ReplicaSet. During an upgrade, prune the previous standby Deployment if your GitOps configuration leaves it in place. Standby pods use a non-root shell and carry no workspace volumes, workload credentials, init containers or sidecars. Kubernetes can use the profile's image pull secret references to fetch a private image. Warming a Docker profile only pulls its main image and leaves the Docker daemon off.
-
-The standby Deployment uses the profile's node placement settings and runtime class. Review placement rules that depend on pod labels, and ensure namespace admission and quotas allow these pods. Each workspace still gets a fresh pod with its exact worktree `subPath`. The scheduler places it normally. When a node already has the image and uses `IfNotPresent`, the kubelet reports that the image is already present on the machine. A workspace can land on a different node, and the cache and registry remain subject to the image pull policy. Scheduling, volume mounts, image checks, sidecar readiness and startup can still add latency. Changing the count updates only the standby Deployment and leaves the controller's workspace profile configuration intact.
-
-### Trusted shared-project standby pods
-
-Set `trustedSharedProjects` and a positive `warmPoolCount` on a non-Docker backend profile to keep prestarted workspace pods. Use a dedicated Gateway principal and backend principal for one Paseo daemon. Grant the profile only to workspaces that trust one another with write access. Every claimed pod can access the entire configured worktree root and all registered project directories in that daemon's published inventory. A claimed pod retains those mounts until it stops.
-
-```yaml
-warmPoolCount: 1
-worktree:
-  claimName: paseo-worktrees
-  basePath: /srv/paseo/worktrees
-  subPath: worktrees
-trustedSharedProjects:
-  daemonHome: /home/paseo
-  projects:
-    - claimName: paseo-projects
-      basePath: /srv/paseo/projects
-      subPath: projects
-```
-
-A dedicated non-hidden project base such as `/home/paseo/src` can hold projects under the daemon home. The controller mounts the mapped projects individually. Each registered project below `/srv/paseo/projects` is mounted at its original absolute path. For example, `/srv/paseo/projects/app` mounts `projects/app` from the claim shown above. A linked worktree can use the `.git` directory already inside a mounted project. Set a separate `repository` mapping when the common Git directory lives elsewhere. Verify with the storage operator that each PVC and daemon path refers to the same backing directory, that their permissions allow the intended writes, and that no export aliases unrelated projects, daemon state or credentials. Mount only explicitly selected provider files with `sharedHome`. The Standard image needs its harness binaries installed and any configured provider files prepared before deployment.
-
-On the Paseo daemon, set `PASEO_SANDBOX_PROJECT_CLI` to the absolute path to the Paseo CLI, and `PASEO_SANDBOX_PROJECT_DAEMON` to the daemon's explicit local endpoint, such as `127.0.0.1:6767` on Lab. Set `PASEO_SANDBOX_PROVIDER_FILES` to a JSON array of the canonical daemon-side paths of the mounted provider credential and configuration files. Use `[]` for an image that uses no file-backed provider configuration. These are daemon environment variables inherited by the plugin process. The plugin reads the authoritative project registry while idle and before launch, and publishes file metadata revisions without transmitting file contents. If a registered checkout has an invalid path or lacks a unique PVC mapping, the pool stops issuing new assignments until the inventory is valid again.
-
-A new workspace waits for an eligible Ready pod and starts its commands there. The controller replenishes the pool after assignment. Reusable pods use `sbx-<id>` names. The `paseo.dev/pool` label identifies the pool, and `paseo.dev/assignment` marks a claimed pod. Pods created before this naming change keep their original names. Changes to project inventory and provider file revisions replace unclaimed standbys. Stop a claimed workspace to switch it to a new set of mounts. Set the count to zero to disable new standby assignments. Profiles without `trustedSharedProjects` keep per-workspace mounts and can use image warming. Docker profiles use per-workspace mounts.
+Set `controller.profile.warmPoolCount` (0–64) to keep that many warm pods for the backend profile. Each warm pod mounts one checkout prepared for **New workspace**; see [Warm pods and prepared checkouts](#warm-pods). Omit it or set it to `0` to start every sandbox cold.
 
 Ephemeral storage covers local pod storage usage such as writable layers, logs and disk-backed `emptyDir` volumes. Persistent worktrees and repositories use shared RWX PVCs. `docker.sizeLimit` caps the separate Docker state `emptyDir` volume and is configured separately from container ephemeral-storage requests and limits.
 
@@ -116,7 +90,7 @@ controller:
       replicaSetControllerUsername: system:serviceaccount:kube-system:replicaset-controller
 ```
 
-Set `image` for the controller, `controller.image` for the workspace, and `controller.profile.docker.image` for the sidecar to approved digest references. Configure a single Docker profile, with `warmPoolCount: 0`, the default workspace ServiceAccount, and controller-managed volumes. Use workspace path components that start with an ASCII letter, digit, underscore or hyphen and contain only those characters and dots. The policy uses the resolved claim and path mappings, provider mounts and Docker parameters from that release. The namespace-scoped Deny binding denies other Pods there. The example shows the default ReplicaSet controller username. If your distribution uses a different API identity, confirm it with the cluster operator and set `replicaSetControllerUsername` explicitly.
+Set `image` for the controller, `controller.image` for the workspace, and `controller.profile.docker.image` for the sidecar to approved digest references. Configure a single Docker profile with the default workspace ServiceAccount and controller-managed volumes. `warmPoolCount` may be positive: warm Docker pods have the same shape as cold ones, and the policy lets the controller add a warm pod's `paseo.dev/assignment` label once, leaving the spec, annotations, owner references and every other label unchanged. Use workspace path components that start with an ASCII letter, digit, underscore or hyphen and contain only those characters and dots. The policy uses the resolved claim and path mappings, provider mounts and Docker parameters from that release. The namespace-scoped Deny binding denies other Pods there. The example shows the default ReplicaSet controller username. If your distribution uses a different API identity, confirm it with the cluster operator and set `replicaSetControllerUsername` explicitly.
 
 The chart carries forward a legacy root `docker.admission` guard when its selector matches the sole profile ID. When rewriting the values, copy the guard settings to `controller.profile.admission` and remove the legacy block and its `profile` selector. Check that the same policy and Deny binding render before upgrading.
 
@@ -277,7 +251,7 @@ Configuring both settings enables the relay on all profiles on that backend. Set
 Leaving both settings empty preserves the existing profiles and pod shape on upgrade.
 
 The relay uses the controller image and listens at `127.0.0.1:6767` inside each
-workspace and standby pod, including claimable trusted Standard standby pods. It accepts only
+workspace and warm pod. It accepts only
 `/mcp/agents` and streams MCP requests and responses. Paseo still authenticates requests
 and uses the caller ID supplied by its existing provider configuration. The relay
 requires no new token or provider configuration. A pod becomes Ready when a probe
@@ -300,7 +274,7 @@ To allow edits, define exact entries in `controllers.<id>.profile.optionalMounts
 
 Provision the PVC and its approved paths before enabling the option. Keep the claim limited to approved data, and keep subpath parent directories under administrator control. Reserve `allowSensitive: true` for explicitly approved credential or hidden paths. Kubernetes resolves subpaths inside the PVC.
 
-Selections persist per backend principal and profile in a dedicated controller ConfigMap. Keep the ConfigMap across controller upgrades. A change replaces unclaimed standbys for that profile and principal. Assigned pods use their current mounts until recreation.
+Selections persist per backend principal and profile in a dedicated controller ConfigMap. Keep the ConfigMap across controller upgrades. A change replaces unclaimed warm pods for that profile and principal. Assigned pods use their current mounts until recreation.
 
 ### Workspace session persistence
 
@@ -366,21 +340,25 @@ Assigned workspace launches require the saved Gateway and its profile grant. To 
 
 For pre-0.5 clone-mode workspaces, preserve pod-local changes and move the checkout to shared storage before enabling launches. Inventory earlier pods, RBAC, SSH Secrets and per-sandbox PVCs before removal.
 
-## Prepared checkouts
+## Warm pods and prepared checkouts
+<a name="warm-pods"></a><a name="prepared-checkouts"></a>
 
-When a registered Git project and branch are selected in **New workspace**,
-the plugin can prepare a checkout on the daemon while the draft is open.
-Preparation uses the selected base ref and the local Git cache. It works
-independently of the **Execution** selection. The daemon checks the base again
-at creation and uses normal Git creation if the checkout is missing, stale,
-or cannot move to the requested worktree location. Checkout of existing branches
-and change requests follows Paseo's normal creation path.
+Every profile, Standard or Docker, uses one lifecycle:
 
-Paseo owns the claimed worktree and runs its native project setup with the
-selected execution route. Unclaimed checkouts expire. Cleanup only removes clean,
-detached checkouts that still match their recorded commit. The legacy
-`sandbox-prepared-worktree.json` is no longer used. Existing workspaces and
-legacy checkouts retain their existing ownership.
+1. **Prepare.** In **New workspace**, choosing a registered Git project and base branch tells the daemon its target, together with the selected **Execution**. The plugin creates a detached checkout at its final path, `<PASEO_HOME>/worktrees/<project hash>/<id>`, which is the layout Paseo uses for its own worktrees. It does not run repository hooks. The checkout's Git metadata is parked under `<repository>/.git/paseo-sandbox-reserved/<id>`, so `git worktree list` and Paseo do not show it while it is reserved.
+2. **Warm pod.** For each controller profile with `warmPoolCount: N`, the plugin keeps N reserved checkouts and publishes them to the controller. For each one, the controller creates one pod with exactly the mounts a cold launch of that checkout gets: the worktree at its path and the repository's `.git` directory, in the main container and in every container that mounts the worktree, including the Docker sidecar. Warm pods are named `sbx-<id>` and carry the labels `paseo.dev/pool=<profile>` and `paseo.dev/reservation=<id>`.
+3. **Claim.** When a workspace is created from that project and base, Paseo's worktree manager hands it a reserved checkout. The plugin restores the Git metadata, checks that the checkout is untouched and that the base still points to the prepared commit, then creates the workspace branch in place. The path, inode and index stay the same. Paseo then adopts the worktree and runs its native setup with the selected Execution. The first launch claims the warm pod reserved for that checkout by adding its `paseo.dev/assignment` label, keeping the same pod and UID. Pods are never reassigned.
+4. **Fallback.** If there is no reserved checkout, or a check fails, Paseo checks out normally. If the claimed checkout has no warm pod for the selected profile, the sandbox starts cold with the same exact mounts. Checkouts of existing branches and change requests always use Paseo's normal path.
+
+**How the pool picks a project and base.** Each New workspace draft and each created workspace records its (project, base branch) as the most recent target for its Execution profile. A profile with `warmPoolCount: N` assigns its N slots round-robin to its N most recently used targets. A target expires after 7 days without use. After a claim, the pool prepares a replacement for the same target. A draft whose target has no reserved checkout yet also gets one unbound checkout for 10 minutes, so Local and cold launches still skip the Git checkout. The draft's Execution decides which reserved checkout a new workspace claims first.
+
+**Cleanup.** The plugin removes an unclaimed checkout only while it is still clean, detached at its recorded commit, and still points at its own metadata: when its target ages out, its pool is disabled, or it is replaced. A checkout that fails these checks is kept and marked retained, never deleted. After a restart, interrupted preparations and claims are finished or rolled back, and orphaned parked metadata is swept by the same rules. Claimed checkouts belong to their workspace and are never touched again. The controller deletes unassigned warm pods whose reservation disappears, whose paths no longer match, or whose profile, provider files or optional mounts changed. It never deletes assigned pods.
+
+**Upgrading from trusted shared-project standbys.** `trustedSharedProjects` and the image-warmer Deployment were removed. Rendering a profile that still sets `trustedSharedProjects` fails with a migration message. Delete the setting and keep `warmPoolCount`. Unassigned standbys from the old pool have no reservation, and the controller deletes them on its first reconcile. Assigned pods keep running until their workspace stops. The daemon variables `PASEO_SANDBOX_PROJECT_CLI` and `PASEO_SANDBOX_PROJECT_DAEMON` are no longer read. Image pre-pulling was dropped, so a miss (a target outside the recent list, or a profile mismatch) is a normal cold start, including any image pull on a new node.
+
+Paseo 0.18 has no API for adopting a reserved worktree. Parking the metadata is how the plugin works within that limit. [The proposed native API](paseo-worktree-reservations.md) would replace parking.
+
+Set `PASEO_SANDBOX_PROVIDER_FILES` on the daemon to a JSON array of the canonical daemon-side paths of mounted provider files, or `[]`. Warm pods are replaced when these files change. Single-file mounts keep the inode they were created with.
 
 Grant Git credential access per profile with explicit read-only
 `controller.profile.sharedHome.mounts` entries for only the helper
@@ -391,5 +369,5 @@ Gateway connection ID and profile ID, for example
 `{"standard":{"standard":["/home/paseo/.config/git-credentials/sandbox"]}}`.
 Use the canonical daemon paths of the mounted files. The publisher includes
 their file metadata in that profile's pool revision, causing the controller
-to replace unclaimed standby pods when the files change. The plugin does not
+to replace unclaimed warm pods when the files change. The plugin does not
 read credential contents.

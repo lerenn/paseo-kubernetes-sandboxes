@@ -18,7 +18,7 @@ export const sandboxProfile = z.object({
   id: z.string(),
   label: z.string(),
   privileged: z.boolean(),
-  trustedSharedProjects: z.boolean().optional(),
+  warmPoolCount: z.number().int().positive().optional(),
   resources: z.array(z.object({
     kind: z.enum(["main", "sidecar", "init"]),
     name: z.string(),
@@ -72,7 +72,11 @@ export const prepareSettingsSave = defineRpc({
 
 export const prepareCheckout = defineRpc({
   name: "checkout.prepare",
-  input: z.object({ projectId: z.string().min(1).max(200), ref: z.string().max(512) }),
+  input: z.object({
+    projectId: z.string().min(1).max(200),
+    ref: z.string().max(512),
+    execution: z.union([z.literal("local"), z.object({ connectionId: z.string().max(200), profile: z.string().max(63) })]).optional(),
+  }),
   output: z.object({}),
 });
 

@@ -106,7 +106,7 @@ test("mounts show required paths and approved add and remove controls with recre
   assert.match(display(), /PVC session-state.*\/home\/paseo\/\.paseo/);
   assert.match(display(), /Read-only/);
   assert.match(display(), /Assigned pods use their current mounts until recreation/);
-  assert.match(display(), /replaces unclaimed standbys/);
+  assert.match(display(), /replaces unclaimed warm pods/);
   assert.doesNotMatch(display(), /Remove mount Session state/);
 
   await press("Add mount samples");

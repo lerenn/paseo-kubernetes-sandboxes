@@ -49,15 +49,9 @@ controllers:
         claimName: paseo-repositories
         basePath: /srv/paseo/repos
       idleMinutes: 120
-      # Optional standby replicas. Omit or use 0 to disable. Default behavior is image warming.
-      # To opt into claimable Standard pods, use a positive count, set worktree.subPath,
-      # and configure trustedSharedProjects and the daemon's matching inventory publisher.
-      # trustedSharedProjects:
-      #   daemonHome: /home/paseo
-      #   projects:
-      #     - claimName: paseo-projects
-      #       basePath: /srv/paseo/projects
-      #       subPath: projects
+      # Warm pods for this controller (0-64). Each one mounts exactly one checkout that
+      # New workspace prepared on the daemon, and a matching launch claims it. Omit or use 0
+      # to start every sandbox cold. See docs/setup-advanced.md#warm-pods.
       warmPoolCount: 0
       # Optional mounts use a dedicated PVC and exact pre-approved subpaths.
       # Access defaults to ro.

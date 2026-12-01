@@ -255,9 +255,9 @@ export function createGateway({ config, state, tls, load = readFileSync }) {
         let data;
         try { data = await body(request, 32_768); } catch {}
         const route = principal.allowed.get(data?.profile);
-        if (!route || route.privileged) return send(response, 403, { error: "Trusted warm pool is unavailable for this credential." });
+        if (!route) return send(response, 403, { error: "Warm pool is unavailable for this credential." });
         const { status, result } = await backendJson(load, route, method, url, {
-          profile: route.profile, projects: data.projects, credentialRevision: data.credentialRevision,
+          profile: route.profile, reservations: data.reservations, credentialRevision: data.credentialRevision,
         });
         return send(response, status, result);
       }

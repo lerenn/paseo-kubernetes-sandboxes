@@ -133,11 +133,11 @@ function validateProfile(name, profile) {
       throw new Error("Only the controller-managed Docker sidecar can run with elevated privileges.");
     }
   }
-  if (profile.trustedSharedProjects && (docker?.enabled ||
-      (profile.warmPoolCount !== undefined && (!Number.isSafeInteger(profile.warmPoolCount) || profile.warmPoolCount < 0)) ||
-      !absolutePath(profile.trustedSharedProjects.daemonHome) ||
-      !Array.isArray(profile.trustedSharedProjects.projects))) {
-    throw new Error("Trusted shared projects require a Standard profile, nonnegative warmPoolCount and explicit project mappings.");
+  if (profile.trustedSharedProjects !== undefined) {
+    throw new Error("trustedSharedProjects was removed. Warm pods now mount one prepared checkout each; remove the setting.");
+  }
+  if (profile.warmPoolCount !== undefined && (!Number.isSafeInteger(profile.warmPoolCount) || profile.warmPoolCount < 0)) {
+    throw new Error("warmPoolCount must be a nonnegative integer.");
   }
   validateVolume(profile.worktree);
   if (profile.repository) validateVolume(profile.repository);
@@ -190,7 +190,7 @@ function profileInfo(id, profile) {
     id,
     label: privileged && profile.appendPrivilegedSuffix !== false ? `${label} (privileged)` : label,
     privileged,
-    ...(profile.trustedSharedProjects && profile.warmPoolCount > 0 && { trustedSharedProjects: true }),
+    ...(profile.warmPoolCount > 0 && { warmPoolCount: profile.warmPoolCount }),
     resources: [
       containerResources("main", "main", profile.container?.resources),
       ...(profile.sidecars ?? []).map(({ name, resources }) => containerResources("sidecar", name, resources)),

@@ -38,9 +38,17 @@ spec:
         (request.operation != 'UPDATE' || (object.spec == oldObject.spec &&
           (!object.metadata.name.startsWith('sbx-') ||
             (object.metadata.annotations == oldObject.metadata.annotations &&
-             object.metadata.labels == oldObject.metadata.labels &&
-             object.metadata.ownerReferences == oldObject.metadata.ownerReferences))))
-      message: "The Docker guest allows only metadata updates to admitted pods."
+             object.metadata.ownerReferences == oldObject.metadata.ownerReferences &&
+             (object.metadata.labels == oldObject.metadata.labels ||
+              (request.userInfo.username == 'system:serviceaccount:paseo-docker-guest:paseo-docker-sandbox-controller' &&
+               has(oldObject.metadata.labels) && 'paseo.dev/pool' in oldObject.metadata.labels &&
+               !('paseo.dev/assignment' in oldObject.metadata.labels) &&
+               'paseo.dev/assignment' in object.metadata.labels &&
+               object.metadata.labels['paseo.dev/assignment'].matches('^sbx-[0-9a-f]{32}$') &&
+               size(object.metadata.labels) == size(oldObject.metadata.labels) + 1 &&
+               oldObject.metadata.labels.all(k, k in object.metadata.labels &&
+                 object.metadata.labels[k] == oldObject.metadata.labels[k])))))))
+      message: "The Docker guest allows only metadata updates to admitted pods; a warm pod may only gain its workspace assignment once."
     - expression: >-
         (!has(variables.pod.hostNetwork) || !variables.pod.hostNetwork) &&
         (!has(variables.pod.hostPID) || !variables.pod.hostPID) &&
