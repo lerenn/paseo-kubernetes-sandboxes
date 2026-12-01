@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
+import { mountMappings } from "./profile-mounts.mjs";
 import { relayShape } from "./mcp-relay.mjs";
-import { profileRevision, sharedHomeVolume, volumeSubPath } from "./policy.mjs";
+import { podProfileRevision, sharedHomeVolume, volumeSubPath } from "./policy.mjs";
 
 const dockerShape = JSON.parse(readFileSync(new URL(
   "../charts/paseo-sandboxes/files/docker-sidecar.json", import.meta.url), "utf8"));
@@ -75,7 +76,7 @@ function addMcpRelay(relay, sidecars, volumes) {
   }));
 }
 
-export function buildPod(name, principal, profileName, profile, { root, gitDir }, owner, trustedMounts) {
+export function buildPod(name, principal, profileName, profile, { root, gitDir }, owner, trustedMounts, optionalMounts = []) {
   const volumes = [];
   const volumeMounts = [];
   function mount(name, volume, path) {
@@ -107,6 +108,12 @@ export function buildPod(name, principal, profileName, profile, { root, gitDir }
       volumeMounts.push({ name: sharedHomeVolume, mountPath, subPath, readOnly: access === "ro" });
     }
   }
+  for (const [index, { claimName, mountPath, subPath, access }] of optionalMounts.entries()) {
+    const name = `optional-${index}`;
+    const readOnly = access === "ro";
+    volumes.push({ name, persistentVolumeClaim: { claimName, readOnly } });
+    volumeMounts.push({ name, mountPath, subPath, readOnly });
+  }
   const main = restrictedContainer({
     ...profile.container,
     name: "main",
@@ -129,7 +136,7 @@ export function buildPod(name, principal, profileName, profile, { root, gitDir }
       ownerReferences: [owner],
       annotations: {
         "paseo.dev/profile": profileName,
-        "paseo.dev/profile-revision": profileRevision(profile),
+        "paseo.dev/profile-revision": podProfileRevision(profile),
         "paseo.dev/worktree": root,
         "paseo.dev/repository": gitDir ?? "",
       },
@@ -144,4 +151,44 @@ export function buildPod(name, principal, profileName, profile, { root, gitDir }
       ...(profile.podSpec?.initContainers && { initContainers: profile.podSpec.initContainers.map(restrictedContainer) }),
     },
   };
+}
+
+
+export function requiredProfileMounts(profile) {
+  const rows = mountMappings(profile).flatMap(([label, { claimName, subPath, basePath }]) =>
+    (label === "Worktree" && profile.docker?.enabled ? ["main", dockerShape.name] : ["main"]).map((container) => ({
+      label, source: pvcSource(claimName, subPath), destination: basePath,
+      access: "rw", container, mapping: true,
+    })));
+  // Use the pod builder for fixed volumes, omitting workspace-dependent mounts.
+  const fixedProfile = { ...profile, docker: undefined };
+  const { spec } = buildPod("inventory", "inventory", "inventory", fixedProfile, { root: "/" },
+    { name: "inventory" }, []);
+  if (profile.docker?.enabled) {
+    const { socket, name, stateMounts } = dockerShape;
+    spec.volumes.push({ name: socket.name, emptyDir: {} }, { name: stateMounts[0].name, emptyDir: {} });
+    spec.containers[0].volumeMounts.push(socket);
+    spec.containers.push({ name, volumeMounts: [socket, ...stateMounts] });
+  }
+  const volumes = new Map(spec.volumes.map(({ name, ...volume }) => [name, volume]));
+  for (const container of [...spec.containers, ...(spec.initContainers ?? [])]) {
+    for (const mount of container.volumeMounts ?? []) {
+      const volume = volumes.get(mount.name) ?? {};
+      const claim = volume.persistentVolumeClaim;
+      const subPath = mount.subPathExpr ? `expression ${mount.subPathExpr}` : mount.subPath;
+      const sourceName = volume.secret?.secretName ?? volume.configMap?.name ?? mount.name;
+      const source = claim ? pvcSource(claim.claimName, subPath) :
+        `${Object.keys(volume)[0] ?? "Volume"} ${sourceName}${subPath ? ":/" + subPath : ""}`;
+      rows.push({
+        label: mount.name, source, destination: mount.mountPath, container: container.name,
+        access: mount.readOnly || claim?.readOnly || volume.secret || volume.configMap ||
+          volume.projected || volume.downwardAPI ? "ro" : "rw",
+      });
+    }
+  }
+  return rows;
+}
+
+function pvcSource(claim, subPath) {
+  return `PVC ${claim}:/${subPath ?? ""}`;
 }

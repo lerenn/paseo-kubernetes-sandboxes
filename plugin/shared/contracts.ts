@@ -80,3 +80,40 @@ export const executionOptions = defineRpc({
     error: z.string().optional(),
   }),
 });
+
+const mountTarget = z.object({ connectionId: profileId, profile: profileId });
+const mountRevision = z.string().regex(/^[a-f0-9]{64}$/);
+const mountAccess = z.enum(["ro", "rw"]);
+export const profileMounts = z.object({
+  required: z.array(z.object({
+    label: z.string(),
+    source: z.string(),
+    destination: z.string(),
+    container: z.string(),
+    access: mountAccess,
+    mapping: z.boolean().optional(),
+  })),
+  optional: z.array(z.object({
+    id: profileId,
+    claimName: z.string(),
+    subPath: z.string(),
+    mountPath: z.string(),
+    access: mountAccess,
+    enabled: z.boolean(),
+    revision: mountRevision,
+  })),
+  editable: z.boolean(),
+  warm: z.boolean(),
+});
+
+export const readProfileMounts = defineRpc({
+  name: "profile.mounts.read",
+  input: mountTarget,
+  output: profileMounts,
+});
+
+export const setProfileMount = defineRpc({
+  name: "profile.mounts.set",
+  input: mountTarget.extend({ id: profileId, enabled: z.boolean(), revision: mountRevision }),
+  output: profileMounts,
+});

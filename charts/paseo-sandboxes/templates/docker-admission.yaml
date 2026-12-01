@@ -11,6 +11,9 @@
 {{- if or ($rawProfile.warmPoolCount | default 0 | int) $profile.sidecars $profile.trustedSharedProjects }}
 {{- fail "Docker admission requires warmPoolCount=0 and no additional sidecars or trusted projects." }}
 {{- end }}
+{{- if $profile.optionalMounts }}
+{{- fail "Docker admission does not permit optional mounts." }}
+{{- end }}
 {{- $pod := default dict $profile.podSpec }}
 {{- if or (omit $pod "serviceAccountName" "imagePullSecrets" "securityContext" "nodeSelector" "affinity" "tolerations" "topologySpreadConstraints") (and $pod.serviceAccountName (ne $pod.serviceAccountName "default")) (get (default dict $profile.container) "volumeMounts") (get (default dict $profile.container) "volumeDevices") }}
 {{- fail "Docker admission requires the default workspace ServiceAccount and controller-managed mounts. Supported podSpec fields are serviceAccountName, imagePullSecrets, securityContext, nodeSelector, affinity, tolerations and topologySpreadConstraints." }}

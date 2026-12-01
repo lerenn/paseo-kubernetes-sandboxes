@@ -2,9 +2,10 @@ import { readFileSync } from "node:fs";
 import { createSecureServer } from "node:http2";
 import { kubeOpener, serveExec } from "./exec.mjs";
 import { inCluster, kubeClient, KubernetesError, sandboxOperationError } from "./kubernetes.mjs";
-import { absolutePath, createPolicy, pathsOverlap, profileRevision, sandboxName } from "./policy.mjs";
+import { absolutePath, createPolicy, pathsOverlap, podProfileRevision, sandboxName } from "./policy.mjs";
 import { readTLS, reloadTLS } from "./tls.mjs";
-import { buildPod, label, managedBy } from "./pod.mjs";
+import { createMountSelections, MountUpdateError } from "./profile-mounts.mjs";
+import { buildPod, label, managedBy, requiredProfileMounts } from "./pod.mjs";
 import { createWarmPool, ProjectAccessError } from "./warm-pool.mjs";
 
 const config = JSON.parse(readFileSync(process.env.CONTROLLER_CONFIG, "utf8"));
@@ -39,7 +40,21 @@ function owns(pod, principal) {
     labels[label.principal] === principal && ownerReferences.some(({ uid }) => uid === owner.uid);
 }
 
-const warmPool = createWarmPool({ kube, owner, selector, owns });
+const mountConfigMap = process.env.MOUNT_SELECTIONS_CONFIG_MAP;
+let mountRecord;
+const mounts = await createMountSelections({
+  policy,
+  async load() {
+    if (!mountConfigMap) return {};
+    mountRecord = await kube.getConfigMap(mountConfigMap);
+    return JSON.parse(mountRecord.data?.["selections.json"] ?? "{}");
+  },
+  async save(next) {
+    if (!mountConfigMap) throw new MountUpdateError(503, "Mount settings storage is unavailable.");
+    mountRecord = await kube.saveConfigMapData(mountRecord, { "selections.json": JSON.stringify(next) });
+  },
+});
+const warmPool = createWarmPool({ kube, owner, selector, owns, effectiveMounts: mounts.effective });
 const hasWarmPools = Object.values(config.profiles).some((profile) => profile.trustedSharedProjects && profile.warmPoolCount);
 
 // Activity of each sandbox, in memory: a sandbox with no running command for its profile's idle time is deleted.
@@ -117,6 +132,31 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
     return send(response, 200, { profiles: policy.profilesFor(principal) });
   }
 
+  const mountProfile = /^\/v1\/profiles\/([a-z0-9-]{1,63})\/mounts$/.exec(path)?.[1];
+  if (mountProfile && ["GET", "PUT"].includes(request.method)) {
+    const profile = policy.profileFor(principal, mountProfile);
+    if (!profile) return send(response, 403, { error: "Profile is unavailable for this credential." });
+    try {
+      if (request.method === "PUT") {
+        let input;
+        try { input = await readBody(request); } catch {
+          return send(response, 400, { error: "Invalid mount request." });
+        }
+        await warmPool.withProfile(principal, mountProfile, () => mounts.set(principal, mountProfile, input));
+      }
+      return send(response, 200, {
+        required: requiredProfileMounts(profile),
+        optional: mounts.available(principal, mountProfile),
+        editable: Boolean(mountConfigMap) && policy.canEditMounts(principal, mountProfile),
+        warm: Boolean(profile.trustedSharedProjects && profile.warmPoolCount),
+      });
+    } catch (error) {
+      if (error instanceof MountUpdateError) return send(response, error.status, { error: error.message });
+      console.error("Mount settings failed.", error.message);
+      return send(response, 503, { error: "Could not read or save profile mounts." });
+    }
+  }
+
   if (request.method === "PUT" && path === "/v1/warm-pool") {
     try {
       const { profile: profileName, projects, credentialRevision } = await readBody(request);
@@ -143,13 +183,16 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
   const name = sandboxName(principal, workspace, serviceName);
   try {
     let desired;
+    let body;
+    let desiredProfile;
     let poolRevision;
     let usesPool;
     if (request.method === "PUT") {
       try {
-        const body = await readBody(request);
+        body = await readBody(request);
         const profile = policy.profileFor(principal, body.profile);
         if (!profile) return send(response, 403, { error: "Profile is unavailable for this credential." });
+        desiredProfile = profile;
         if (body.privileged !== undefined && body.privileged !== Boolean(profile.docker?.enabled)) {
           return send(response, 409, { error: "Sandbox profile privilege changed. Select the profile again in Paseo." });
         }
@@ -189,7 +232,7 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
         if (expectedPrivilege !== undefined && expectedPrivilege !== String(Boolean(profile.docker?.enabled))) {
           return send(response, 409, { error: "Sandbox profile privilege changed. Reopen the session in Paseo." });
         }
-        if (pod.metadata.annotations["paseo.dev/profile-revision"] !== profileRevision(profile)) {
+        if (pod.metadata.annotations["paseo.dev/profile-revision"] !== podProfileRevision(profile)) {
           return send(response, 409, { error: "Profile settings changed. Stop the sandbox and launch again." });
         }
         if (response.destroyed) return;
@@ -212,7 +255,10 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
       }
       if (!pod) {
         try {
-          pod = await kube.createPod(desired);
+          const optional = mounts.effective(principal, body.profile);
+          pod = await kube.createPod(optional.length
+            ? buildPod(name, principal, body.profile, desiredProfile, body, owner, undefined, optional)
+            : desired);
         } catch (error) {
           if (!(error instanceof KubernetesError) || error.status !== 409) throw error;
           pod = await kube.getPod(name);

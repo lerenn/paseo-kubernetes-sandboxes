@@ -1,11 +1,11 @@
 {
   "name": "paseo-sandboxes",
-  "version": "0.6.14",
+  "version": "0.6.15",
   "private": true,
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --import tsx --test server/*.test.ts",
+    "test": "node --experimental-test-module-mocks --import tsx --test server/*.test.ts",
     "build:launcher": "node launcher/embed.mjs",
     "pretypecheck": "npm run build:launcher",
     "pretest": "npm run build:launcher"
@@ -13,6 +13,7 @@
   "devDependencies": {
     "@getpaseo/client": "0.18.0",
     "@getpaseo/plugin": "0.18.0",
+    "@tanstack/react-query": "^5.108.4",
     "@types/node": "^22.0.0",
     "@types/react": "19.1.0",
     "@types/react-test-renderer": "19.1.0",

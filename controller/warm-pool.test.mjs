@@ -53,7 +53,11 @@ test("claims the same Ready UID once, replenishes, and retains assignments acros
     },
   };
   const ready = (pod) => { pod.status = { phase: "Running", conditions: [{ type: "Ready", status: "True" }] }; };
-  const create = () => createWarmPool({ kube, owner, selector: "instance", owns: () => true });
+  let optional = [];
+  const create = () => createWarmPool({
+    kube, owner, selector: "instance", owns: () => true,
+    effectiveMounts: (principal, name) => principal === "daemon" && name === "standard" ? optional : [],
+  });
   let pool = create();
   const project = { root: "/projects/one" };
   const revision = await pool.publish("daemon", "standard", profile, [project], "a".repeat(64));
@@ -101,4 +105,36 @@ test("claims the same Ready UID once, replenishes, and retains assignments acros
   await pool.tick();
   assert.deepEqual(removed, [replenished.metadata.uid, afterRotation.metadata.uid]);
   assert.equal((await pool.assigned("daemon", "assignment")).metadata.uid, standby.metadata.uid);
+
+  const otherRevision = await pool.publish("daemon", "other", profile, [project], "b".repeat(64));
+  const otherPrincipalRevision = await pool.publish("other", "standard", profile, [project], "b".repeat(64));
+  await pool.tick();
+  const byPool = (principal, name) => [...pods.values()].find((pod) =>
+    pod.metadata.labels[label.principal] === principal && pod.metadata.labels[label.pool] === name &&
+    !pod.metadata.labels[label.assignment]);
+  const targeted = byPool("daemon", "standard");
+  const unaffected = byPool("daemon", "other");
+  const otherPrincipal = byPool("other", "standard");
+  ready(targeted);
+  optional = [{ claimName: "datasets", subPath: "fixtures", mountPath: "/home/paseo/mounts/fixtures", access: "ro" }];
+  await assert.rejects(pool.claim("daemon", "standard", "new", requested, changed), /changed or expired/);
+  const updated = await pool.publish("daemon", "standard", profile, [project], "b".repeat(64));
+  assert.equal(await pool.claim("daemon", "standard", "new", requested, updated), null);
+  await pool.tick();
+  const replacement = byPool("daemon", "standard");
+  assert.notEqual(replacement.metadata.uid, targeted.metadata.uid);
+  assert.deepEqual(replacement.spec.containers[0].volumeMounts.at(-1), {
+    name: "optional-0", subPath: "fixtures", mountPath: "/home/paseo/mounts/fixtures", readOnly: true,
+  });
+  assert.equal(byPool("daemon", "other").metadata.uid, unaffected.metadata.uid);
+  assert.equal(byPool("other", "standard").metadata.uid, otherPrincipal.metadata.uid);
+  assert.equal(unaffected.metadata.annotations["paseo.dev/pool-revision"], otherRevision);
+  assert.equal(otherPrincipal.metadata.annotations["paseo.dev/pool-revision"], otherPrincipalRevision);
+  assert.equal((await pool.assigned("daemon", "assignment")).metadata.uid, standby.metadata.uid);
+  ready(replacement);
+  assert.equal((await pool.claim("daemon", "standard", "new", requested, updated)).metadata.uid, replacement.metadata.uid);
+  optional = [];
+  await pool.tick();
+  assert.equal((await pool.assigned("daemon", "new")).metadata.uid, replacement.metadata.uid);
+  assert.ok(!byPool("daemon", "standard").spec.containers[0].volumeMounts.some(({ name }) => name.startsWith("optional-")));
 });

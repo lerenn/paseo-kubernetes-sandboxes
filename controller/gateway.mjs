@@ -231,6 +231,26 @@ export function createGateway({ config, state, tls, load = readFileSync }) {
         return send(response, 200, { profiles });
       }
 
+      const mountAlias = /^\/v1\/profiles\/([a-z0-9-]{1,63})\/mounts$/.exec(url)?.[1];
+      if (mountAlias && ["GET", "PUT"].includes(method)) {
+        const route = principal.allowed.get(mountAlias);
+        if (!route || (method === "PUT" && route.privileged) ||
+            !listed(await authorizedProfiles(route), route)) {
+          return send(response, 403, { error: "Profile is unavailable for this credential." });
+        }
+        let data;
+        if (method === "PUT") {
+          try { data = await body(request, 4096); } catch {}
+          if (typeof data?.id !== "string" || !id.test(data.id) || typeof data.enabled !== "boolean" ||
+              typeof data.revision !== "string" || !/^[a-f0-9]{64}$/.test(data.revision)) {
+            return send(response, 400, { error: "Choose an approved optional mount." });
+          }
+          data = { id: data.id, enabled: data.enabled, revision: data.revision };
+        }
+        const { status, result } = await backendJson(load, route, method, `/v1/profiles/${route.profile}/mounts`, data);
+        return send(response, status, result);
+      }
+
       if (method === "PUT" && url === "/v1/warm-pool") {
         let data;
         try { data = await body(request, 32_768); } catch {}

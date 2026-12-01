@@ -38,7 +38,7 @@ gateway:
 
 # Define at least one backend under `controllers` in config/installation-values.example.yaml.
 # Each controller is a separate Helm release and exposes one execution profile.
-# See docs/setup.md#install-gateway-and-backends for the installation steps.
+# See docs/setup.md#install-controllers for the installation steps.
 
 # Use a dedicated private issuer restricted to this installation. Set issuerName on all releases
 # for cert-manager-managed leaf certificates, or provide existing Secrets below.

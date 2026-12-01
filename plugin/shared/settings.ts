@@ -39,7 +39,13 @@ export const namedConnectionSchema = connectionSchema.safeExtend({
 export const profileRequiredMessage =
   "Select an authorized profile in Kubernetes Sandbox → Workspaces, then retry the launch.";
 
+export const executionChoice = z.union([
+  z.literal("local"),
+  z.object({ connectionId: profileId, profile: profileId, privileged: z.boolean() }).strict(),
+]);
+
 export const settingsSchema = z.object({
+  defaultExecution: executionChoice.nullable().default(null),
   requireSandboxProfile: z.boolean().default(false),
   localWorkspaces: z.array(z.string().min(1).max(200)).max(500).default([]),
   connections: z.array(namedConnectionSchema).max(20).default([]),

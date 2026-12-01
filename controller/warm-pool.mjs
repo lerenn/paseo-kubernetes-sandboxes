@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { KubernetesError } from "./kubernetes.mjs";
 import { buildPod, label } from "./pod.mjs";
-import { profileRevision } from "./policy.mjs";
+import { podProfileRevision, profileRevision } from "./policy.mjs";
 import { trustedProjectMounts } from "./project-mounts.mjs";
 
 export class ProjectAccessError extends Error {}
@@ -11,7 +11,7 @@ export function podReady(pod) {
     pod.status?.conditions?.some(({ type, status }) => type === "Ready" && status === "True");
 }
 
-export function createWarmPool({ kube, owner, selector, owns }) {
+export function createWarmPool({ kube, owner, selector, owns, effectiveMounts = () => [] }) {
   const inventory = new Map();
   const startupGrace = Date.now() + 30_000;
   const operations = new Map();
@@ -46,15 +46,22 @@ export function createWarmPool({ kube, owner, selector, owns }) {
     catch (error) { if (!conflict(error)) throw error; }
   }
 
-  async function reconcile(principal, profileName, profile) {
+  function desiredRevision(current, mounts) {
+    return mounts.length ? profileRevision([current.revision, mounts]) : current.revision;
+  }
+
+  async function reconcile(principal, profileName) {
     const current = inventory.get(key(principal, profileName));
     if (!current) return;
+    const { profile } = current;
+    const optional = effectiveMounts(principal, profileName);
+    const revision = desiredRevision(current, optional);
     let count = 0;
     for await (const pod of list(principal, `${label.pool}=${profileName},!${label.assignment}`)) {
       if (!owns(pod, principal) || pod.metadata.deletionTimestamp) continue;
       const live = !["Failed", "Succeeded"].includes(pod.status?.phase);
       if (current.validUntil > Date.now() && live &&
-          pod.metadata.annotations?.["paseo.dev/pool-revision"] === current.revision &&
+          pod.metadata.annotations?.["paseo.dev/pool-revision"] === revision &&
           count < profile.warmPoolCount) {
         count++;
       } else {
@@ -64,15 +71,16 @@ export function createWarmPool({ kube, owner, selector, owns }) {
     if (current.validUntil <= Date.now()) return;
     for (; count < profile.warmPoolCount; count++) {
       const name = `sbx-${randomUUID().replaceAll("-", "")}`;
-      const pod = buildPod(name, principal, profileName, profile, { root: "/" }, owner, current.mounts);
+      const pod = buildPod(name, principal, profileName, profile, { root: "/" }, owner, current.mounts, optional);
       pod.metadata.labels[label.pool] = profileName;
-      pod.metadata.annotations["paseo.dev/pool-revision"] = current.revision;
+      pod.metadata.annotations["paseo.dev/pool-revision"] = revision;
       await kube.createPod(pod);
     }
   }
 
   return {
     assigned,
+    withProfile: locked,
     async publish(principal, profileName, profile, projects, credentialRevision) {
       return locked(principal, profileName, async () => {
         const id = key(principal, profileName);
@@ -80,9 +88,9 @@ export function createWarmPool({ kube, owner, selector, owns }) {
           if (!/^[a-f0-9]{64}$/.test(credentialRevision ?? "")) throw new Error("Invalid provider revision.");
           const mounts = trustedProjectMounts(profile, projects);
           const ids = projects.map(({ root, revision }) => [root, revision]).sort();
-          const revision = profileRevision([profileRevision(profile), mounts, ids, credentialRevision]);
+          const revision = profileRevision([podProfileRevision(profile), mounts, ids, credentialRevision]);
           inventory.set(id, { mounts, revision, validUntil: Date.now() + 30_000, principal, profileName, profile });
-          return revision;
+          return desiredRevision(inventory.get(id), effectiveMounts(principal, profileName));
         } catch (error) {
           inventory.set(id, { validUntil: 0, principal, profileName, profile });
           throw error;
@@ -101,8 +109,8 @@ export function createWarmPool({ kube, owner, selector, owns }) {
           }
         }
       }
-      for (const { principal, profileName, profile } of inventory.values()) {
-        await locked(principal, profileName, () => reconcile(principal, profileName, profile));
+      for (const { principal, profileName } of inventory.values()) {
+        await locked(principal, profileName, () => reconcile(principal, profileName));
       }
     },
     async claim(principal, profileName, workspace, requested, revision) {
@@ -110,7 +118,7 @@ export function createWarmPool({ kube, owner, selector, owns }) {
         const existing = await assigned(principal, workspace);
         if (existing) return existing;
         const current = inventory.get(key(principal, profileName));
-        if (!current || current.validUntil <= Date.now() || current.revision !== revision) {
+        if (!current || current.validUntil <= Date.now() || desiredRevision(current, effectiveMounts(principal, profileName)) !== revision) {
           throw new ProjectAccessError("The trusted project inventory changed or expired. Retry the launch to refresh it.");
         }
         const annotations = requested.metadata.annotations;
@@ -123,7 +131,7 @@ export function createWarmPool({ kube, owner, selector, owns }) {
         }
         for await (const pod of list(principal, `${label.pool}=${profileName},!${label.assignment}`)) {
           if (!owns(pod, principal) || !podReady(pod) || current.validUntil <= Date.now() ||
-              pod.metadata.annotations?.["paseo.dev/pool-revision"] !== current.revision) continue;
+              pod.metadata.annotations?.["paseo.dev/pool-revision"] !== revision) continue;
           try {
             return await kube.claimPod(pod, { [label.assignment]: workspace }, annotations);
           } catch (error) {
