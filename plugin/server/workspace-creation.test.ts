@@ -36,7 +36,7 @@ test("revoked, unreachable, removed and privilege-changed defaults require an ov
   await assert.rejects(workspaceCreationExecution(config, {}, offline), /profiles could not be checked/);
   assert.equal(await workspaceCreationExecution(config, { [executionKey]: "local" }, offline), "local");
 
-  await assert.rejects(workspaceCreationExecution({ ...config, connections: [] }, {}, profiles), /Gateway is unavailable/);
+  await assert.rejects(workspaceCreationExecution({ ...config, connections: [] }, {}, profiles), /Gateway "gateway" is unavailable/);
   await assert.rejects(workspaceCreationExecution(config, {}, async () => [
     { id: "standard", label: "Standard", privileged: true },
   ]), /privilege changed/);
@@ -61,4 +61,11 @@ test("native setup receives the chosen workspace metadata and original source", 
   await assert.rejects(prepareWorkspaceCreation(
     { ...config, defaultExecution: null, requireSandboxProfile: true }, request, profiles,
   ), /Select one in Execution before creating the workspace/);
+});
+
+test("a caller's metadata (no screen involved) is validated with errors that name the valid values", async () => {
+  await assert.rejects(workspaceCreationExecution(config, { [executionKey]: "pod" }, profiles), /Invalid metadata "kubernetes-sandbox.execution".*"local"/);
+  await assert.rejects(workspaceCreationExecution(config, { [executionKey]: { connectionId: "gateway", profile: "standard" } }, profiles), /Invalid metadata/);
+  await assert.rejects(workspaceCreationExecution(config, { [executionKey]: { ...preferred, connectionId: "nope" } }, profiles), /Gateway "nope" is unavailable.*configured: gateway/);
+  await assert.rejects(workspaceCreationExecution(config, { [executionKey]: { ...preferred, profile: "docker" } }, profiles), /"docker" with privileged: false.*valid: standard \(privileged: false\), alternate \(privileged: false\)/);
 });
