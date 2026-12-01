@@ -109,6 +109,11 @@ const workload = { apiVersion: "v1", kind: "Pod", metadata: { name: "backup",
 await eventually(() => dryRun(workload, users.replicaSet, { denied }));
 dryRun(workload, users.job, { denied });
 dryRun(workload, users.controller, { denied });
+const cloner = { apiVersion: "v1", kind: "Pod", metadata: { name: "cloner" }, spec: {
+  volumes: [{ name: "copy", ephemeral: { volumeClaimTemplate: { spec: { accessModes: ["ReadWriteOnce"],
+    resources: { requests: { storage: "1Gi" } }, dataSource: { kind: "PersistentVolumeClaim", name: claim } } } } }],
+  containers: [{ name: "app", image: "registry.example.invalid/app:1", volumeMounts: [{ name: "copy", mountPath: "/copy" }] }] } };
+dryRun(cloner, users.intruder, { denied: /ephemeral volumes/ });
 
 for (const change of [
   (p) => { delete sessionMount(p).subPath; },
@@ -149,6 +154,10 @@ for (const change of [
   (p) => { p.spec.volumes.push({ name: "host", hostPath: { path: "/" } });
     p.spec.containers[0].volumeMounts.push({ name: "host", mountPath: "/host" }); },
   (p) => { p.spec.hostPID = true; },
+  (p) => { p.spec.volumes.find((v) => v.name === "gateway-trust").secret.secretName = "attacker-ca"; },
+  (p) => { p.spec.volumes.find((v) => v.name === "tls").secret.secretName = "attacker-tls"; },
+  (p) => { p.spec.containers[0].volumeMounts.find((m) => m.name === "tls").mountPath = "/config"; },
+  (p) => { p.spec.containers[0].env.push({ name: "MOUNT_SELECTIONS_CONFIG_MAP", value: "attacker" }); },
   (p) => { p.spec.containers[0].securityContext.capabilities = { drop: ["ALL"], add: ["SYS_PTRACE"] }; },
 ]) {
   const pod = controllerPod();

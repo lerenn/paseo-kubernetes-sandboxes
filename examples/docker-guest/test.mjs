@@ -483,7 +483,7 @@ function checkSessionStorage() {
   adminPatch([{ op: "replace", path: "/metadata/annotations/paseo.dev~1worktree", value: "/other" }], { denied: /only metadata updates/ });
   if (generated) {
     adminPatch([{ op: "add", path: "/metadata/annotations/container.apparmor.security.beta.kubernetes.io~1main", value: "unconfined" }],
-      { denied: /The Docker guest/ });
+      { denied: /The Docker guest|may not add AppArmor annotations/ });
   }
   kubectl(["-n", guest, "patch", "pod", writer.metadata.name, "--type=json", "-p",
     JSON.stringify([{ op: "remove", path: "/metadata/finalizers" }])]);

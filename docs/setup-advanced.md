@@ -323,7 +323,7 @@ The controller mounts only `data/`, at `/sessions`, and refuses to start if it i
 - the controller's pods, created by the ReplicaSet controller for the controller's ReplicaSet. They must use the controller image's repository, the image's own entrypoint, the controller's environment, configuration ConfigMap and volumes, and the controller ServiceAccount. They run as UID `10001` with no capabilities and no host namespaces, with `/sessions` mounted from subPath `data`;
 - the bootstrap Job's pod, created by the Job controller for the chart's Job. It runs `sh /controller/session-bootstrap.sh <gid>` from the controller image's repository, as UID `10001` and the session GID, with no capabilities and the claim root at `/claim`.
 
-The policies pin the controller image's repository rather than one tag, and the bootstrap script ships inside that image. A new release's controller and bootstrap pods therefore still pass the previous release's policy during an upgrade.
+The policies pin the controller image's repository rather than one tag, and the bootstrap script ships inside that image. Anyone who can push to that repository is therefore trusted with the session data. A new release's controller and bootstrap pods therefore still pass the previous release's policy during an upgrade.
 
 Any other pod that references the claim is denied, whether it comes from a workload controller, Argo CD, a Job or a person. Ephemeral containers are always denied on such pods, so `kubectl debug` cannot reach the claim through a sandbox pod's volume. Updates must leave the pod spec unchanged; metadata changes such as finalizer removal stay allowed. If your cluster doesn't use per-controller ServiceAccount credentials, set `controller.profile.admission.replicaSetControllerUsername` and `jobControllerUsername` to the usernames shown in the API server audit log. On Docker backends with guest admission, the Docker guard also admits the bootstrap Job's pod. When upgrading a Docker backend with guest admission from v0.8.1 or earlier, apply the new Docker guard first, because the old one has no rule for the bootstrap Job:
 
@@ -340,7 +340,7 @@ On sandbox pods, the Docker guard freezes every `paseo.dev/*` annotation and lab
 
 Use RBAC and Pod Security to block the routes the policy doesn't see:
 
-- PersistentVolumeClaims whose `dataSource` is the session claim, such as a CSI clone;
+- PersistentVolumeClaims whose `dataSource` is the session claim, such as a CSI clone. Generic ephemeral volumes that clone the claim are denied by the policy, because the Kubernetes controller manager, not the pod's author, creates their PVC;
 - VolumeSnapshots of the session claim;
 - inline `nfs` or `hostPath` volumes that point at the storage. Pod Security `restricted` blocks these.
 
