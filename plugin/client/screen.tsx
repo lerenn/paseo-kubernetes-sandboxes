@@ -439,11 +439,7 @@ export function SandboxScreen({ theme, layout }: PluginScreenProps) {
           </Card>}
 
           {tab === "profiles" && profileRows.length > 0 && <Card theme={theme} icon="HardDrive" title="Mounts" description="Volume mappings reported by the controller for each profile.">
-            {profileRows.map(({ connection, profile }) => (
-              <ProfileMounts key={JSON.stringify([revision, connection.id, profile.id])} theme={theme}
-                connectionId={connection.id} connectionName={connection.name} profile={profile.id}
-                label={profile.label} revision={revision} />
-            ))}
+            <ProfileMounts key={revision} theme={theme} rows={profileRows} revision={revision} />
           </Card>}
 
           {tab === "workspaces" && <Card theme={theme} icon="FolderGit2" title="Workspaces" description="Choose a sandbox profile for each workspace.">
