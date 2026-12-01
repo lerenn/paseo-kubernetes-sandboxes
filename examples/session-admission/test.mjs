@@ -88,7 +88,7 @@ const bootstrapPod = () => fromTemplate(job.spec.template, job.metadata.name + "
 const sessionMount = (pod, container = 0) => pod.spec.containers[container].volumeMounts.find((m) => m.name === "session-storage");
 
 // The three allowed shapes, and nothing else that references the claim.
-dryRun(sandbox(), users.intruder, { denied });
+await eventually(() => dryRun(sandbox(), users.intruder, { denied }));
 dryRun(controllerPod(), users.intruder, { denied });
 dryRun(bootstrapPod(), users.intruder, { denied });
 await eventually(() => dryRun(sandbox(), users.controller));

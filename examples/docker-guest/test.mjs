@@ -469,7 +469,8 @@ function checkSessionStorage() {
   const patch = (body, options) => kubectl(["--as", identity, "-n", guest, "patch", "pod", writer.metadata.name,
     "--type=json", "--dry-run=server", "-p", JSON.stringify(body)], options);
   patch([{ op: "remove", path: "/metadata/finalizers" }]);
-  patch([{ op: "add", path: "/metadata/labels/example.com~1other", value: "x" }], { denied: /only metadata updates/ });
+  patch([{ op: "add", path: "/metadata/labels/paseo.dev~1other", value: "x" }], { denied: /only metadata updates/ });
+  patch([{ op: "add", path: "/metadata/labels/example.com~1other", value: "x" }]);
   patch([{ op: "add", path: "/metadata/annotations/paseo.dev~1worktree", value: "/other" }], { denied: /only metadata updates/ });
   // Back-synced annotations, such as vCluster copying Multus network status from the host pod,
   // may change from any identity. paseo.dev/* annotations stay frozen in both directions.
