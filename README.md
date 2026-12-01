@@ -11,6 +11,8 @@ An administrator installs the Gateway and backend controllers with Helm. The Pas
 
 [Set up the Gateway, controllers and plugin](docs/setup.md).
 
+A caller other than the New workspace screen can pick the Execution through workspace metadata: [contract](docs/workspace-metadata.md).
+
 The controller creates a pod on first use. Agents and terminals in the same workspace share the pod. Archiving the workspace, disabling its opt-in or using **Stop sandbox** requests pod deletion. The profile's idle timeout also reclaims unused pods. Worktree data persists on the shared volume. To change profiles, confirm stopping an existing sandbox first. Running processes and ephemeral state are lost when the pod is deleted.
 
 ## Development and releases

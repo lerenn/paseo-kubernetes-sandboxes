@@ -18,7 +18,13 @@ export async function workspaceCreationExecution(
   }
 
   const choice = executionChoice.safeParse(raw);
-  if (!choice.success) throw new Error("Select a valid Execution option for this host.");
+  if (!choice.success) {
+    throw new Error(
+      explicit === undefined
+        ? "Select a valid Execution option for this host."
+        : `Invalid metadata "${executionKey}": expected "local" or {"connectionId": string, "profile": string, "privileged": boolean} with no other key, got ${JSON.stringify(explicit)}. See docs/workspace-metadata.md.`,
+    );
+  }
   const label = explicit === undefined ? "Default Execution" : "Selected Execution";
   if (choice.data === "local") {
     if (config.requireSandboxProfile) {
@@ -29,12 +35,16 @@ export async function workspaceCreationExecution(
 
   const { connectionId, profile, privileged } = choice.data;
   const gateway = config.connections.find((connection) => connection.id === connectionId && isConfigured(connection));
-  if (!gateway) throw new Error(`${label} Gateway is unavailable on this host. Choose an option in Execution.`);
+  if (!gateway) {
+    const ids = config.connections.filter(isConfigured).map(({ id }) => id);
+    throw new Error(`${label} Gateway "${connectionId}" is unavailable on this host (configured: ${ids.join(", ") || "none"}). Choose an option in Execution.`);
+  }
   const allowed = await discover(gateway, 5_000).catch(() => {
     throw new Error(`${label} profiles could not be checked. Retry or choose an option in Execution.`);
   });
   if (!allowed.some((option) => option.id === profile && option.privileged === privileged)) {
-    throw new Error(`${label} profile is unavailable or its privilege changed. Choose an option in Execution.`);
+    const valid = allowed.map((option) => `${option.id} (privileged: ${option.privileged})`).join(", ") || "none";
+    throw new Error(`${label} profile is unavailable or its privilege changed: "${profile}" with privileged: ${privileged} on Gateway "${connectionId}" (valid: ${valid}). Choose an option in Execution.`);
   }
   return choice.data;
 }
