@@ -156,7 +156,8 @@ for (const change of [
   (p) => { p.spec.hostPID = true; },
   (p) => { p.spec.volumes.find((v) => v.name === "gateway-trust").secret.secretName = "attacker-ca"; },
   (p) => { p.spec.volumes.find((v) => v.name === "tls").secret.secretName = "attacker-tls"; },
-  (p) => { p.spec.containers[0].volumeMounts.find((m) => m.name === "tls").mountPath = "/config"; },
+  (p) => { p.spec.containers[0].volumeMounts.find((m) => m.name === "config").mountPath = "/unused";
+    p.spec.containers[0].volumeMounts.find((m) => m.name === "tls").mountPath = "/config"; },
   (p) => { p.spec.containers[0].env.push({ name: "MOUNT_SELECTIONS_CONFIG_MAP", value: "attacker" }); },
   (p) => { p.spec.containers[0].securityContext.capabilities = { drop: ["ALL"], add: ["SYS_PTRACE"] }; },
 ]) {
