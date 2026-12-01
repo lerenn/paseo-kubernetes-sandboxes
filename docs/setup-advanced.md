@@ -305,28 +305,31 @@ Some NFS servers reject fsync on directories. Longhorn RWX volumes, for example,
 All session state lives in the claim's `data/` directory. The claim root's owner and mode don't matter: some RWX provisioners reset them, for example Longhorn's share-manager sets the export root to `0777` every time the share starts. Create `data/` once, before the first install, as UID `10001`, the session GID and mode `2700`. The provisioner doesn't touch it. For example, run this from a one-off Job that mounts the claim root at `/claim`:
 
 ```sh
-install -d -o 10001 -g 1000 -m 2700 /claim/data
+install -d -o 10001 -g <gid> -m 2700 /claim/data   # <gid> is sessionStorage.gid, default 1000
 ```
 
-The controller mounts only `data/`, at `/sessions`, and refuses to start if it is missing or has a different owner or mode. If `data/` is missing, kubelet creates it as root and the controller fails closed. Each pod's `main` container mounts only `data/slots/<pod>`. No workload mounts the claim root: the controller's own mount is pinned to `data`, the controller builds each pod with only its own slot, and the admission guards enforce that. A world-writable claim root therefore exposes nothing that a workload can reach.
+The controller mounts only `data/`, at `/sessions`, and refuses to start if it is missing or has a different owner or mode. If `data/` is missing, kubelet creates it as root and the controller fails closed. Each pod's `main` container mounts only `data/slots/<pod>`. No workload mounts the claim root: the controller's own mount is pinned to `data`, the controller builds each pod with only its own slot. On Docker backends the admission guards enforce that. On Standard backends, namespace RBAC must stop anyone else from creating pods that mount the session claim. A world-writable claim root therefore exposes nothing that a workload can reach.
 
 Anyone who can mount the claim root can still rename or replace `data/`, because the root has no sticky bit. Today that is only a cluster administrator or the bootstrap Job. The controller's mount stays bound to the original directory. New pods resolve `data/slots/<pod>` by path, though, so a replaced `data/` fails closed: the slot is missing or owned by root, and every command exits 126. Keep claim-root mounts restricted to the bootstrap Job.
 
 **Upgrade from v0.7.0 or v0.8.0.** Those versions keep `workspaces/`, `slots/` and `bindings/` in the claim root. Move them once:
 
-1. Stop every workspace on the backend and wait until no sandbox pod remains.
+1. While the old controller is still running, set `warmPoolCount: 0` and stop every workspace on the backend. Wait until no sandbox pod remains. The controller must stay up so that it can clear each pod's finalizer.
 2. Scale the controller to zero.
-3. In a one-off Job that mounts the claim root at `/claim`, run:
+3. In a one-off Job that mounts the claim root at `/claim`, run the script below. It stops if a destination already exists, instead of nesting old state inside new state:
 
    ```sh
-   install -d -o 10001 -g 1000 -m 2700 /claim/data
+   set -e
+   install -d -o 10001 -g <gid> -m 2700 /claim/data
    for d in workspaces slots bindings; do
-     if [ -e "/claim/$d" ]; then mv "/claim/$d" "/claim/data/$d"; fi
+     [ -e "/claim/$d" ] || continue
+     if [ -e "/claim/data/$d" ]; then echo "data/$d already exists; merge by hand" >&2; exit 1; fi
+     mv -T "/claim/$d" "/claim/data/$d"
    done
    ```
 
    Each `mv` is an atomic rename on the same filesystem. Nothing is deleted.
-4. Upgrade the backend.
+4. Upgrade the backend and restore `warmPoolCount`.
 
 `data/` holds three directories, all owned by the controller:
 

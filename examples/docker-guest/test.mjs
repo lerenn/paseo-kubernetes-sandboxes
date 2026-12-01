@@ -386,11 +386,21 @@ for (const change of [
 function checkSessionStorage() {
   const transcriptPod = withHome;
   dryRun(storedController, { user: replicasetController });
-  for (const subPath of [undefined, "", "data/slots", "other"]) {
+  const controllerSession = (c) => c.spec.containers[0].volumeMounts.find((m) => m.name === "session-storage");
+  for (const change of [
+    (c) => { delete controllerSession(c).subPath; },
+    (c) => { controllerSession(c).subPath = ""; },
+    (c) => { controllerSession(c).subPath = "data/slots"; },
+    (c) => { controllerSession(c).subPath = "other"; },
+    (c) => { controllerSession(c).readOnly = true; },
+    (c) => { delete controllerSession(c).subPath; controllerSession(c).subPathExpr = "data"; },
+    (c) => { c.spec.volumes.find((v) => v.name === "session-storage").persistentVolumeClaim.claimName = "other"; },
+    (c) => { c.spec.containers[0].volumeMounts.push({ name: "session-storage", mountPath: "/root-view" }); },
+    (c) => { c.spec.volumes.push({ name: "extra", persistentVolumeClaim: { claimName: sessionStorage.claimName } }); },
+  ]) {
     const rootController = structuredClone(storedController);
-    const mount = rootController.spec.containers[0].volumeMounts.find((m) => m.name === "session-storage");
-    if (subPath === undefined) delete mount.subPath; else mount.subPath = subPath;
-    dryRun(rootController, { user: replicasetController, denied: /The Docker guest admits only/ });
+    change(rootController);
+    dryRun(rootController, { user: replicasetController, denied: /The Docker guest admits only|Invalid value|must be unique/ });
   }
   for (const change of [
     (p) => delete p.spec.containers[0].volumeMounts.find((m) => m.name === "session-storage").subPath,
@@ -434,7 +444,8 @@ if (!generated) {
   const alteredController = structuredClone(storedController);
   alteredController.spec.containers[0].env = [];
   await eventually(() => dryRun(alteredController, { user: replicasetController, denied: new RegExp(newPolicy) }));
-  dryRun(withHome(), { denied: new RegExp(newPolicy) });
+  // During the guard migration both policies admit the session-enabled sandbox pod.
+  dryRun(withHome());
   kubectl(["delete", "validatingadmissionpolicybinding", policyName]);
   await eventually(() => dryRun(pod(gitPath, withSessionStorage(optedIn))));
   dryRun(storedController, { user: replicasetController });
@@ -466,6 +477,15 @@ if (generated) {
     change(altered);
     dryRun(altered, { denied: policyDenial });
   }
+  // With an acknowledged sync NFS export the controller gets one more environment variable.
+  installChart(optedIn, "--set", "controller.sessionStorage.nfsSyncExport=true");
+  const syncController = structuredClone(storedController);
+  syncController.spec.containers[0].env.push({ name: "SESSION_STORAGE_NFS_SYNC_EXPORT", value: "true" });
+  await eventually(() => dryRun(syncController, { user: replicasetController }));
+  dryRun(storedController, { user: replicasetController, denied: policyDenial });
+  const wrongSync = structuredClone(syncController);
+  wrongSync.spec.containers[0].env.at(-1).value = "false";
+  dryRun(wrongSync, { user: replicasetController, denied: policyDenial });
   installChart({ ...optedIn, mcpRelayEnabled: false }, ...relayArgs);
   await eventually(() => dryRun(withHome()));
   dryRun(relayed(), { denied: policyDenial });
