@@ -136,8 +136,10 @@ function validateProfile(name, profile) {
   if (profile.trustedSharedProjects !== undefined) {
     throw new Error("trustedSharedProjects was removed. Warm pods now mount one prepared checkout each; remove the setting.");
   }
-  if (profile.warmPoolCount !== undefined && (!Number.isSafeInteger(profile.warmPoolCount) || profile.warmPoolCount < 0)) {
-    throw new Error("warmPoolCount must be a nonnegative integer.");
+  // Same bound as the chart: each warm pod holds one prepared checkout on the daemon.
+  if (profile.warmPoolCount !== undefined &&
+      (!Number.isSafeInteger(profile.warmPoolCount) || profile.warmPoolCount < 0 || profile.warmPoolCount > 64)) {
+    throw new Error("warmPoolCount must be an integer between 0 and 64.");
   }
   validateVolume(profile.worktree);
   if (profile.repository) validateVolume(profile.repository);

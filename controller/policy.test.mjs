@@ -170,3 +170,12 @@ test("session storage claims and effective session paths stay private to the con
     ["Codex archived sessions", "Session storage:/<workspace>/codex/archived_sessions", "/home/paseo/.codex/archived_sessions", "main"],
   ]);
 });
+
+test("warmPoolCount matches the chart's 0-64 bound", () => {
+  const withCount = (warmPoolCount) => createPolicy({ ...config, profiles: { default: { ...profile, warmPoolCount } } });
+  for (const valid of [0, 1, 64]) assert.doesNotThrow(() => withCount(valid));
+  assert.equal(withCount(64).profilesFor("daemon")[0].warmPoolCount, 64);
+  for (const invalid of [-1, 65, 1.5, "1", 2147483647]) {
+    assert.throws(() => withCount(invalid), /warmPoolCount must be an integer between 0 and 64/);
+  }
+});
