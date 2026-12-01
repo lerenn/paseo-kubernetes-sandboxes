@@ -9,6 +9,7 @@ import {
   type Configuration, type NamedConnection,
 } from "../shared/settings.js";
 import { executionProfiles } from "../shared/execution.js";
+import { ProfileMounts } from "./profile-mounts.js";
 import { Badge, Button, Card, Choice, Field } from "./components.js";
 
 const controllerIcon = "Server";
@@ -434,6 +435,14 @@ export function SandboxScreen({ theme, layout }: PluginScreenProps) {
                 </Text>
                 <Text style={text}>{status}</Text>
               </View>
+            ))}
+          </Card>}
+
+          {tab === "profiles" && profileRows.length > 0 && <Card theme={theme} icon="HardDrive" title="Mounts" description="Volume mappings reported by the controller for each profile.">
+            {profileRows.map(({ connection, profile }) => (
+              <ProfileMounts key={JSON.stringify([revision, connection.id, profile.id])} theme={theme}
+                connectionId={connection.id} connectionName={connection.name} profile={profile.id}
+                label={profile.label} revision={revision} />
             ))}
           </Card>}
 

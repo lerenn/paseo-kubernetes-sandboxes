@@ -8,7 +8,7 @@
 {{- if not (and (kindIs "map" $profile.docker) (kindIs "bool" $profile.docker.enabled) $profile.docker.enabled) }}
 {{- fail "Docker admission requires a dedicated backend with exactly one Docker-enabled profile." }}
 {{- end }}
-{{- if or ($rawProfile.warmPoolCount | default 0 | int) $profile.sidecars $profile.trustedSharedProjects }}
+{{- if or ($rawProfile.warmPoolCount | default 0 | int) $profile.sidecars $profile.trustedSharedProjects $profile.optionalMounts }}
 {{- fail "Docker admission requires warmPoolCount=0 and no additional sidecars or trusted projects." }}
 {{- end }}
 {{- $pod := default dict $profile.podSpec }}

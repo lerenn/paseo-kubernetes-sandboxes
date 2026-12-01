@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, readdirSync } from "node:fs";
 import { connect, constants, createSecureServer } from "node:http2";
 import { request } from "node:https";
 import { tmpdir } from "node:os";
@@ -71,6 +71,12 @@ async function fixture(t, { commandFixture = false, launchFailure } = {}) {
       if (!owner) return reply(401, { error: "Authentication required." });
       if (req.url === "/v1/profiles") {
         return reply(200, { profiles: policy.profilesFor(owner) });
+      }
+      if (req.url === "/v1/profiles/shared/mounts") {
+        if (req.method === "GET") return reply(200, { owner, privileged });
+        const chunks = [];
+        for await (const chunk of req) chunks.push(chunk);
+        return reply(200, { owner, update: JSON.parse(Buffer.concat(chunks)) });
       }
       const key = owner + ":" + req.url.replace(/\/exec$/, "");
       if (req.method === "PUT") {
@@ -272,4 +278,25 @@ test("the launcher verifies the Gateway and streams through the versioned HTTP/2
     "--workspace", "workspace/example", "--profile", "standard", "--privileged", "false", "--cwd", "/workspace", "--", "fixture",
   ]);
   assert.equal(result.stdout, "ok");
+});
+
+
+test("gateway scopes mount reads and edits to authorized aliases and forwards only approved selectors", async (t) => {
+  const { call, accesses, state } = await fixture(t);
+  const mounts = (alias) => `/v1/gateway/profiles/${alias}/mounts`;
+  assert.equal((await call("GET", mounts("standard"), "X"))[0], 401);
+  assert.equal((await call("GET", mounts("docker"), "A"))[0], 403);
+  assert.equal((await call("GET", mounts("shared"), "A"))[0], 403);
+  assert.equal(accesses.length, 0);
+  assert.deepEqual(await call("GET", mounts("standard"), "A"), [200, { owner: "alice", privileged: false }]);
+  assert.deepEqual(await call("GET", mounts("docker"), "B"), [200, { owner: "bob", privileged: true }]);
+  assert.equal((await call("PUT", mounts("docker"), "B", {}))[0], 403);
+  assert.equal((await call("PUT", mounts("standard"), "A", { id: "../escape", enabled: true }))[0], 400);
+  const update = { id: "sample", enabled: true, revision: "a".repeat(64) };
+  assert.deepEqual(await call("PUT", mounts("standard"), "A", {
+    ...update, claimName: "unapproved", mountPath: "/etc",
+  }), [200, { owner: "alice", update }]);
+  assert.ok(accesses.some(([backend, method, path, owner]) =>
+    backend === "safe" && method === "PUT" && path === "/v1/profiles/shared/mounts" && owner === "alice"));
+  assert.ok(!readdirSync(state).some((file) => file.endsWith(".json")));
 });

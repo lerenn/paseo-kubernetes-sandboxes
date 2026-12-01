@@ -56,7 +56,12 @@ spec:
 ---
 {{- end }}
 {{- $workspaceProfiles := include "sandbox.workspaceProfiles" . | fromJson }}
+{{- $mountSelections := false }}
+{{- $mountsName := printf "%s-mounts" ($name | trunc 56 | trimSuffix "-") }}
 {{- range $profile := $workspaceProfiles }}
+{{- if $profile.optionalMounts }}
+{{- $mountSelections = true }}
+{{- end }}
 {{- $_ := unset $profile "admission" }}
 {{- end }}
 {{- range $name, $principal := $principals }}
@@ -90,6 +95,12 @@ rules:
   - apiGroups: [""]
     resources: ["pods/exec"]
     verbs: ["get", "create"]
+  {{- if $mountSelections }}
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: [{{ $mountsName | quote }}]
+    verbs: ["get", "patch"]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -111,6 +122,15 @@ metadata:
 data:
   config.json: {{ $config | quote }}
 ---
+{{- if $mountSelections }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $mountsName }}
+  annotations:
+    helm.sh/resource-policy: keep
+---
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -140,6 +160,10 @@ spec:
           env:
             - name: CONTROLLER_CONFIG
               value: /config/config.json
+            {{- if $mountSelections }}
+            - name: MOUNT_SELECTIONS_CONFIG_MAP
+              value: {{ $mountsName | quote }}
+            {{- end }}
             - name: CONTROLLER_SERVICE
               value: {{ $name | quote }}
             - name: GATEWAY_CLIENT_CA_FILE

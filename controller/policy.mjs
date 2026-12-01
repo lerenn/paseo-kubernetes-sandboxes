@@ -1,3 +1,4 @@
+import { validateOptionalMounts } from "./profile-mounts.mjs";
 import { parseUpstream, relayShape } from "./mcp-relay.mjs";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { posix } from "node:path";
@@ -140,6 +141,7 @@ function validateProfile(name, profile) {
   validateVolume(profile.worktree);
   if (profile.repository) validateVolume(profile.repository);
   if (profile.sharedHome !== undefined) validateSharedHome(profile);
+  validateOptionalMounts(profile);
 }
 
 function containerResources(kind, name, resources) {
@@ -174,6 +176,12 @@ export function profileRevision(profile) {
   return digest(JSON.stringify(profile)).toString("hex");
 }
 
+// Mount policy and selections have their own lifecycle. Existing assignments are
+// still checked against all other installation profile settings.
+export function podProfileRevision({ optionalMounts, ...profile }) {
+  return profileRevision(profile);
+}
+
 export function createPolicy(config) {
   const profiles = new Map(Object.entries(config.profiles ?? {}));
   for (const [name, profile] of profiles) validateProfile(name, profile);
@@ -194,11 +202,17 @@ export function createPolicy(config) {
         tokens.has(principal.tokenSha256)) {
       throw new Error("Each principal requires a Gateway certificate identity and profile grants. Direct migration tokens require explicit opt-in.");
     }
+    const mountEditors = principal.mountEditors ?? [];
+    if (!Array.isArray(mountEditors) || mountEditors.some((profile) =>
+      !principal.profiles.includes(profile) || !Object.keys(profiles.get(profile).optionalMounts ?? {}).length)) {
+      throw new Error("Mount editors must be granted profiles with approved optional mounts.");
+    }
     if (tokenSha256) tokens.add(tokenSha256);
     principals.set(name, {
       gatewayIdentity,
       hash: tokenSha256 ? Buffer.from(tokenSha256, "hex") : undefined,
       profiles: new Set(principal.profiles),
+      mountEditors: new Set(mountEditors),
     });
   }
   if (!principals.size) throw new Error("Configure at least one controller principal.");
@@ -222,6 +236,9 @@ export function createPolicy(config) {
       return match;
     },
     // Idle time in milliseconds after which an unused sandbox of this profile is deleted; 0 means never.
+    canEditMounts(principal, name) {
+      return principals.get(principal)?.mountEditors.has(name) === true;
+    },
     idleMs(name) {
       return (profiles.get(name)?.idleMinutes ?? 120) * 60_000;
     },

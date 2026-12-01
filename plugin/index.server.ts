@@ -1,7 +1,7 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { controllerCheck, executionOptions, prepareSettingsSave, sandboxStop, workspacesList, type SandboxState } from "./shared/contracts.js";
+import { controllerCheck, executionOptions, prepareSettingsSave, profileMounts, readProfileMounts, setProfileMount, sandboxStop, workspacesList, type SandboxState } from "./shared/contracts.js";
 import { isConfigured, workspaceRoute, sandboxSettings, type Configuration } from "./shared/settings.js";
-import { getSandbox, health, profiles, stopSandbox, type SandboxStatus } from "./server/controller.js";
+import { call, getSandbox, health, profiles, stopSandbox, type SandboxStatus } from "./server/controller.js";
 import { checkController } from "./server/check.js";
 import { wrapFor, type LaunchInput } from "./server/hooks.js";
 
@@ -107,6 +107,16 @@ export default function contribute(server: PluginServerContext) {
       return { localAllowed, profiles: [], error: "This host’s Gateway profiles are unavailable." };
     }
   });
+  async function mountRequest(connectionId: string, profile: string, update?: { id: string; enabled: boolean; revision: string }) {
+    const { connections } = await configuration();
+    const connection = connections.find((candidate) => candidate.id === connectionId && isConfigured(candidate));
+    if (!connection) throw new Error("The selected Gateway connection is unavailable.");
+    return profileMounts.parse(await call(connection, update ? "PUT" : "GET",
+      `/v1/profiles/${encodeURIComponent(profile)}/mounts`, update));
+  }
+  server.handle(readProfileMounts, ({ connectionId, profile }) => mountRequest(connectionId, profile));
+  server.handle(setProfileMount, ({ connectionId, profile, id, enabled, revision }) =>
+    mountRequest(connectionId, profile, { id, enabled, revision }));
   server.handle(controllerCheck, async (connection) => checkController(connection, { health, profiles }));
   server.handle(workspacesList, async (_, { paseo }) => {
     const c = await configuration();

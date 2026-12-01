@@ -95,7 +95,13 @@ export function kubeClient({ namespace, connection }) {
     throw error;
   };
   const podPath = (name) => `/pods/${encodeURIComponent(name)}`;
+  const configMapPath = (name) => `/configmaps/${encodeURIComponent(name)}`;
   return {
+    getConfigMap: (name) => call("GET", configMapPath(name)),
+    saveConfigMapData: (record, data) => call("PATCH", configMapPath(record.metadata.name), {
+      metadata: { resourceVersion: record.metadata.resourceVersion },
+      data,
+    }, "application/merge-patch+json"),
     getService: (name) => call("GET", `/services/${encodeURIComponent(name)}`),
     getPod: (name) => call("GET", podPath(name)).catch(ignoreNotFound),
     createPod: (pod) => call("POST", "/pods", pod),
