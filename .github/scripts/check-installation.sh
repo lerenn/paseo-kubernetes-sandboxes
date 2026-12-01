@@ -146,7 +146,8 @@ yq -o=json 'select(.kind == "Deployment")' "$dir/mounts.yaml" | jq -e --arg stat
   any(.spec.template.spec.containers[0].env[]; .name == "MOUNT_SELECTIONS_CONFIG_MAP" and .value == $state)
 '
 for id in standard docker gateway; do
-  if grep -Fq MOUNT_SELECTIONS_CONFIG_MAP "$dir/$id.yaml"; then
+  # Only the Deployment's environment counts; the session-claim policy names the variable in its allowlist.
+  if yq -r 'select(.kind == "Deployment") | .spec.template.spec.containers[].env[]?.name' "$dir/$id.yaml" | grep -Fxq MOUNT_SELECTIONS_CONFIG_MAP; then
     echo "Mount state was enabled for a release without approved optional mounts." >&2
     exit 1
   fi

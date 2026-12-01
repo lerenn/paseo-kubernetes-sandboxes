@@ -6,7 +6,7 @@
 
 - Use Kubernetes 1.34+, Helm, Mike Farah yq v4, and cert-manager. Pre-create the Gateway and Standard namespaces from your values file.
 - In the Standard namespace, provision PVCs backed by the daemon's worktree and Git storage. Use ReadWriteMany across nodes. Match the daemon's absolute paths and make the files writable by the workspace image's UID and GID. Use an image with a POSIX shell, `env`, Git, and your agent tools.
-- In each backend namespace, provision a separate retained session PVC with directory fsync support, and create its `data/` directory as UID 10001, GID 1000 and mode 2700. Claude and Codex keep resumable sessions there. See [workspace session persistence](setup-advanced.md#workspace-session-persistence).
+- In each backend namespace, provision a separate retained session PVC with directory fsync support, whose root is writable by UID 10001. The chart's bootstrap Job creates its `data/` directory. Claude and Codex keep resumable sessions there. See [workspace session persistence](setup-advanced.md#workspace-session-persistence).
 - In the Gateway namespace, provision a dedicated, retained ReadWriteOncePod state PVC and a TLS Secret for the daemon-facing hostname. Expose it over private HTTPS that preserves bidirectional HTTP/2 and allows long-lived streams.
 
 ### Configure controllers and Gateway
@@ -29,16 +29,18 @@
 From the release checkout, install the Gateway first so the issuer exists before the backend requests its certificate. Use the controller key as the backend release name for generated routing.
 
 ```sh
-chart=https://github.com/lerenn/paseo-kubernetes-sandboxes/releases/download/v0.8.1/paseo-sandbox-controller-0.8.1.tgz
+chart=https://github.com/lerenn/paseo-kubernetes-sandboxes/releases/download/v0.8.2/paseo-sandbox-controller-0.8.2.tgz
 scripts/helm-installation values.yaml gateway upgrade --install gateway "$chart" --wait
 scripts/helm-installation values.yaml standard upgrade --install standard "$chart" --wait
 ```
+
+Keep the Gateway and every backend on the same release. The Gateway and the controllers change their request formats between releases. Run mixed versions only within a maintenance window, with launches paused, and upgrade all of them together. For example, a v0.8.1 Gateway cannot claim warm pods from a v0.7.0 controller.
 
 Run the [launch preflight](#launch-preflight) before enabling workspace launches. For an optional Docker backend, use a dedicated release and namespace for trusted workloads. Verify the Deny binding before relaxing Pod Security, and pass preflight before granting Docker access. [Follow the Docker install order](#optional-docker-profile-for-trusted-workspaces).
 
 ## Paseo user setup
 
-1. On the daemon host running Paseo 0.18.0+ and Node.js 22+, run `paseo plugin install git:lerenn/paseo-kubernetes-sandboxes:plugin --ref v0.8.1`.
+1. On the daemon host running Paseo 0.18.0+ and Node.js 22+, run `paseo plugin install git:lerenn/paseo-kubernetes-sandboxes:plugin --ref v0.8.2`.
 2. Open **Kubernetes Sandbox → Gateway → Set up Gateway**. Enter the private HTTPS URL and the absolute token file path on the daemon. If the Gateway uses a private CA, enter its CA file path. Select **Check connection**, then **Save Gateway**.
 3. Create a test workspace and choose **Standard** under **Execution**. Start an agent or terminal, verify the checkout is accessible, and confirm the pod status under **Kubernetes Sandbox → Workspaces**.
 

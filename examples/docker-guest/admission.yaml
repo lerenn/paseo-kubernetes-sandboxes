@@ -40,18 +40,24 @@ spec:
         (!has(request.subResource) || request.subResource == '') &&
         (request.operation != 'UPDATE' || (object.spec == oldObject.spec &&
           (!object.metadata.name.startsWith('sbx-') ||
-            (object.metadata.annotations == oldObject.metadata.annotations &&
+            ((!has(object.metadata.annotations) || object.metadata.annotations.all(k, !k.startsWith('paseo.dev/') ||
+                (has(oldObject.metadata.annotations) && k in oldObject.metadata.annotations &&
+                 oldObject.metadata.annotations[k] == object.metadata.annotations[k]))) &&
+             (!has(oldObject.metadata.annotations) || oldObject.metadata.annotations.all(k, !k.startsWith('paseo.dev/') ||
+                (has(object.metadata.annotations) && k in object.metadata.annotations))) &&
              object.metadata.ownerReferences == oldObject.metadata.ownerReferences &&
-             (object.metadata.labels == oldObject.metadata.labels ||
+             (!has(object.metadata.labels) || object.metadata.labels.all(k, !(k.startsWith('paseo.dev/') || k == 'app.kubernetes.io/managed-by' || k == 'app.kubernetes.io/instance') || k == 'paseo.dev/assignment' ||
+                (has(oldObject.metadata.labels) && k in oldObject.metadata.labels &&
+                 oldObject.metadata.labels[k] == object.metadata.labels[k]))) &&
+             (!has(oldObject.metadata.labels) || oldObject.metadata.labels.all(k, !(k.startsWith('paseo.dev/') || k == 'app.kubernetes.io/managed-by' || k == 'app.kubernetes.io/instance') ||
+                (has(object.metadata.labels) && k in object.metadata.labels &&
+                 object.metadata.labels[k] == oldObject.metadata.labels[k]))) &&
+             ((has(oldObject.metadata.labels) && 'paseo.dev/assignment' in oldObject.metadata.labels) ||
+              !has(object.metadata.labels) || !('paseo.dev/assignment' in object.metadata.labels) ||
               (request.userInfo.username == 'system:serviceaccount:paseo-docker-guest:paseo-docker-sandbox-controller' &&
                has(oldObject.metadata.labels) && 'paseo.dev/pool' in oldObject.metadata.labels &&
-               !('paseo.dev/assignment' in oldObject.metadata.labels) &&
-               'paseo.dev/assignment' in object.metadata.labels &&
-               object.metadata.labels['paseo.dev/assignment'].matches('^sbx-[0-9a-f]{32}$') &&
-               size(object.metadata.labels) == size(oldObject.metadata.labels) + 1 &&
-               oldObject.metadata.labels.all(k, k in object.metadata.labels &&
-                 object.metadata.labels[k] == oldObject.metadata.labels[k])))))))
-      message: "The Docker guest allows only metadata updates to admitted pods; a warm pod may only gain its workspace assignment once."
+               object.metadata.labels['paseo.dev/assignment'].matches('^sbx-[0-9a-f]{32}$')))))))
+      message: "The Docker guest allows only metadata updates to admitted pods that keep paseo.dev/* and app.kubernetes.io/managed-by and instance unchanged; a warm pod may only gain its workspace assignment once."
     - expression: >-
         (!has(variables.pod.hostNetwork) || !variables.pod.hostNetwork) &&
         (!has(variables.pod.hostPID) || !variables.pod.hostPID) &&
@@ -175,8 +181,35 @@ spec:
               size(c.volumeMounts) == 4 &&
               c.volumeMounts.exists(m, m.name == 'docker-state' && m.mountPath == '/var/lib/docker' && has(m.subPath) && m.subPath == 'docker') &&
               c.volumeMounts.exists(m, m.name == 'docker-state' && m.mountPath == '/var/lib/containerd' && has(m.subPath) && m.subPath == 'containerd'))))
+        ) ||
+        (
+          request.userInfo.username == 'system:serviceaccount:kube-system:job-controller' &&
+          has(object.metadata.ownerReferences) && size(object.metadata.ownerReferences) == 1 &&
+          object.metadata.ownerReferences[0].kind == 'Job' &&
+          object.metadata.ownerReferences[0].name == variables.controller + '-session-bootstrap' &&
+          size(variables.pod.volumes.filter(v, has(v.persistentVolumeClaim))) == 1 &&
+          variables.pod.volumes.exists(v, v.name == 'session-storage' && has(v.persistentVolumeClaim) &&
+            v.persistentVolumeClaim.claimName == variables.sessionClaim) &&
+          (!has(variables.pod.initContainers) || size(variables.pod.initContainers) == 0) &&
+          (!has(variables.pod.ephemeralContainers) || size(variables.pod.ephemeralContainers) == 0) &&
+          size(variables.pod.containers) == 1 &&
+          variables.pod.containers.all(c, c.name == 'bootstrap' &&
+            c.image == 'registry.example.invalid/paseo-controller@sha256:1111111111111111111111111111111111111111111111111111111111111111' &&
+            has(c.command) && c.command == ['sh', '/controller/session-bootstrap.sh', '1000'] && !has(c.args) &&
+            !has(c.env) && !has(c.envFrom) && !has(c.lifecycle) && !has(c.ports) &&
+            has(c.volumeMounts) && size(c.volumeMounts) == 1 &&
+            c.volumeMounts[0].name == 'session-storage' && c.volumeMounts[0].mountPath == '/claim' &&
+            !has(c.volumeMounts[0].subPath) && !has(c.volumeMounts[0].subPathExpr) &&
+            has(c.securityContext) &&
+            has(c.securityContext.runAsUser) && c.securityContext.runAsUser == 10001 &&
+            has(c.securityContext.runAsGroup) && c.securityContext.runAsGroup == 1000 &&
+            has(c.securityContext.runAsNonRoot) && c.securityContext.runAsNonRoot &&
+            has(c.securityContext.allowPrivilegeEscalation) && !c.securityContext.allowPrivilegeEscalation &&
+            has(c.securityContext.capabilities) && c.securityContext.capabilities.drop == ['ALL'] &&
+            (!has(c.securityContext.capabilities.add) || size(c.securityContext.capabilities.add) == 0) &&
+            (!has(c.securityContext.privileged) || !c.securityContext.privileged))
         )
-      message: "The Docker guest admits only its pinned controller deployment and Docker sandbox pod shape."
+      message: "The Docker guest admits only its pinned controller deployment, session bootstrap Job and Docker sandbox pod shape."
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

@@ -63,9 +63,12 @@ jobs:
           for role in gateway standard docker; do
             scripts/helm-installation "$values" "$role" lint "$chart"
             scripts/helm-installation "$values" "$role" template "$role" "$chart" > "$RUNNER_TEMP/$role-render.yaml"
-            if grep -Eq '^kind: (Namespace|PersistentVolumeClaim|ValidatingAdmissionPolicy|ValidatingAdmissionPolicyBinding)$' "$RUNNER_TEMP/$role-render.yaml"; then
+            if grep -Eq '^kind: (Namespace|PersistentVolumeClaim)$' "$RUNNER_TEMP/$role-render.yaml"; then
               exit 1
             fi
+            # Every backend, and only backends, guards its session claim; Docker's guest guard stays opt-in.
+            policies=$(yq -r 'select(.kind == "ValidatingAdmissionPolicy") | .metadata.name' "$RUNNER_TEMP/$role-render.yaml")
+            if [ "$role" = gateway ]; then test -z "$policies"; else echo "$policies" | grep -Eqx 'paseo-session-claim-[0-9a-f]{16}'; fi
           done
           grep -Eq 'kind: ClusterIssuer' "$RUNNER_TEMP/gateway-render.yaml"
           grep -Eq 'REPLACE_WITH_GATEWAY_TOKEN_SHA256' "$RUNNER_TEMP/gateway-render.yaml"
@@ -98,6 +101,7 @@ jobs:
             exit 1
           fi
           bash .github/scripts/check-installation.sh
+          bash .github/scripts/check-session-bootstrap.sh
           node examples/docker-guest/test.mjs --render-only
           bash .github/scripts/check-warm-pool.sh "$RUNNER_TEMP/standard-values.yaml"
           bash .github/scripts/check-mcp-relay.sh
@@ -137,6 +141,7 @@ jobs:
             --kubeconfig "$RUNNER_TEMP/docker-admission.kubeconfig" --wait 90s
           node examples/docker-guest/test.mjs "$RUNNER_TEMP/docker-admission.kubeconfig"
           node examples/docker-guest/test.mjs "$RUNNER_TEMP/docker-admission.kubeconfig" --chart
+          node examples/session-admission/test.mjs "$RUNNER_TEMP/docker-admission.kubeconfig"
   version:
     runs-on: ubuntu-latest
     steps:

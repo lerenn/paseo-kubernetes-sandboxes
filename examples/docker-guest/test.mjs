@@ -168,12 +168,13 @@ if (generated) {
   const withoutStorage = helm(enabled, "--set", "controller.sessionStorage.claimName=");
   assert.notEqual(withoutStorage.status, 0);
   assert.match(withoutStorage.stderr, /dedicated, initialized session PVC/);
-  const policyKinds = /^kind: ValidatingAdmissionPolicy(?:Binding)?$/gm;
+  // The opt-in Docker guest guard, next to the session-claim policy every backend renders.
+  const dockerGuard = /^  name: paseo-docker-guest-[0-9a-f]{16}$/gm;
+  const sessionGuard = /^  name: paseo-session-claim-[0-9a-f]{16}$/gm;
   const rendered = helm(enabled);
   assert.equal(rendered.status, 0, rendered.stderr);
-  assert.deepEqual(rendered.stdout.match(policyKinds), [
-    "kind: ValidatingAdmissionPolicy", "kind: ValidatingAdmissionPolicyBinding",
-  ]);
+  assert.equal(rendered.stdout.match(dockerGuard)?.length, 2);
+  assert.equal(rendered.stdout.match(sessionGuard)?.length, 2);
   assert.ok(rendered.stdout.includes(`request.userInfo.username == "${replicasetController}"`));
   assert.doesNotMatch(rendered.stdout, /"admission":/);
 
@@ -185,7 +186,8 @@ if (generated) {
   for (const inactive of [profile, { ...profile, admission: { enabled: false } }]) {
     const disabled = helm(inactive);
     assert.equal(disabled.status, 0, disabled.stderr);
-    assert.doesNotMatch(disabled.stdout, policyKinds);
+    assert.doesNotMatch(disabled.stdout, dockerGuard);
+    assert.equal(disabled.stdout.match(sessionGuard)?.length, 2);
   }
   const legacyRoot = helmValues({ profiles: { [profileName]: { ...profile, sessionPersistence: undefined } } }, "--set-json",
     `docker.admission=${JSON.stringify({ enabled: true, profile: profileName })}`);
@@ -227,14 +229,32 @@ if (generated) {
   }
 }
 
+// The chart's session bootstrap Job, which every guard must admit with its exact command.
+const bootstrapJob = (() => {
+  const rendered = helm(profile, "--show-only", "templates/session-bootstrap.yaml");
+  assert.equal(rendered.status, 0, rendered.stderr);
+  return JSON.parse(spawnSync("yq", ["-o=json", "."], { input: rendered.stdout, encoding: "utf8" }).stdout);
+})();
+assert.equal(bootstrapJob.metadata.name, controller + "-session-bootstrap");
+const staticGuard = (text) => text;
+assert.deepEqual(bootstrapJob.spec.template.spec.containers[0].command, ["sh", "/controller/session-bootstrap.sh", "1000"]);
+const bootstrapPod = () => ({
+  apiVersion: "v1", kind: "Pod",
+  metadata: { name: bootstrapJob.metadata.name + "-abcde", ownerReferences: [
+    { apiVersion: "batch/v1", kind: "Job", name: bootstrapJob.metadata.name, uid: "fixture", controller: true }] },
+  spec: structuredClone(bootstrapJob.spec.template.spec),
+});
+const jobController = "system:serviceaccount:kube-system:job-controller";
+
 for (const namespace of [guest, standard]) install(["create", "namespace", namespace]);
 const applied = generated ? installChart(profile) :
-  kubectl(["apply", "-f", fileURLToPath(new URL("./admission.yaml", import.meta.url))]);
+  kubectl(["apply", "-f", "-"], { input: staticGuard(readFileSync(new URL("./admission.yaml", import.meta.url), "utf8")) });
 const policyName = applied.match(/validatingadmissionpolicy.admissionregistration.k8s.io\/([^ ]+)/)[1];
 
 for (const [namespace, username, name] of [
   [guest, identity, "docker-controller"],
   [guest, replicasetController, "replicaset-controller"],
+  [guest, jobController, "job-controller"],
   [guest, "test-author", "alternate-author"],
   [standard, identity, "test-author"],
 ]) {
@@ -255,6 +275,19 @@ const ordinary = { apiVersion: "v1", kind: "Pod", metadata: { name: "ordinary" }
 const policyDenial = /The Docker guest admits only/;
 dryRun(storedController, { user: replicasetController });
 dryRun(controllerPod, { user: replicasetController, denied: policyDenial });
+dryRun(bootstrapPod(), { user: jobController });
+dryRun(bootstrapPod(), { user: "test-author", denied: policyDenial });
+for (const change of [
+  (p) => { p.spec.containers[0].command = ["sh", "-c", "rm -rf /claim/data"]; },
+  (p) => { p.spec.containers[0].securityContext.capabilities.add = ["DAC_OVERRIDE"]; },
+  (p) => { p.spec.containers[0].securityContext.runAsUser = 0; },
+  (p) => { p.spec.containers[0].volumeMounts[0].subPath = "data"; },
+  (p) => { p.metadata.ownerReferences[0].name = "other-job"; },
+]) {
+  const pod = bootstrapPod();
+  change(pod);
+  dryRun(pod, { user: jobController, denied: policyDenial });
+}
 await eventually(() => dryRun(ordinary, { user: "test-author", denied: policyDenial }));
 dryRun(pod(), { denied: /violates PodSecurity/ });
 kubectl(["label", "namespace", guest, "pod-security.kubernetes.io/enforce=privileged", "--overwrite"]);
@@ -315,6 +348,13 @@ patchWarm({ metadata: { labels: { "paseo.dev/assignment": "sbx-" + "2".repeat(32
 patchWarm({ metadata: { labels: { "paseo.dev/assignment": "sbx-" + "2".repeat(32) },
   annotations: { "paseo.dev/worktree": profile.worktree.basePath + "/other" } } }, { denied: updateDenial });
 patchWarm({ metadata: { labels: { "paseo.dev/reservation": null } } }, { denied: updateDenial });
+// Labels that vCluster or a CNI back-sync may change from any identity; the controller's
+// selector labels and every paseo.dev/* label stay frozen.
+patchWarm({ metadata: { labels: { "topology.example.com/zone": "a" } } }, { user: "test-author" });
+patchWarm({ metadata: { labels: { "app.kubernetes.io/managed-by": "other" } } }, { user: "test-author", denied: updateDenial });
+patchWarm({ metadata: { labels: { "app.kubernetes.io/instance": null } } }, { denied: updateDenial });
+patchWarm({ metadata: { labels: { "paseo.dev/extra": "x" } } }, { denied: updateDenial });
+patchWarm({ metadata: { labels: { "paseo.dev/assignment": "sbx-" + "2".repeat(32), "topology.example.com/zone": "a" } } });
 patchWarm(assign("sbx-" + "2".repeat(32)), { dryRun: false });
 patchWarm(assign("sbx-" + "3".repeat(32)), { denied: updateDenial });
 patchWarm({ metadata: { labels: { "paseo.dev/assignment": null } } }, { denied: updateDenial });
@@ -350,7 +390,7 @@ const policy = createPolicy({
 const withHome = () => pod(gitPath, policy.profileFor("testing", profileName));
 dryRun(withHome(), { denied: policyDenial });
 const exactMounts = Object.fromEntries(sharedHome.mounts.map(({ mountPath, subPath, access }) => [mountPath, [subPath, access]]));
-const admission = readFileSync(new URL("./admission.yaml", import.meta.url), "utf8")
+const admission = staticGuard(readFileSync(new URL("./admission.yaml", import.meta.url), "utf8"))
   .replace('expression: "{}"', "expression: " + JSON.stringify(JSON.stringify(exactMounts)));
 if (generated) {
   installChart({ ...optedIn, sharedHome: {
@@ -429,8 +469,22 @@ function checkSessionStorage() {
   const patch = (body, options) => kubectl(["--as", identity, "-n", guest, "patch", "pod", writer.metadata.name,
     "--type=json", "--dry-run=server", "-p", JSON.stringify(body)], options);
   patch([{ op: "remove", path: "/metadata/finalizers" }]);
-  patch([{ op: "add", path: "/metadata/labels/example.com~1other", value: "x" }], { denied: /only metadata updates/ });
+  patch([{ op: "add", path: "/metadata/labels/paseo.dev~1other", value: "x" }], { denied: /only metadata updates/ });
+  patch([{ op: "add", path: "/metadata/labels/example.com~1other", value: "x" }]);
   patch([{ op: "add", path: "/metadata/annotations/paseo.dev~1worktree", value: "/other" }], { denied: /only metadata updates/ });
+  // Back-synced annotations, such as vCluster copying Multus network status from the host pod,
+  // may change from any identity. paseo.dev/* annotations stay frozen in both directions.
+  const adminPatch = (body, options) => kubectl(["-n", guest, "patch", "pod", writer.metadata.name,
+    "--type=json", "--dry-run=server", "-p", JSON.stringify(body)], options);
+  adminPatch([{ op: "add", path: "/metadata/annotations/k8s.v1.cni.cncf.io~1network-status", value: "[]" }]);
+  patch([{ op: "add", path: "/metadata/annotations/k8s.v1.cni.cncf.io~1network-status", value: "[]" }]);
+  adminPatch([{ op: "add", path: "/metadata/annotations/paseo.dev~1extra", value: "x" }], { denied: /only metadata updates/ });
+  adminPatch([{ op: "remove", path: "/metadata/annotations/paseo.dev~1profile" }], { denied: /only metadata updates/ });
+  adminPatch([{ op: "replace", path: "/metadata/annotations/paseo.dev~1worktree", value: "/other" }], { denied: /only metadata updates/ });
+  if (generated) {
+    adminPatch([{ op: "add", path: "/metadata/annotations/container.apparmor.security.beta.kubernetes.io~1main", value: "unconfined" }],
+      { denied: /The Docker guest|may not add AppArmor annotations/ });
+  }
   kubectl(["-n", guest, "patch", "pod", writer.metadata.name, "--type=json", "-p",
     JSON.stringify([{ op: "remove", path: "/metadata/finalizers" }])]);
   kubectl(["-n", guest, "delete", "pod", writer.metadata.name, "--ignore-not-found", "--grace-period=0", "--force", "--wait=false"]);

@@ -267,3 +267,58 @@
 {{- define "sandbox.installationRole" -}}
 {{- default "gateway" (default dict .Values.installation).role -}}
 {{- end -}}
+
+{{- /*
+The session bootstrap Job prepares the claim's data/ directory and moves a drained
+v0.7.0/v0.8.0 root layout into it. It runs as the controller UID with no capabilities,
+never deletes anything, and its exact command is pinned by the session-claim policy.
+*/}}
+{{- define "sandbox.sessionBootstrap" -}}
+{{- $profiles := include "sandbox.workspaceProfiles" . | fromJson -}}
+{{- $gid := int (first (values $profiles)).sessionPersistence.gid -}}
+{{- /* The script ships in the controller image, so the command stays the same across
+releases and the previous release's policy still admits the next upgrade's Job. */ -}}
+{{- dict "name" (printf "%s-session-bootstrap" (include "sandbox.controllerName" .) | trunc 63 | trimSuffix "-") "command" (list "sh" "/controller/session-bootstrap.sh" (toString $gid)) | toJson -}}
+{{- end -}}
+
+{{- /* The controller image's repository, without its tag or digest. Policies pin the
+repository rather than one release, so an upgrade's new pods pass the old policy too. */}}
+{{- define "sandbox.imageRepository" -}}
+{{- regexReplaceAll "(@sha256:[a-f0-9]+|:[^:/@]+)$" (include "sandbox.image" .) "" -}}
+{{- end -}}
+
+{{- /* CEL for the session bootstrap Job's pod, shared by every policy that admits it.
+Expects a dict with the chart root as "root" and the Job controller username as "user". */}}
+{{- define "sandbox.sessionBootstrapPodCEL" -}}
+{{- $profiles := include "sandbox.workspaceProfiles" .root | fromJson -}}
+{{- $sessions := (first (values $profiles)).sessionPersistence -}}
+{{- $bootstrap := include "sandbox.sessionBootstrap" .root | fromJson -}}
+request.userInfo.username == {{ .user | toJson }} &&
+has(object.metadata.ownerReferences) && size(object.metadata.ownerReferences) == 1 &&
+object.metadata.ownerReferences[0].kind == 'Job' &&
+object.metadata.ownerReferences[0].name == {{ $bootstrap.name | toJson }} &&
+size(object.spec.volumes.filter(v, has(v.persistentVolumeClaim))) == 1 &&
+object.spec.volumes.exists(v, v.name == 'session-storage' && has(v.persistentVolumeClaim) &&
+  v.persistentVolumeClaim.claimName == {{ $sessions.claimName | toJson }}) &&
+(!has(object.spec.initContainers) || size(object.spec.initContainers) == 0) &&
+(!has(object.spec.ephemeralContainers) || size(object.spec.ephemeralContainers) == 0) &&
+(!has(object.spec.hostNetwork) || !object.spec.hostNetwork) &&
+(!has(object.spec.hostPID) || !object.spec.hostPID) &&
+(!has(object.spec.hostIPC) || !object.spec.hostIPC) &&
+size(object.spec.containers) == 1 &&
+object.spec.containers.all(c, c.name == 'bootstrap' &&
+  c.image.matches({{ printf "^%s[:@][^/]+$" (regexQuoteMeta (include "sandbox.imageRepository" .root)) | toJson }}) &&
+  has(c.command) && c.command == {{ $bootstrap.command | toJson }} && !has(c.args) &&
+  !has(c.env) && !has(c.envFrom) && !has(c.lifecycle) && !has(c.ports) &&
+  has(c.volumeMounts) && size(c.volumeMounts) == 1 &&
+  c.volumeMounts[0].name == 'session-storage' && c.volumeMounts[0].mountPath == '/claim' &&
+  !has(c.volumeMounts[0].subPath) && !has(c.volumeMounts[0].subPathExpr) &&
+  has(c.securityContext) &&
+  has(c.securityContext.runAsUser) && c.securityContext.runAsUser == 10001 &&
+  has(c.securityContext.runAsGroup) && c.securityContext.runAsGroup == {{ int $sessions.gid }} &&
+  has(c.securityContext.runAsNonRoot) && c.securityContext.runAsNonRoot &&
+  has(c.securityContext.allowPrivilegeEscalation) && !c.securityContext.allowPrivilegeEscalation &&
+  has(c.securityContext.capabilities) && c.securityContext.capabilities.drop == ['ALL'] &&
+  (!has(c.securityContext.capabilities.add) || size(c.securityContext.capabilities.add) == 0) &&
+  (!has(c.securityContext.privileged) || !c.securityContext.privileged))
+{{- end -}}
