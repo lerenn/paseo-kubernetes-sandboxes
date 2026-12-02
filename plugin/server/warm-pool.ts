@@ -211,7 +211,13 @@ export function createWarmPlanner(options: {
       await loadTargets();
       schedule(0);
       // Keep the credential mirror current for every sandbox, with or without warm pools.
-      const sync = () => void (options.syncCredentials ?? syncCredentialMirror)().catch(() => undefined);
+      // Skip a tick while the previous sync is still running, for example on a hung volume.
+      let syncing = false;
+      const sync = () => {
+        if (syncing) return;
+        syncing = true;
+        void (options.syncCredentials ?? syncCredentialMirror)().catch(() => undefined).finally(() => { syncing = false; });
+      };
       sync();
       credentialTimer = setInterval(sync, options.credentialIntervalMs ?? 5_000);
       credentialTimer.unref?.();

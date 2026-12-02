@@ -122,3 +122,16 @@ test("the mirror refuses a symlinked directory, follows a symlinked source and l
   await syncCredentialMirror(root, (message) => logs.push(message));
   assert.equal(await readFile(join(root, mirrorRoot, ".claude/.credentials.json"), "utf8"), "{}");
 });
+
+test("a transient error on the daemon's file leaves the mirror unchanged", async (t) => {
+  const root = await home(t);
+  await writeFile(join(root, ".claude/.credentials.json"), claude("kept"));
+  await syncCredentialMirror(root, () => {});
+  // A loop makes stat fail with ELOOP, which is not a missing file.
+  await rm(join(root, ".claude/.credentials.json"));
+  await symlink(join(root, ".claude/.credentials.json"), join(root, ".claude/.credentials.json"));
+  const logs: string[] = [];
+  const results = await syncCredentialMirror(root, (message) => logs.push(message));
+  assert.equal(results[0]?.state, "refused");
+  assert.equal(JSON.parse(await readFile(join(root, mirrorRoot, ".claude/.credentials.json"), "utf8")).claudeAiOauth.accessToken, "kept");
+});

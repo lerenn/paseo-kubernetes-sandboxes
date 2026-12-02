@@ -88,7 +88,11 @@ const loggedOut = Buffer.from("{}");
 async function mirrorFile(home: string, file: string, log: (message: string) => void): Promise<MirrorResult> {
   const source = join(home, file);
   // Follow a symlinked source, as dotfile managers create, to the daemon's real file.
-  const sourceEntry = await stat(source).catch(() => undefined);
+  let sourceEntry;
+  try { sourceEntry = await stat(source); } catch (error) {
+    // Only a missing file means logged out; a transient error such as EIO or ESTALE leaves the mirror as it is.
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
   const target = join(home, mirrorRoot, file);
   let content: Buffer | undefined;
   if (sourceEntry?.isFile()) {
