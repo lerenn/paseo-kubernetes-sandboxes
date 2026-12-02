@@ -1,9 +1,10 @@
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { controllerCheck, executionOptions, prepareCheckout, prepareSettingsSave, profileMounts, readProfileMounts, setProfileMount, sandboxStop, workspaceSetupRetry, workspaceSetupStatus, workspacesList, type SandboxState, type WorkspaceSetup } from "./shared/contracts.js";
+import { controllerCheck, executionOptions, prepareCheckout, prepareSettingsSave, profileMounts, readProfileMounts, setProfileMount, sandboxRestarts, sandboxStop, workspaceSetupRetry, workspaceSetupStatus, workspacesList, type SandboxState, type WorkspaceSetup } from "./shared/contracts.js";
 import { isConfigured, workspaceRoute, sandboxSettings, type Configuration } from "./shared/settings.js";
-import { call, getSandbox, health, profiles, stopSandbox, type SandboxStatus } from "./server/controller.js";
+import { call, getSandbox, getSandboxFailure, health, profiles, stopSandbox, type SandboxStatus } from "./server/controller.js";
+import { createCrashRecovery } from "./server/crash-recovery.js";
 import { checkController } from "./server/check.js";
 import { wrapFor, type LaunchInput } from "./server/hooks.js";
 
@@ -101,6 +102,32 @@ export default function contribute(server: PluginServerContext) {
   // Hold launches until the settings write changes the revision or the client disappears.
   let save: { revision: string; expires: number } | undefined;
   let routingOperations = 0;
+  // Dead sandbox pods: their replacement is logged and shown on the workspace badge, and agents whose
+  // turn they ended are reopened and asked to continue.
+  let recoveryApi: PaseoApi | undefined;
+  const crashRecovery = createCrashRecovery({
+    async lastFailure(workspaceId) {
+      const config = await configuration();
+      // A workspace routed by its creation choice carries it in its metadata.
+      const workspace = config.workspaces.some(({ id }) => id === workspaceId) || !recoveryApi ? null
+        : await recoveryApi.workspaces.ref(workspaceId).refresh();
+      const route = workspaceRoute(withWorkspaceExecution(config, workspace ? [workspace] : []), workspaceId);
+      if (!route || !isConfigured(route.connection)) return undefined;
+      return getSandboxFailure(route.connection, workspaceId);
+    },
+  });
+  const restarted = (workspaceId: string, failure: Parameters<typeof crashRecovery.restarted>[1]) =>
+    crashRecovery.restarted(workspaceId, failure);
+  const crashKept = (workspaceId: string, failure: Parameters<typeof crashRecovery.crashKept>[1]) =>
+    crashRecovery.crashKept(workspaceId, failure);
+
+  // A sandboxed launch that succeeded ends a kept crash shown on the badge.
+  async function launched<T>(input: LaunchInput, result: Promise<T>) {
+    const value = await result;
+    if (value && input.workspaceId && !input.reuseOnly) crashRecovery.launched(input.workspaceId);
+    return value;
+  }
+
   async function launch(input: LaunchInput, paseo: PaseoApi,
     { gate = true, withSetup = true, timeoutMs = 25_000, replaceStale = false } = {}) {
     // A workspace adopted from a reserved checkout may still be moving to its base commit.
@@ -126,12 +153,12 @@ export default function contribute(server: PluginServerContext) {
       const config = await configuration();
       const id = input.workspaceId;
       if (config.workspaces.some((workspace) => workspace.id === id) || config.localWorkspaces.includes(id)) {
-        return await wrapFor({ configuration: async () => config, ...options }, input);
+        return await launched(input, wrapFor({ configuration: async () => config, ...options, restarted, crashKept }, input));
       }
       const workspace = await paseo.workspaces.ref(id).refresh();
       if (!workspace) throw new Error("Kubernetes Sandbox could not read the workspace execution route.");
       const effective = withWorkspaceExecution(config, [workspace]);
-      return await wrapFor({ configuration: async () => effective, ...options }, input);
+      return await launched(input, wrapFor({ configuration: async () => effective, ...options, restarted, crashKept }, input));
     } finally {
       routingOperations--;
     }
@@ -248,6 +275,9 @@ export default function contribute(server: PluginServerContext) {
     if (!setup) throw new Error("Workspace setup could not be retried.");
     return { setup };
   });
+
+  server.handle(sandboxRestarts, async () => ({ restarts: crashRecovery.recentRestarts() }));
+
   server.handle(sandboxStop, async ({ workspaceId, revision }, { paseo }) => {
     routingOperations++;
     try {
@@ -261,6 +291,7 @@ export default function contribute(server: PluginServerContext) {
       const route = workspaceRoute(withWorkspaceExecution(current.values, [workspace]), workspaceId);
       if (!route || !isConfigured(route.connection)) throw new Error("This workspace has no configured Gateway connection.");
       await stopSandbox(route.connection, workspaceId);
+      crashRecovery.forget(workspaceId);
       return {};
     } finally {
       routingOperations--;
@@ -330,9 +361,18 @@ export default function contribute(server: PluginServerContext) {
       if (!await reservations.pendingFor(workspace.cwd)) return;
       await launch({ workspaceId: workspace.id, cwd: workspace.cwd, env: {} }, paseo, { gate: false }).catch(() => undefined);
     }),
+    // A sandbox pod that dies mid-turn fails the agent's turn: reopen the agent on a replacement pod
+    // and ask it once to continue (server/crash-recovery.ts).
+    server.addHook("agent.turn.before", async ({ agent }) => { crashRecovery.turnStarted(agent.id); }),
+    server.addHook("agent.turn.after", async ({ agent, outcome }, { paseo }) => {
+      if (outcome.kind !== "failed") return;
+      recoveryApi = paseo;
+      void crashRecovery.turnFailed(agent, paseo.agents.ref(agent.id));
+    }),
     server.addHook("workspace.archive.after", async ({ workspace }) => {
       void reservations.forget(workspace.cwd).catch(() => undefined);
       void setupGate.forget(workspace.id).catch(() => undefined);
+      crashRecovery.forget(workspace.id);
       const route = workspaceRoute(withWorkspaceExecution(await configuration(), [workspace]), workspace.id);
       if (!route || !isConfigured(route.connection)) return;
       await stopSandbox(route.connection, workspace.id).catch(() => {

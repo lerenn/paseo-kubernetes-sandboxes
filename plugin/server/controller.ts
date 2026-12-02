@@ -14,6 +14,8 @@ export class ControllerError extends Error {
   constructor(
     public readonly status: number,
     message: string,
+    // The rest of the error response, such as a crash-looping sandbox's failure.
+    public readonly body?: Record<string, unknown>,
   ) {
     super(message);
   }
@@ -33,7 +35,23 @@ const sandboxStatus = z.object({
 }).nullable();
 const statusResponse = z.object({ sandbox: sandboxStatus });
 // How a launch's sandbox was started: a claimed warm pod, or cold and why.
-const sandboxStart = z.union([z.object({ warm: z.literal(true) }), z.object({ cold: z.string().max(500) })]);
+// Why a sandbox pod died, as the controller reports it.
+const sandboxFailure = z.object({
+  container: z.string().max(63).optional(),
+  reason: z.string().max(100),
+  exitCode: z.number().int().optional(),
+  finishedAt: z.string().max(40).optional(),
+  limit: z.string().max(40).optional(),
+  message: z.string().max(500).optional(),
+  at: z.string().max(40).optional(),
+  podUid: z.string().max(64).optional(),
+  replaced: z.boolean().optional(),
+});
+export type SandboxFailure = z.infer<typeof sandboxFailure>;
+// How a launch's sandbox was started: a claimed warm pod, or cold and why, and the dead pod it replaces.
+const sandboxStart = z.object({
+  warm: z.literal(true).optional(), cold: z.string().max(500).optional(), replaced: sandboxFailure.optional(),
+}).refine((start) => start.warm || start.cold !== undefined || start.replaced);
 export type SandboxStart = z.infer<typeof sandboxStart>;
 export type SandboxStatus = z.infer<typeof sandboxStatus>;
 
@@ -93,7 +111,8 @@ export function call<T>(c: Connection, method: string, path: string, body?: unkn
             return void call<T>(c, method, path, body, timeoutMs, true).then(resolve, reject);
           }
           if (status >= 200 && status < 300) resolve(parsed as T);
-          else reject(new ControllerError(status, String(parsed?.error ?? `The Gateway answered ${status}.`)));
+          else reject(new ControllerError(status, String(parsed?.error ?? `The Gateway answered ${status}.`),
+            parsed && typeof parsed === "object" ? parsed : undefined));
         });
       },
     );
@@ -111,6 +130,19 @@ export const profiles = async (c: Connection, timeoutMs?: number) =>
   z.object({ profiles: z.array(sandboxProfile) }).parse(await call(c, "GET", "/v1/profiles", undefined, timeoutMs)).profiles;
 export const getSandbox = async (c: Connection, workspaceId: string) =>
   statusResponse.parse(await call(c, "GET", sandboxPath(workspaceId))).sandbox;
+// The failure in a crash-loop error from a launch: the replacement died too and was kept.
+export function keptFailure(error: unknown): SandboxFailure | undefined {
+  if (!(error instanceof ControllerError) || error.status !== 409) return undefined;
+  const parsed = sandboxFailure.safeParse(error.body?.failure);
+  return parsed.success ? { ...parsed.data, replaced: false } : undefined;
+}
+
+// The workspace's last sandbox failure, if its pod died recently (controllers from v0.8.15).
+export const getSandboxFailure = async (c: Connection, workspaceId: string) => {
+  const result = await call<{ lastFailure?: unknown }>(c, "GET", sandboxPath(workspaceId), undefined, 5_000);
+  const parsed = sandboxFailure.safeParse(result.lastFailure);
+  return parsed.success ? parsed.data : undefined;
+};
 export const stopSandbox = (c: Connection, workspaceId: string) => call(c, "DELETE", sandboxPath(workspaceId));
 
 // Creates the sandbox if needed and waits until it is ready (the Gateway answers immediately).
@@ -119,7 +151,7 @@ export async function ensureSandbox(
   workspaceId: string,
   paths: { root: string; gitDir: string | null; git: GitLayout; ssh?: string[] },
   { timeoutMs = 25_000, intervalMs = 1000, credentialRevision }: { timeoutMs?: number; intervalMs?: number; credentialRevision?: string } = {},
-): Promise<(SandboxStart | Record<never, never>) & { gitSubmodules?: string[] } | undefined> {
+): Promise<(SandboxStart & { gitSubmodules?: string[] }) | undefined> {
   let start: SandboxStart | undefined;
   const deadline = Date.now() + timeoutMs;
   const body = {
