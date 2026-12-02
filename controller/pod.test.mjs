@@ -102,6 +102,16 @@ test("the source checkout is not mounted when it would expose a whole volume or 
     worktree: { claimName: "data", basePath: "/w", subPath: "src/repo/trees" },
     repository: { claimName: "data", basePath: "/home/paseo/src", subPath: "src" },
   }, "/w/a", "/home/paseo/src/repo/.git"), []);
+  // A broader mapping that only contains the checkout (an ancestor) exposes nothing extra: mounted.
+  assert.equal(sourceMounts({
+    worktree: { claimName: "wt", basePath: "/home/paseo", subPath: "home" },
+    repository: { claimName: "repos", basePath: "/home/paseo/src", subPath: "src" },
+  }, "/home/paseo/.paseo/worktrees/a/b", "/home/paseo/src/repo/.git").length, 1);
+  // Docker profiles fail clearly instead of a generic admission denial.
+  assert.throws(() => buildPod("sbx-a", "p", "docker", {
+    image: "i", docker: { enabled: true, image: "d" },
+    worktree: { claimName: "wt", basePath: "/w" }, repository: { claimName: "repos", basePath: "/home/paseo/src/repo" },
+  }, { root: "/w/a/b", gitDir: "/home/paseo/src/repo/.git" }, { name: "o", uid: "u" }), /cannot launch it/);
   // Separate storage: mounted.
   assert.equal(sourceMounts({
     worktree: { claimName: "data", basePath: "/w", subPath: "worktrees" },

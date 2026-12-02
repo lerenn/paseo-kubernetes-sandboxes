@@ -111,9 +111,12 @@ export function buildPod(name, principal, profileName, profile, { root, gitDir }
     const sourcePath = gitDir.slice(0, -"/.git".length);
     const sourceSubPath = gitMount.subPath.slice(0, -"/.git".length);
     const claim = profile.repository.claimName;
+    // Exposure is what the checkout's directory contains: another mapping at or below it, on the
+    // filesystem or on the same claim. A same-claim mapping of the whole volume may hold anything.
+    const inside = (parent, path) => path === parent || path.startsWith(parent + "/");
     const sharesStorage = ({ claimName, subPath, basePath, mountPath }) =>
-      (basePath ?? mountPath) && pathsOverlap(sourcePath, basePath ?? mountPath) ||
-      (claimName === claim && (!subPath || pathsOverlap(sourceSubPath, subPath)));
+      ((basePath ?? mountPath) && inside(sourcePath, basePath ?? mountPath)) ||
+      (claimName === claim && (!subPath || inside(sourceSubPath, subPath)));
     const others = [
       profile.worktree,
       ...(profile.sharedHome?.mounts ?? []).map((entry) => ({ ...entry, claimName: profile.sharedHome.claimName })),
@@ -122,6 +125,9 @@ export function buildPod(name, principal, profileName, profile, { root, gitDir }
     if (gitMount.subPath.endsWith("/.git") && sourceSubPath && !pathsOverlap(sourcePath, root) &&
         !others.some(sharesStorage)) {
       volumeMounts.push({ name: "repository", mountPath: sourcePath, subPath: sourceSubPath, readOnly: true });
+    } else if (profile.docker?.enabled) {
+      // The Docker admission policy requires the source checkout mount; say why instead of a denial.
+      throw new Error("The source checkout overlaps mapped storage or is a whole volume; this Docker profile cannot launch it.");
     }
     volumeMounts.push(gitMount);
   }
