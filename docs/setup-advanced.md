@@ -430,7 +430,7 @@ The workspace can't run again until an administrator confirms that the old write
      crictl ps -a -o json | jq -r '.containers[] | select(.labels["io.kubernetes.pod.name"] | startswith("<guest pod>-x-")) | .id'
      ```
 
-     Both must print nothing. Also check that no pod in the host namespace has the `vcluster.loft.sh/object-uid` annotation set to the guest UID.
+     Both must print nothing. In vCluster's multi-namespace mode, host pods keep the guest pod's name, so match `^<guest pod>$` and the exact name instead of the prefix. Also check that no pod in the host namespace has the `vcluster.loft.sh/object-uid` annotation set to the guest UID.
 
 3. **Preview the release.** The command runs inside the controller pod and changes nothing with `--dry-run`:
 
