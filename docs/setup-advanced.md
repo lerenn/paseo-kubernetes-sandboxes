@@ -33,7 +33,7 @@ So every sandbox pod, for every profile, mounts the Git directory read-only and 
 | Layout | In the main container |
 | --- | --- |
 | Linked worktree (`.git` file, how Paseo creates workspaces) | The Git directory is read-only. `objects` and `refs` are read-write. Reflogs (`logs`) are pod-local. `worktrees/` is a pod-local empty directory, so other workspaces' metadata stays out of sight and nothing written there reaches the daemon. The workspace's own `worktrees/<name>` (HEAD, index) is read-write, except its `commondir` and `gitdir` files and its pod-local `logs`. The checkout's `.git` file is read-only. |
-| Standalone checkout (`.git` directory) | `.git` is a read-only mount, so it can't be written or renamed away. `objects` and `refs` are read-write, and reflogs are pod-local. Its HEAD and index live in `.git` itself, so Git in such a sandbox is read-mostly: status, log, diff and creating branches work; commits and fetches don't. |
+| Standalone checkout (`.git` directory) | `.git` is a read-only mount, so it can't be written or renamed away. `objects` and `refs` are read-write, and reflogs are pod-local. Its HEAD and index live in `.git` itself, so Git in such a sandbox is read-mostly: status, log, diff and creating branches work; commits and fetches don't. The plugin logs a warning when it launches one. |
 | Not a Git checkout | Nothing. |
 
 In a linked worktree, `git commit`, `git fetch`, `git status` and branch work run as before. What fails in a sandbox:
@@ -42,7 +42,7 @@ In a linked worktree, `git commit`, `git fetch`, `git status` and branch work ru
 - deleting a packed branch or pruning packed remote branches: `git branch -d`, `git fetch --prune`;
 - shallow fetches that change the shallow boundary.
 
-Reflogs written in a sandbox stay in the pod: the daemon's Git appends to a reflog through any symlink in its path, so a sandbox must never be able to place one there. Changes the daemon makes to the Git directory while a sandbox runs are visible in it, except a rewritten `config` (after a relaunch) and reflogs.
+Reflogs written in a sandbox stay in the pod: the daemon's Git appends to a reflog through any symlink in its path, so a sandbox must never be able to place one there. Sandboxes turn off automatic gc and maintenance (`gc.auto=0`, `maintenance.auto=false`, set in the main container's environment), so no commit or fetch tries to pack refs in the read-only Git directory. Changes the daemon makes to the Git directory while a sandbox runs are visible in it, except a rewritten `config` (after a relaunch) and reflogs.
 
 Because a sandbox doesn't see other workspaces' worktree metadata, Git there doesn't know about their HEAD, index or reflogs:
 - `git prune` or `git repack -a -d` in a sandbox can delete objects that only another workspace's index or detached HEAD still uses (`git gc` itself fails, as above);

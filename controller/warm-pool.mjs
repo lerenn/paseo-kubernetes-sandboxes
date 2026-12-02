@@ -51,7 +51,7 @@ export function strandedClaims(pods) {
 
 // Bumped when buildPod's output changes for the same profile, so unclaimed warm pods built by an
 // older controller are replaced instead of claimed. Assigned pods are never affected.
-const podShape = "git-protection-1";
+const podShape = "git-protection-2";
 
 export function podReady(pod) {
   return !pod.metadata.deletionTimestamp &&

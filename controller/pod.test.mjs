@@ -226,4 +226,15 @@ test("SSH files in the shared home get their own group and names", async () => {
     ["SSH", "SSH git settings"],
     ["SSH", "SSH key (id_ed25519)"], ["SSH", "SSH known hosts"], ["SSH", "SSH config"], ["SSH", "SSH allowed_signers"],
   ]);
+
+test("every sandbox with Git metadata turns off automatic gc and maintenance, from the environment", async () => {
+  const { buildPod } = await import("./pod.mjs");
+  const profile = { image: "i", worktree: { claimName: "wt", basePath: "/w" }, repository: { claimName: "repos", basePath: "/home/paseo/src" } };
+  const env = (paths) => buildPod("sbx-a", "p", "standard", profile, paths, { name: "o", uid: "u" }).spec.containers[0].env ?? [];
+  const pinned = [["GIT_CONFIG_COUNT", "2"], ["GIT_CONFIG_KEY_0", "gc.auto"], ["GIT_CONFIG_VALUE_0", "0"],
+    ["GIT_CONFIG_KEY_1", "maintenance.auto"], ["GIT_CONFIG_VALUE_1", "false"]];
+  for (const paths of [{ root: "/w/a", gitDir: "/home/paseo/src/r/.git", git: { layout: "linked", admin: "a" } }, { root: "/w/a", git: { layout: "standalone" } }]) {
+    assert.deepEqual(env(paths).map(({ name, value }) => [name, value]), pinned);
+  }
+  assert.deepEqual(env({ root: "/w/a", git: { layout: "none" } }), []);
 });

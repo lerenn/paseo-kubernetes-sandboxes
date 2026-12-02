@@ -356,9 +356,10 @@ async function gitChecks(id, port, root, name) {
       git -c user.email=s@example.invalid -c user.name=s commit -qm sandbox && echo committed
     git fetch -q origin && echo fetched
     git branch "sandbox-$(date +%s%N)" && echo branched
-    git status --porcelain >/dev/null && echo status-ok`);
+    git status --porcelain >/dev/null && echo status-ok
+    [ "$(git config --get gc.auto)" = 0 ] && [ "$(git config --get maintenance.auto)" = false ] && echo auto-gc-off`);
   assert.equal(result.code, 0, result.stderr);
-  assert.deepEqual(result.stdout.trim().split("\n"), ["committed", "fetched", "branched", "status-ok"],
+  assert.deepEqual(result.stdout.trim().split("\n"), ["committed", "fetched", "branched", "status-ok", "auto-gc-off"],
     `${id}: the sandbox can't write the Git directory and can still commit, fetch and branch`);
   // Other worktrees' admin directories are a pod-local directory: nothing planted there reaches the daemon.
   // Reflogs are pod-local too: a symlink planted there never reaches the daemon's Git.

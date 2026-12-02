@@ -83,6 +83,10 @@ export async function wrapFor(deps: HookDeps, input: LaunchInput): Promise<Wrap 
         .catch(() => undefined);
       const profile = allowed ?? await listed.catch(() => undefined);
       const ssh = profile?.ssh ? await (deps.sshFiles ?? discoverSshFiles)(profile.ssh) : undefined;
+      if (repo.git.layout === "standalone") {
+        console.error(`Kubernetes Sandbox: ${repo.root} is a standalone checkout, so Git in its sandbox is read-mostly: ` +
+          "status, log, diff and branches work, but commits and fetches fail. Use a Paseo worktree to commit from a sandbox.");
+      }
       await (deps.ensure ?? ensureSandbox)(
         privileged === undefined ? target : { ...target, privileged },
         input.workspaceId, { root: repo.root, gitDir: repo.gitDir, git: repo.git, ...(ssh && { ssh }) },

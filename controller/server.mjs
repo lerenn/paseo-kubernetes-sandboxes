@@ -7,7 +7,7 @@ import { inCluster, kubeClient, KubernetesError, sandboxOperationError } from ".
 import { createPolicy, podProfileRevision, requireMcpRelay, sandboxName } from "./policy.mjs";
 import { readTLS, reloadTLS } from "./tls.mjs";
 import { createMountSelections, MountUpdateError } from "./profile-mounts.mjs";
-import { buildPod, label, managedBy, requiredProfileMounts, sameGitAdmin } from "./pod.mjs";
+import { buildPod, label, managedBy, requiredProfileMounts, sameGitAdmin, sandboxGitEnvironment } from "./pod.mjs";
 import { claimOrCold, createWarmPool, createWithSlot, strandedClaims } from "./warm-pool.mjs";
 import { sshShape } from "./ssh.mjs";
 import { slotWorkspace, stuckMessage, stuckTerminatingSeconds } from "./fencing.mjs";
@@ -312,6 +312,7 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
           root: pod.metadata.annotations["paseo.dev/worktree"], namespace, pod: pod.metadata.name, open: openExec,
           // The sandbox's own values win over what the client forwards.
           keepEnvironment: [...(profile.docker?.enabled ? ["DOCKER_HOST", "DOCKER_CONTEXT"] : []),
+            ...sandboxGitEnvironment.map(({ name }) => name), "GIT_CONFIG_PARAMETERS",
             ...(profile.ssh ? sshShape.keptEnvironment : [])],
           sessions: { mappings, workspace: name },
         });

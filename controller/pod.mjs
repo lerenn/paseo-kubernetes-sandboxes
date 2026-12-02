@@ -91,6 +91,16 @@ function addMcpRelay(relay, sidecars, volumes) {
 // a pod-local empty directory.
 export const writableGitPaths = ["objects", "refs"];
 export const gitWorktreesVolume = "git-worktrees";
+// Git settings for every sandbox with Git metadata, from the environment, which takes precedence over
+// every config file: no automatic gc or maintenance, which would try to pack refs in the read-only Git
+// directory after a commit or fetch.
+export const sandboxGitEnvironment = Object.freeze([
+  { name: "GIT_CONFIG_COUNT", value: "2" },
+  { name: "GIT_CONFIG_KEY_0", value: "gc.auto" },
+  { name: "GIT_CONFIG_VALUE_0", value: "0" },
+  { name: "GIT_CONFIG_KEY_1", value: "maintenance.auto" },
+  { name: "GIT_CONFIG_VALUE_1", value: "false" },
+]);
 export const gitLogsVolume = "git-logs";
 export const gitAdminLogsVolume = "git-admin-logs";
 // Whether two git-admin annotations name the same admin directory: a warm pod records where it was
@@ -234,6 +244,10 @@ export function buildPod(name, principal, profileName, profile, { root, gitDir, 
     workingDir: root,
     volumeMounts: [...(profile.container?.volumeMounts ?? []), ...volumeMounts],
   });
+  if (layout && layout.layout !== "none") {
+    const names = new Set(sandboxGitEnvironment.map(({ name }) => name));
+    main.env = [...(main.env ?? []).filter(({ name }) => !names.has(name)), ...sandboxGitEnvironment];
+  }
   // SSH key files from the shared home, read-only and in main only (controller/ssh.mjs).
   const sshFiles = sshMounts(profile, ssh);
   addSsh(profile, sshFiles, main, volumes, sharedHomeVolume);
