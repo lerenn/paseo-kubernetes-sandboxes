@@ -316,7 +316,7 @@ export function createGateway({ config, state, tls, load = readFileSync }) {
         const route = principal.allowed.get(data?.profile);
         if (!route) return send(response, 403, { error: "Warm pool is unavailable for this credential." });
         const { status, result } = await backendJson(load, route, method, url, {
-          profile: route.profile, reservations: data.reservations, credentialRevision: data.credentialRevision,
+          profile: route.profile, reservations: data.reservations, credentialRevision: data.credentialRevision, ssh: data.ssh,
         });
         return send(response, status, result);
       }
@@ -399,7 +399,7 @@ export function createGateway({ config, state, tls, load = readFileSync }) {
         }
 
         const { status, result } = await backendJson(load, route, method, path, data && {
-          profile: route.profile, privileged: route.privileged, root: data.root, gitDir: data.gitDir, git: data.git,
+          profile: route.profile, privileged: route.privileged, root: data.root, gitDir: data.gitDir, git: data.git, ssh: data.ssh,
           ...(typeof data.credentialRevision === "string" && { credentialRevision: data.credentialRevision }),
         });
         if (status >= 200 && status < 300 && result.sandbox) {

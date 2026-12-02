@@ -83,6 +83,11 @@ spec:
       expression: {{ $controller | toJson | quote }}
     - name: sharedHomeClaim
       expression: {{ default "" $home.claimName | toJson | quote }}
+    # SSH keys (controller/ssh.mjs): read-only shared-home files under ~/.ssh in main, and the generated Git config.
+    - name: sshPath
+      expression: {{ if $profile.ssh }}{{ $profile.ssh.path | toJson | quote }}{{ else }}"''"{{ end }}
+    - name: gitConfigMap
+      expression: {{ if $profile.ssh }}{{ $profile.ssh.gitConfigMap | toJson | quote }}{{ else }}"''"{{ end }}
     - name: sharedHomeMounts
       expression: {{ $mounts | toJson | quote }}
     - name: workspacePath
@@ -275,7 +280,8 @@ spec:
           (variables.repositoryPath == '' || variables.repositoryMount) &&
           variables.gitLayoutValid &&
           size(variables.pod.volumes) == (variables.repositoryPath == '' ? (variables.gitLayout == 'standalone' ? 4 : 3) : 7) +
-            (size(variables.sharedHomeMounts) == 0 ? 0 : 1) + 1 + 1 &&
+            (size(variables.sharedHomeMounts) == 0 ? 0 : 1) + 1 + 1 +
+            (variables.pod.volumes.exists(v, v.name == 'sandbox-git') ? 1 : 0) &&
           variables.pod.volumes.all(v,
             (((v.name in ['git-worktrees', 'git-admin-logs'] && variables.gitLayout == 'linked') ||
               (v.name == 'git-logs' && variables.gitLayout in ['linked', 'standalone'])) && has(v.emptyDir) &&
@@ -290,6 +296,10 @@ spec:
               (!has(v.persistentVolumeClaim.readOnly) || !v.persistentVolumeClaim.readOnly)) ||
             (v.name == 'worktree' && has(v.persistentVolumeClaim) && v.persistentVolumeClaim.claimName == {{ $worktree.claimName | toJson }}) ||
             (v.name == 'repository' && variables.repositoryMount && has(v.persistentVolumeClaim) && v.persistentVolumeClaim.claimName == {{ default "" $repository.claimName | toJson }}) ||
+            (v.name == 'sandbox-git' && variables.gitConfigMap != '' && has(v.configMap) &&
+              v.configMap.name == variables.gitConfigMap && has(v.configMap.items) && size(v.configMap.items) == 1 &&
+              v.configMap.items[0].key == 'gitconfig' && v.configMap.items[0].path == 'gitconfig' &&
+              (!has(v.configMap.optional) || !v.configMap.optional)) ||
             (v.name == 'shared-home' && size(variables.sharedHomeMounts) > 0 &&
               has(v.persistentVolumeClaim) && v.persistentVolumeClaim.claimName == variables.sharedHomeClaim) ||
             (v.name == {{ $shape.socket.name | toJson }} && has(v.emptyDir) && (!has(v.emptyDir.medium) || v.emptyDir.medium == '')) ||
@@ -345,6 +355,7 @@ spec:
               (has(c.securityContext.runAsGroup) ? c.securityContext.runAsGroup :
                 (has(variables.pod.securityContext) && has(variables.pod.securityContext.runAsGroup) ? variables.pod.securityContext.runAsGroup : 0)) == {{ int $sessions.gid }} &&
               size(c.volumeMounts) == (variables.repositoryPath == '' ? 2 : 3) + size(variables.sharedHomeMounts) + 1 +
+                c.volumeMounts.filter(m, (m.name == 'shared-home' && variables.sshPath != '' && has(m.subPath) && m.subPath.startsWith(variables.sshPath + '/')) || m.name == 'sandbox-git').size() +
                 size(variables.gitMounts) &&
               variables.gitMounts.all(p, c.volumeMounts.exists(m, m.name == p[0] && m.mountPath == p[1] &&
                 (p[2] == '' ? !has(m.subPath) : (has(m.subPath) && m.subPath == p[2])) &&
@@ -353,11 +364,15 @@ spec:
                 m.mountPath == '/var/run/paseo-sessions' &&
                 has(m.subPath) && m.subPath == 'data/slots/' + object.metadata.name &&
                 (!has(m.readOnly) || !m.readOnly)) &&
-              c.volumeMounts.filter(m, m.name == 'shared-home').size() == size(variables.sharedHomeMounts) &&
-              c.volumeMounts.all(m, m.name != 'shared-home' ||
+              c.volumeMounts.filter(m, m.name == 'shared-home' && !(m.name == 'shared-home' && variables.sshPath != '' && has(m.subPath) && m.subPath.startsWith(variables.sshPath + '/'))).size() == size(variables.sharedHomeMounts) &&
+              c.volumeMounts.all(m, m.name != 'sandbox-git' || (m.mountPath == '/etc/paseo/gitconfig' &&
+                has(m.subPath) && m.subPath == 'gitconfig' && has(m.readOnly) && m.readOnly)) &&
+              c.volumeMounts.all(m, m.name != 'shared-home' || ((m.name == 'shared-home' && variables.sshPath != '' && has(m.subPath) && m.subPath.startsWith(variables.sshPath + '/')) ? (has(m.readOnly) && m.readOnly &&
+                 m.subPath.substring(size(variables.sshPath) + 1).matches('^(id_[A-Za-z0-9_-]{1,64}([.]pub)?|known_hosts|config)$') &&
+                 m.mountPath == '/home/paseo/.ssh/' + m.subPath.substring(size(variables.sshPath) + 1)) :
                 (m.mountPath in variables.sharedHomeMounts && has(m.subPath) &&
                  m.subPath == variables.sharedHomeMounts[m.mountPath][0] &&
-                 (has(m.readOnly) && m.readOnly) == (variables.sharedHomeMounts[m.mountPath][1] == 'ro'))) &&
+                 (has(m.readOnly) && m.readOnly) == (variables.sharedHomeMounts[m.mountPath][1] == 'ro')))) &&
               (variables.repositoryPath == '' || (
                 c.volumeMounts.filter(m, m.name == 'repository').size() == 7 &&
                 c.volumeMounts.exists(m, m.name == 'repository' &&

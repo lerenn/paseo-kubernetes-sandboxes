@@ -32,6 +32,13 @@ so every backend shares one setting. See docs/setup-advanced.md#sandbox-wide-set
 {{- end }}
 {{- end }}
 {{- end }}
+{{- range $name, $profile := include "sandbox.rawWorkspaceProfiles" . | fromJson }}
+{{- $ssh := include "sandbox.ssh" (dict "values" $profile.ssh "sharedHome" $profile.sharedHome) | fromJson }}
+{{- if and $ssh.enabled (not $ssh.active) }}
+WARNING: sandbox.ssh is enabled, but profile {{ $name }} has no shared home, so sandboxes get no SSH keys.
+Configure sandbox.sharedHome, or set sandbox.ssh.enabled: false to silence this.
+{{- end }}
+{{- end }}
 {{- if not (kindIs "invalid" $controller.mcpRelay) }}
 WARNING: controller.mcpRelay is deprecated. Move it to controller.sandbox.mcpRelay (sandbox.mcpRelay at
 the root of shared installation values).

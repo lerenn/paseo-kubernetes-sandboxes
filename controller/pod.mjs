@@ -2,6 +2,7 @@ import { sessionFinalizer, sessionMappings, sessionSlotSubPath, sessionMount, se
 import { readFileSync } from "node:fs";
 import { mountMappings } from "./profile-mounts.mjs";
 import { relayShape } from "./mcp-relay.mjs";
+import { addSsh, sshMounts } from "./ssh.mjs";
 import { credentialFiles, pathsOverlap, podProfileRevision, sharedHomeVolume, volumeSubPath } from "./policy.mjs";
 
 const dockerShape = JSON.parse(readFileSync(new URL(
@@ -117,7 +118,7 @@ export function parseGitLayout(git, gitDir) {
   throw new Error("This controller requires the workspace's Git layout. Upgrade the Paseo Kubernetes Sandbox plugin and the Gateway to v0.8.10 or later.");
 }
 
-export function buildPod(name, principal, profileName, profile, { root, gitDir, git }, owner, trustedMounts, optionalMounts = []) {
+export function buildPod(name, principal, profileName, profile, { root, gitDir, git, ssh }, owner, trustedMounts, optionalMounts = []) {
   const volumes = [];
   const volumeMounts = [];
   function mount(name, volume, path) {
@@ -233,6 +234,9 @@ export function buildPod(name, principal, profileName, profile, { root, gitDir, 
     workingDir: root,
     volumeMounts: [...(profile.container?.volumeMounts ?? []), ...volumeMounts],
   });
+  // SSH key files from the shared home, read-only and in main only (controller/ssh.mjs).
+  const sshFiles = sshMounts(profile, ssh);
+  addSsh(profile, sshFiles, main, volumes, sharedHomeVolume);
   const sidecars = (profile.sidecars ?? []).map(restrictedContainer);
   if (profile.docker?.enabled) addDocker(profile.docker, worktreeMount, main, sidecars, volumes);
 
@@ -252,6 +256,7 @@ export function buildPod(name, principal, profileName, profile, { root, gitDir, 
         "paseo.dev/worktree": root,
         "paseo.dev/repository": gitDir ?? "",
         "paseo.dev/git-layout": layout?.layout ?? "none",
+        "paseo.dev/ssh-files": sshFiles.join(","),
         "paseo.dev/git-admin": layout?.layout === "linked" ? `${layout.parked ? parkedAdmin : "worktrees"}/${layout.admin}` : "",
       },
     },

@@ -502,7 +502,10 @@ const withHome = () => pod(gitPath, policy.profileFor("testing", profileName));
 dryRun(withHome(), { denied: policyDenial });
 const exactMounts = Object.fromEntries(sharedHome.mounts.map(({ mountPath, subPath, access }) => [mountPath, [subPath, access]]));
 const admission = staticGuard(readFileSync(new URL("./admission.yaml", import.meta.url), "utf8"))
-  .replace('expression: "{}"', "expression: " + JSON.stringify(JSON.stringify(exactMounts)));
+  .replace('expression: "{}"', "expression: " + JSON.stringify(JSON.stringify(exactMounts)))
+  // With a shared home, the example's SSH variables: the key path and the chart's Git config name.
+  .replace(/(- name: sshPath\n(?: +#.*\n)*) +expression: "''"/, `$1      expression: "'.ssh'"`)
+  .replace(/(- name: gitConfigMap\n(?: +#.*\n)*) +expression: "''"/, `$1      expression: "'${controller}-sandbox-git'"`);
 if (generated) {
   installChart({ ...optedIn, sharedHome: {
     claimName: sharedHome.claimName, providers: { codex: true, claude: true }, mounts: [sharedHome.mounts[1]],
@@ -532,6 +535,30 @@ for (const change of [
 ]) {
   const changed = withHome();
   change(changed);
+  dryRun(changed, { denied: policyDenial });
+}
+// SSH keys: read-only shared-home files under ~/.ssh and the generated Git config, in main only.
+const sshSpec = { ...policy.profileFor("testing", profileName), ssh: { path: ".ssh", hosts: ["github.com"], gitConfigMap: `${controller}-sandbox-git` } };
+const sshFiles = ["config", "id_ed25519", "id_ed25519.pub", "known_hosts"];
+const withSsh = () => buildPod("sbx-" + "0".repeat(32), "testing", profileName, sshSpec,
+  { root: profile.worktree.basePath + "/example", gitDir: gitPath, git: { layout: "linked", admin: "example" }, ssh: sshFiles },
+  { apiVersion: "v1", kind: "Service", name: controller, uid: "00000000-0000-4000-a000-000000000000" });
+dryRun(withSsh());
+const sshMount = (p, name) => p.spec.containers[0].volumeMounts.find((m) => m.mountPath === `/home/paseo/.ssh/${name}`);
+const gitConfigMount = (p) => p.spec.containers[0].volumeMounts.find((m) => m.name === "sandbox-git");
+for (const change of [
+  (p) => { delete sshMount(p, "id_ed25519").readOnly; },
+  (p) => { sshMount(p, "id_ed25519").mountPath = "/home/paseo/.ssh/other"; },
+  (p) => { const m = sshMount(p, "known_hosts"); m.subPath = ".ssh/agent.sock"; m.mountPath = "/home/paseo/.ssh/agent.sock"; },
+  (p) => { p.spec.containers[1].volumeMounts.push(sshMount(p, "id_ed25519")); },
+  (p) => { delete gitConfigMount(p).readOnly; },
+  (p) => { gitConfigMount(p).mountPath = "/etc/gitconfig"; },
+  (p) => { p.spec.volumes.find((v) => v.name === "sandbox-git").configMap.name = "other"; },
+  (p) => { p.spec.containers[1].volumeMounts.push(gitConfigMount(p)); },
+]) {
+  const changed = withSsh();
+  change(changed);
+  if (process.env.DEBUG_CASE) console.error("case", String(change));
   dryRun(changed, { denied: policyDenial });
 }
 // Session storage: only main mounts its own slot under data/, the controller mounts only data/,

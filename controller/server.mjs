@@ -9,6 +9,7 @@ import { readTLS, reloadTLS } from "./tls.mjs";
 import { createMountSelections, MountUpdateError } from "./profile-mounts.mjs";
 import { buildPod, label, managedBy, requiredProfileMounts, sameGitAdmin } from "./pod.mjs";
 import { claimOrCold, createWarmPool, createWithSlot, strandedClaims } from "./warm-pool.mjs";
+import { sshShape } from "./ssh.mjs";
 import { slotWorkspace, stuckMessage, stuckTerminatingSeconds } from "./fencing.mjs";
 
 const config = JSON.parse(readFileSync(process.env.CONTROLLER_CONFIG, "utf8"));
@@ -225,13 +226,13 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
 
   if (request.method === "PUT" && path === "/v1/warm-pool") {
     try {
-      const { profile: profileName, reservations, credentialRevision } = await readBody(request);
+      const { profile: profileName, reservations, credentialRevision, ssh } = await readBody(request);
       const profile = policy.profileFor(principal, profileName);
       if (!(profile?.warmPoolCount > 0)) {
         return send(response, 403, { error: "Warm pool is unavailable for this credential." });
       }
       return send(response, 200, {
-        reservations: await warmPool.publish(principal, profileName, profile, reservations, credentialRevision),
+        reservations: await warmPool.publish(principal, profileName, profile, reservations, credentialRevision, ssh),
       });
     } catch (error) {
       if (error instanceof KubernetesError) {
@@ -309,7 +310,9 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
         response.once("close", () => touch(name, -1));
         return serveExec(request, response, {
           root: pod.metadata.annotations["paseo.dev/worktree"], namespace, pod: pod.metadata.name, open: openExec,
-          keepEnvironment: profile.docker?.enabled ? ["DOCKER_HOST", "DOCKER_CONTEXT"] : [],
+          // The sandbox's own values win over what the client forwards.
+          keepEnvironment: [...(profile.docker?.enabled ? ["DOCKER_HOST", "DOCKER_CONTEXT"] : []),
+            ...(profile.ssh ? [sshShape.environment] : [])],
           sessions: { mappings, workspace: name },
         });
       }
@@ -320,7 +323,7 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
       }
       if (!pod) await storage.requireUnbound(name);
       if (!pod && desiredProfile.warmPoolCount > 0) {
-        pod = await claimOrCold(warmPool, principal, body.profile, name, { root: body.root, gitDir: body.gitDir, git: body.git },
+        pod = await claimOrCold(warmPool, principal, body.profile, name, { root: body.root, gitDir: body.gitDir, git: body.git, ssh: body.ssh },
           undefined, body.credentialRevision);
       }
       if (!pod) {
@@ -339,8 +342,9 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
         return send(response, 409, { error: "This sandbox was started before Git metadata protection (v0.8.10). Stop it and launch again." });
       }
       // A claimed warm pod mounted its admin directory while it was parked; the directory is the same.
-      const sameAnnotation = (key, value) => key === "paseo.dev/git-admin"
-        ? sameGitAdmin(pod.metadata.annotations?.[key], value) : pod.metadata.annotations?.[key] === value;
+      // A running sandbox keeps the SSH files it started with until it is relaunched.
+      const sameAnnotation = (key, value) => key === "paseo.dev/ssh-files" ||
+        (key === "paseo.dev/git-admin" ? sameGitAdmin(pod.metadata.annotations?.[key], value) : pod.metadata.annotations?.[key] === value);
       if (Object.entries(desired.metadata.annotations).some(([key, value]) => !sameAnnotation(key, value)) || !owns(pod, principal)) {
         return send(response, 409, { error: "Remove the existing sandbox before changing its profile or workspace paths." });
       }

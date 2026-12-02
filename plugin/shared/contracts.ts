@@ -17,6 +17,8 @@ const quantities = z.object({
 export const sandboxProfile = z.object({
   id: z.string(),
   label: z.string(),
+  // SSH keys sandboxes mount from the shared home (sandbox.ssh), when enabled.
+  ssh: z.object({ path: z.string(), hosts: z.array(z.string()) }).optional().catch(undefined),
   description: z.string().trim().min(1).max(200).regex(/^[^\p{Cc}]*$/u).optional().catch(undefined),
   privileged: z.boolean(),
   warmPoolCount: z.number().int().positive().optional(),

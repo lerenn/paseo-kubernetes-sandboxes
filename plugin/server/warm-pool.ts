@@ -8,6 +8,7 @@ import { createBaseFetcher, type BaseFetcher } from "./base-fetch.js";
 import { credentialRevision } from "./provider-files.js";
 import { syncCredentialMirror } from "./credential-mirror.js";
 import { prepareGitProtection } from "./git.js";
+import { discoverSshFiles, type SshSetting } from "./ssh-files.js";
 import { qualifyBaseRef, type PoolKey, type Reservation, type ReservationStore } from "./prepared-worktree.js";
 
 // How warm pods pick a project and base ref:
@@ -46,6 +47,7 @@ export function createWarmPlanner(options: {
   syncCredentials?: () => Promise<unknown>;
   // The launch's Git checks for a reservation before its warm pod is offered (tests substitute it).
   protectGit?: typeof prepareGitProtection;
+  sshFiles?: typeof discoverSshFiles;
   credentialRevision?: typeof credentialRevision;
   credentialIntervalMs?: number;
   intervalMs?: number;
@@ -59,7 +61,7 @@ export function createWarmPlanner(options: {
   let targets: Target[] = [];
   let draft: { repo: string; ref: string; projectId: string; pool: PoolKey | null; at: number } | undefined;
   const creating = new Map<string, { pool: PoolKey | null; at: number }>();
-  const profileCache = new Map<string, { at: number; counts: Map<string, number> }>();
+  const profileCache = new Map<string, { at: number; counts: Map<string, { count: number; ssh?: SshSetting }> }>();
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   // A fetched base that moved triggers a pass, whose locked refresh moves the parked checkouts.
@@ -99,7 +101,7 @@ export function createWarmPlanner(options: {
     if (cached && cached.at > Date.now() - profileCacheMs) return cached.counts;
     const counts = new Map((await discover(connection, 5_000))
       .filter((profile) => (profile.warmPoolCount ?? 0) > 0)
-      .map((profile) => [profile.id, profile.warmPoolCount ?? 0] as const));
+      .map((profile) => [profile.id, { count: profile.warmPoolCount ?? 0, ...(profile.ssh && { ssh: profile.ssh }) }] as const));
     profileCache.set(connection.id, { at: Date.now(), counts });
     return counts;
   }
@@ -127,11 +129,11 @@ export function createWarmPlanner(options: {
     // Follow moved bases in place first; the warm pods mount the same paths and stay.
     for (const r of store.list()) if (r.phase === "ready") await store.refresh(r.id).catch(() => undefined);
     const reservations = store.list();
-    const pools = new Map<string, { pool: PoolKey; count: number; connection: NamedConnection }>();
+    const pools = new Map<string, { pool: PoolKey; count: number; connection: NamedConnection; ssh?: SshSetting }>();
     for (const connection of config.connections.filter(isConfigured)) {
       try {
-        for (const [profile, count] of await warmCounts(connection)) {
-          pools.set(JSON.stringify([connection.id, profile]), { pool: { connectionId: connection.id, profile }, count, connection });
+        for (const [profile, { count, ssh }] of await warmCounts(connection)) {
+          pools.set(JSON.stringify([connection.id, profile]), { pool: { connectionId: connection.id, profile }, count, connection, ssh });
         }
       } catch {
         // An unreachable controller keeps its reservations until it answers again.
@@ -148,7 +150,7 @@ export function createWarmPlanner(options: {
       await store.prepare(target.projectId, target.repo, target.ref, pool).catch(() => undefined);
     };
 
-    for (const { pool, count, connection } of pools.values()) {
+    for (const { pool, count, connection, ssh } of pools.values()) {
       const mine = reservations.filter((r) => sameKey(r.pool, pool));
       if (count >= 0) {
         const slots = desired(pool, count);
@@ -188,6 +190,11 @@ export function createWarmPlanner(options: {
           profile: pool.profile,
           credentialRevision: await (options.credentialRevision ?? credentialRevision)(pool.connectionId, pool.profile),
           reservations: published.map((r) => ({ id: r.id, root: r.path, gitDir: r.commonDir, claimed: r.phase === "claimed" })),
+          // The same SSH files a launch would offer, so a warm pod matches it.
+          ...(ssh && { ssh: await (options.sshFiles ?? discoverSshFiles)(ssh).catch((error) => {
+            console.error(`Kubernetes Sandbox offers warm pods without SSH keys: ${error instanceof Error ? error.message : String(error)}`);
+            return [];
+          }) }),
         }));
         for (const { id, state } of response.reservations) {
           if (state === "assigned") await store.retire(id);

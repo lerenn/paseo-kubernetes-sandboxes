@@ -1,3 +1,4 @@
+import { discoverSshFiles } from "./ssh-files.js";
 import { isConfigured, profileRequiredMessage, workspaceRoute, type Configuration } from "../shared/settings.js";
 import { ensureSandbox, getSandbox, profiles } from "./controller.js";
 import { credentialRevision } from "./provider-files.js";
@@ -13,6 +14,7 @@ export type HookDeps = {
   syncCredentials?: () => Promise<unknown>;
   status?: typeof getSandbox;
   profiles?: typeof profiles;
+  sshFiles?: typeof discoverSshFiles;
   // Paseo gives hooks 30 seconds; stop waiting for a starting sandbox before that.
   startTimeoutMs?: number;
 };
@@ -55,8 +57,12 @@ export async function wrapFor(deps: HookDeps, input: LaunchInput): Promise<Wrap 
   try {
     let allowed;
     const verifyPrivilege = workspace.privileged !== undefined || config.requireSandboxProfile;
+    // The profile also says whether, and from where, sandboxes mount SSH keys.
+    const listed = (deps.profiles ?? profiles)(connection, Math.min(5_000, Math.max(1, deadline - Date.now())))
+      .then((all) => all.find(({ id }) => id === workspace.profile));
+    if (!verifyPrivilege) listed.catch(() => undefined);
     if (verifyPrivilege) {
-      allowed = (await (deps.profiles ?? profiles)(connection, Math.min(5_000, Math.max(1, deadline - Date.now())))).find(({ id }) => id === workspace.profile);
+      allowed = await listed;
       if (verifyPrivilege && (!allowed || allowed.privileged !== (workspace.privileged ?? false))) {
         throw new Error("The saved profile is unavailable or its privilege level changed. Select an authorized profile in Kubernetes Sandbox → Workspaces.");
       }
@@ -75,9 +81,11 @@ export async function wrapFor(deps: HookDeps, input: LaunchInput): Promise<Wrap 
       // Without a revision the controller still claims a matching warm pod by its published inventory.
       const revision = await (deps.credentialRevision ?? credentialRevision)(workspace.connectionId, workspace.profile)
         .catch(() => undefined);
+      const profile = allowed ?? await listed.catch(() => undefined);
+      const ssh = profile?.ssh ? await (deps.sshFiles ?? discoverSshFiles)(profile.ssh) : undefined;
       await (deps.ensure ?? ensureSandbox)(
         privileged === undefined ? target : { ...target, privileged },
-        input.workspaceId, { root: repo.root, gitDir: repo.gitDir, git: repo.git },
+        input.workspaceId, { root: repo.root, gitDir: repo.gitDir, git: repo.git, ...(ssh && { ssh }) },
         { timeoutMs: deadline - Date.now(), ...(revision ? { credentialRevision: revision } : {}) },
       );
     }
