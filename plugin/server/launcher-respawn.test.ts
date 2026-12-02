@@ -101,13 +101,14 @@ test("the launch socket is private to the daemon user and rejects malformed requ
     const socket = (await serveEnsureSocket(join(dir, "plugin"), async () => {}, () => {}))!;
     const { statSync } = await import("node:fs");
     assert.equal(statSync(join(dir, "plugin")).mode & 0o777, 0o700);
-    assert.equal(statSync(socket.path).mode & 0o777, 0o600);
+    assert.equal(statSync(socket.path).mode & 0o777, 0o600, "the socket behind the fixed name");
     const { connect } = await import("node:net");
     const ask = (line: string) => new Promise<string>((resolve) => {
       const client = connect(socket.path);
       let answer = "";
       client.on("data", (chunk) => { answer += chunk; });
       client.on("end", () => resolve(answer));
+      client.on("error", (error) => resolve(`error: ${error.message}`));
       client.write(line + "\n");
     });
     assert.match(await ask("not json"), /Invalid request/);
@@ -116,7 +117,7 @@ test("the launch socket is private to the daemon user and rejects malformed requ
     // One request per connection: a second line doesn't start a second launch.
     let launches = 0;
     const counting = (await serveEnsureSocket(join(dir, "plugin"), async () => { launches++; }, () => {}))!;
-    assert.notEqual(counting.path, socket.path, "each instance has its own socket");
+    assert.equal(counting.path, socket.path, "the same path across reloads, so saved wraps keep working");
     const two = await new Promise<string>((resolve) => {
       const client = connect(counting.path);
       let answer = "";
@@ -126,8 +127,11 @@ test("the launch socket is private to the daemon user and rejects malformed requ
     });
     assert.equal(two, JSON.stringify({ ok: true }));
     assert.equal(launches, 1);
-    await counting.close();
+    // A reload: the new instance took the path; closing the old one leaves the new socket in place.
     await socket.close();
+    assert.match(await ask(JSON.stringify({ workspaceId: "w", cwd: "/wt" })), /"ok":true/);
+    assert.equal(launches, 2);
+    await counting.close();
     // A path too long for a socket: no socket, and wraps don't carry it.
     assert.equal(await serveEnsureSocket(join(dir, "x".repeat(120)), async () => {}, () => {}), undefined);
   } finally {

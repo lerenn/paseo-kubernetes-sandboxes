@@ -414,8 +414,9 @@ export default function contribute(server: PluginServerContext) {
     planner.stop();
     for (const remove of removers) remove();
     void ensureSocket.then((socket) => {
-      setEnsureSocket(undefined, socket?.path);
-      return socket?.close();
+      if (!socket) return;
+      setEnsureSocket(undefined, socket.path);
+      return socket.close();
     });
   };
 }

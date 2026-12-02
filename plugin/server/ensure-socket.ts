@@ -1,26 +1,30 @@
-import { chmod, mkdir, rm } from "node:fs/promises";
-import { createServer, type Server } from "node:net";
 import { randomBytes } from "node:crypto";
+import { chmod, mkdir, readdir, readlink, rename, rm, symlink } from "node:fs/promises";
+import { createServer, type Server } from "node:net";
 import { join } from "node:path";
 
 // A launcher started by Paseo without the launch hook (a harness respawned with its saved wrap) finds
 // no sandbox: it asks here, and the plugin runs the same launch as the hook, with all its checks.
 // The socket lives in a directory only the daemon user can enter.
+//
+// Wraps name the fixed path ensure.sock, a symlink to the current instance's own socket. A plugin
+// reload points it at the new instance atomically; the old one removes only its own socket (Node
+// unlinks a Unix socket's path when its server closes) and the link only while it still points there.
 export async function serveEnsureSocket(
   directory: string,
   ensure: (request: { workspaceId: string; cwd: string }) => Promise<void>,
   log: (message: string) => void = (message) => console.error(message),
 ): Promise<{ path: string; close(): Promise<void> } | undefined> {
-  // Each plugin instance has its own socket, so a reload never removes the new instance's.
-  const path = join(directory, `ensure-${randomBytes(6).toString("hex")}.sock`);
+  const path = join(directory, "ensure.sock");
+  const name = `ensure-${randomBytes(6).toString("hex")}.sock`;
+  const own = join(directory, name);
   // Unix socket paths are limited to about 104 bytes.
-  if (Buffer.byteLength(path) > 100) {
-    log(`Kubernetes Sandbox: ${path} is too long for a socket; respawned agents won't restart a missing sandbox.`);
+  if (Buffer.byteLength(own) > 100) {
+    log(`Kubernetes Sandbox: ${own} is too long for a socket; respawned agents won't restart a missing sandbox.`);
     return undefined;
   }
   await mkdir(directory, { recursive: true, mode: 0o700 });
   await chmod(directory, 0o700);
-  await rm(path, { force: true });
   const server: Server = createServer((socket) => {
     let input = "";
     socket.setEncoding("utf8");
@@ -48,11 +52,23 @@ export async function serveEnsureSocket(
   });
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
-    server.listen(path, () => resolve());
+    server.listen(own, () => resolve());
   });
-  await chmod(path, 0o600);
+  await chmod(own, 0o600);
+  // Point the fixed name here, atomically, then drop sockets left by earlier instances: connections
+  // they still serve are unaffected, and nothing new can reach them.
+  const link = join(directory, `.${name}.link`);
+  await symlink(name, link);
+  await rename(link, path);
+  for (const entry of await readdir(directory)) {
+    if (/^ensure-[0-9a-f]{12}\.sock$/.test(entry) && entry !== name) await rm(join(directory, entry), { force: true });
+  }
   return {
     path,
-    close: () => new Promise<void>((resolve) => server.close(() => void rm(path, { force: true }).finally(resolve))),
+    close: async () => {
+      if (await readlink(path).catch(() => undefined) === name) await rm(path, { force: true });
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await rm(own, { force: true });
+    },
   };
 }
