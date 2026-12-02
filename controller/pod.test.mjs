@@ -177,3 +177,53 @@ test("the Git directory is read-only, with only objects, refs, logs and the work
     assert.throws(() => build(paths), /Git layout/);
   }
 });
+
+test("mount rows carry generated names, groups and per-workspace placeholders", async () => {
+  const { requiredProfileMounts } = await import("./pod.mjs");
+  const profile = {
+    image: "i",
+    worktree: { claimName: "home", basePath: "/home/paseo/.paseo/worktrees", subPath: ".paseo/worktrees", pathDepth: 2 },
+    repository: { claimName: "home", basePath: "/home/paseo/src", subPath: "src", pathDepth: 4 },
+    sharedHome: { claimName: "home", mounts: [
+      { subPath: ".paseo-sandbox/credentials/.claude/.credentials.json", mountPath: "/home/paseo/.claude/.credentials.json", access: "ro" },
+      { subPath: ".paseo-sandbox/credentials/.claude/settings.json", mountPath: "/home/paseo/.claude/settings.json", access: "ro" },
+      { subPath: ".paseo-sandbox/credentials/.codex/auth.json", mountPath: "/home/paseo/.codex/auth.json", access: "ro" },
+      { subPath: ".paseo-sandbox/credentials/.codex/config.toml", mountPath: "/home/paseo/.codex/config.toml", access: "ro" },
+    ] },
+    sessionPersistence: { claimName: "sessions", gid: 1000, harnesses: {
+      claude: { configDir: "/home/paseo/.claude" }, codex: { configDir: "/home/paseo/.codex" },
+    } },
+  };
+  const rows = requiredProfileMounts(profile).map(({ group, name, sandbox, access }) => [group, name, sandbox, access]);
+  assert.deepEqual(rows, [
+    ["Workspace", "Paseo worktree", "/home/paseo/.paseo/worktrees/<project-hash>/<worktree>", "rw"],
+    ["Workspace", "Source code", "/home/paseo/src/<host>/<owner>/<repository>", "ro"],
+    ["Workspace", "Git metadata", "/home/paseo/src/<host>/<owner>/<repository>/.git", "ro"],
+    ["Workspace", "Git objects", "/home/paseo/src/<host>/<owner>/<repository>/.git/objects", "rw"],
+    ["Workspace", "Git refs", "/home/paseo/src/<host>/<owner>/<repository>/.git/refs", "rw"],
+    ["Workspace", "Workspace Git admin", "/home/paseo/src/<host>/<owner>/<repository>/.git/worktrees/<worktree>", "rw"],
+    ["Claude", "Claude credentials", "/home/paseo/.claude/.credentials.json", "ro"],
+    ["Claude", "Claude settings", "/home/paseo/.claude/settings.json", "ro"],
+    ["Codex", "Codex credentials", "/home/paseo/.codex/auth.json", "ro"],
+    ["Codex", "Codex settings", "/home/paseo/.codex/config.toml", "ro"],
+    ["Internal", "Session slot", "/var/run/paseo-sessions", "rw"],
+    ["Claude", "Claude sessions", "/home/paseo/.claude/projects", "rw"],
+    ["Codex", "Codex sessions", "/home/paseo/.codex/sessions", "rw"],
+    ["Codex", "Codex archived sessions", "/home/paseo/.codex/archived_sessions", "rw"],
+  ]);
+});
+
+test("SSH files in the shared home get their own group and names", async () => {
+  const { requiredProfileMounts } = await import("./pod.mjs");
+  const rows = requiredProfileMounts({
+    image: "i", worktree: { claimName: "home", basePath: "/w" },
+    sharedHome: { claimName: "home", mounts: ["id_ed25519", "known_hosts", "config", "allowed_signers"].map((file) => ({
+      subPath: `.paseo-sandbox/ssh/${file}`, mountPath: `/home/paseo/.ssh/${file}`, access: "ro" })) },
+    podSpec: { volumes: [{ name: "sandbox-git", configMap: { name: "sandbox-git" } }] },
+    container: { volumeMounts: [{ name: "sandbox-git", mountPath: "/home/paseo/.config/paseo-sandbox/git", readOnly: true }] },
+  }).filter(({ group }) => group === "SSH");
+  assert.deepEqual(rows.map(({ group, name }) => [group, name]), [
+    ["SSH", "SSH git settings"],
+    ["SSH", "SSH key (id_ed25519)"], ["SSH", "SSH known hosts"], ["SSH", "SSH config"], ["SSH", "SSH allowed_signers"],
+  ]);
+});

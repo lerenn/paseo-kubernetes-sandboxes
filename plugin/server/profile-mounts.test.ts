@@ -4,11 +4,26 @@ import { createElement, type ElementType } from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { readProfileMounts, setProfileMount } from "../shared/contracts.js";
+import { withDaemonPaths } from "./mount-view.js";
 
 test("mounts show required paths and approved add and remove controls with recreation timing", async (t) => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
-  const required = [{ label: "Session state", source: "PVC session-state:/state",
-    destination: "/home/paseo/.paseo", container: "main", access: "rw", mapping: true }];
+  // As sent by the controller, with daemon paths added by the plugin server (withDaemonPaths).
+  const required = withDaemonPaths({ editable: true, warm: true, optional: [], required: [
+    { label: "Worktree", source: "PVC home:/.paseo/worktrees", destination: "/home/paseo/.paseo/worktrees", container: "main",
+      access: "rw", mapping: true, kind: "worktree", group: "Workspace", sandbox: "/home/paseo/.paseo/worktrees/<workspace>" },
+    { label: "Linked Git metadata", source: "PVC home:/src", destination: "/home/paseo/src", container: "main",
+      access: "rw", mapping: true, kind: "repository", group: "Workspace", sandbox: "/home/paseo/src/<repository>/.git" },
+    { label: "Source checkout", source: "PVC home:/src/…", destination: "/home/paseo/src/…", container: "main",
+      access: "ro", mapping: true, kind: "source", group: "Workspace", sandbox: "/home/paseo/src/<repository>" },
+    { label: "shared-home", source: "PVC home:/.paseo-sandbox/credentials/.claude/.credentials.json",
+      destination: "/home/paseo/.claude/.credentials.json", container: "main", access: "ro", kind: "home", group: "Claude",
+      sandbox: "/home/paseo/.claude/.credentials.json", homePath: ".paseo-sandbox/credentials/.claude/.credentials.json" },
+    { label: "Claude projects", source: "Session storage:/<workspace>/claude/projects", destination: "/home/paseo/.claude/projects",
+      container: "main", access: "rw", link: true, kind: "session", group: "Claude", sandbox: "/home/paseo/.claude/projects" },
+    { label: "mcp-relay", source: "secret paseo-mcp-ca", destination: "/mcp-trust", container: "mcp-relay",
+      access: "ro", kind: "internal", group: "Internal", sandbox: "/mcp-trust" },
+  ] }, "/home/paseo").required;
   const optional = { id: "samples", claimName: "data", subPath: "fixtures", mountPath: "/home/paseo/mounts/fixtures",
     access: "ro", revision: "a".repeat(64) };
   const target = { connectionId: "lab", profile: "standard" };
@@ -34,7 +49,7 @@ test("mounts show required paths and approved add and remove controls with recre
         reads.push(request);
         if ((request as typeof target).connectionId === secondary.connectionId) return delayedSecondary;
         if ((request as typeof target).profile === third.profile) {
-          return { ...snapshot(), required: [{ ...required[0], label: "Large workspace" }], optional: [], editable: false };
+          return { ...snapshot(), required: [{ ...required[0]!, sandbox: "/large/<workspace>" }], optional: [], editable: false };
         }
         assert.deepEqual(request, target);
       }
@@ -54,13 +69,16 @@ test("mounts show required paths and approved add and remove controls with recre
   const render = (revision: string) => createElement(QueryClientProvider, { client },
     createElement(ProfileMounts as ElementType, { key: revision, rows, theme, revision }));
   const press = async (label: string) => {
-    const button = view.root.findAllByType("button" as ElementType).find(({ props, children }) =>
-      props.accessibilityLabel === label || JSON.stringify(children.map((child) =>
-        typeof child === "string" ? child : child.props.children)).includes(label));
+    const buttons = view.root.findAllByType("button" as ElementType);
+    const textOf = (node: { children: unknown[] }) => { try { return JSON.stringify(node.children.map((child) =>
+      typeof child === "string" ? child : (child as { props: { children: unknown } }).props.children)); } catch { return ""; } };
+    const button = buttons.find(({ props }) => props.accessibilityLabel === label) ??
+      buttons.find((node) => textOf(node).includes(label));
     assert.ok(button, label);
     await act(async () => { button.props.onPress(); });
   };
-  const display = () => JSON.stringify(view.toJSON());
+  // Paths carry zero-width break opportunities after each "/".
+  const display = () => JSON.stringify(view.toJSON()).replace(/\u200b/g, "");
   const settled = async (pattern: RegExp) => {
     for (let attempt = 0; attempt < 30 && !pattern.test(display()); attempt++) {
       await act(async () => { await new Promise((resolve) => setTimeout(resolve, 5)); });
@@ -69,22 +87,40 @@ test("mounts show required paths and approved add and remove controls with recre
   };
   await act(async () => { view = create(render("initial")); });
   t.after(async () => { await act(async () => view.unmount()); client.clear(); });
-  await settled(/Session state.*Read-write.*Required/);
+  // Groups with several mounts start collapsed; internals are hidden; paths only, no claims.
+  await settled(/Workspace.*3 mounts · 1 read-only.*Required/);
+  // One lock indicator on the group row, no Locked button or repeated "Required" on its members.
+  assert.ok(view.root.findByProps({ accessibilityLabel: "Workspace mounts are required and locked" }));
   assert.deepEqual(reads, [target]);
-  const locked = view.root.findAllByType("button" as ElementType).find(({ props }) =>
-    props.accessibilityLabel === "Mount Session state is required and locked");
-  assert.ok(locked);
-  assert.equal(locked.props.disabled, true);
   const table = view.root.findByProps({ role: "table" });
-  assert.equal(table.findAllByProps({ role: "row" }).length, 3);
-  assert.equal(table.findAllByProps({ role: "columnheader" }).length, 7);
+  const headers = table.findAllByProps({ role: "columnheader" }).map(({ children }) => children[0]);
+  assert.deepEqual(headers, ["Group", "Mount", "Daemon", "Sandbox", "Requirement", "Actions"]);
+  assert.match(display(), /▸ Claude.*2 mounts · 1 read-only/);
+  assert.doesNotMatch(display(), /PVC|secret|Base:|mcp-trust|\/home\/paseo\/\.claude\/projects/);
   const scroll = view.root.findByType("scroll" as ElementType);
   assert.equal(scroll.props.horizontal, true);
-  assert.equal(scroll.props.style.minWidth, 0);
-  assert.equal(scroll.props.contentContainerStyle.flexGrow, 1);
   assert.equal(scroll.findByProps({ role: "table" }), table);
-  assert.equal(scroll.findAllByType("select" as ElementType).length, 0);
-  assert.match(display(), /Base: \/home\/paseo\/\.paseo/);
+  // Expanding a group shows daemon → sandbox paths and the read-only tag.
+  await press("Expand Workspace mounts");
+  await settled(/▾ Workspace/);
+  assert.match(display(), /\/home\/paseo\/src\/<repository>".*"read-only"/);
+  assert.match(display(), /\/home\/paseo\/\.paseo\/worktrees\/<workspace>/);
+  // Workspace mixes read-only and writable mounts, so Git metadata is tagged writable.
+  assert.match(display(), /\/home\/paseo\/src\/<repository>\/\.git".*"writable"/);
+  await press("Expand Claude mounts");
+  await settled(/\(kept per workspace\).*\/home\/paseo\/\.claude\/projects/);
+  assert.match(display(), /\/home\/paseo\/\.paseo-sandbox\/credentials\/\.claude\/\.credentials\.json.*\/home\/paseo\/\.claude\/\.credentials\.json/);
+  assert.equal(view.root.findAllByType("button" as ElementType).filter(({ props }) =>
+    /is required and locked/.test(props.accessibilityLabel ?? "")).length, 0);
+  assert.match(display(), /\/home\/paseo\/\.claude\/projects".*"Linked"/);
+  await press("Collapse Workspace mounts");
+  await settled(/▸ Workspace/);
+  // Internals only behind the toggle, with the Container column then shown.
+  await press("Show internal mounts");
+  await settled(/Internal/);
+  assert.match(display(), /\/mcp-trust/);
+  assert.match(display(), /"Container"/);
+  await press("Hide internal mounts");
   assert.match(display(), /Optional · Available/);
   const select = async (index: number) => {
     const picker = view.root.findByType("select" as ElementType);
@@ -92,22 +128,19 @@ test("mounts show required paths and approved add and remove controls with recre
   };
   await select(1);
   await settled(/Loading mounts/);
-  assert.doesNotMatch(display(), /Session state|Add mount samples/);
+  assert.doesNotMatch(display(), /Workspace|Add mount samples/);
   await select(2);
-  await settled(/Large workspace/);
+  await settled(/\/large\/<workspace>/);
   assert.deepEqual(reads, [target, secondary, third]);
   await act(async () => releaseSecondary({
-    ...snapshot(), required: [{ ...required[0], label: "Late response" }],
+    ...snapshot(), required: [{ ...required[0]!, sandbox: "/late/<workspace>" }],
   }));
-  assert.match(display(), /Large workspace/);
-  assert.doesNotMatch(display(), /Late response|Add mount samples/);
+  assert.match(display(), /\/large\/<workspace>/);
+  assert.doesNotMatch(display(), /\/late\/|Add mount samples/);
   await select(0);
-  await settled(/Session state/);
-  assert.match(display(), /PVC session-state.*\/home\/paseo\/\.paseo/);
-  assert.match(display(), /Read-only/);
+  await settled(/Workspace/);
   assert.match(display(), /Assigned pods use their current mounts until recreation/);
   assert.match(display(), /replaces unclaimed warm pods/);
-  assert.doesNotMatch(display(), /Remove mount Session state/);
 
   await press("Add mount samples");
   await settled(/Remove mount samples/);
@@ -122,11 +155,29 @@ test("mounts show required paths and approved add and remove controls with recre
 
   const previousReads = reads.length;
   await press("Refresh mounts");
-  await settled(/Session state/);
+  await settled(/Workspace/);
   assert.deepEqual(reads.slice(previousReads), [target]);
 
   editable = false;
   await act(async () => view.update(render("new")));
-  await settled(/Session state/);
+  await settled(/Workspace/);
   assert.doesNotMatch(display(), /Add mount samples|Remove mount samples/);
 });
+
+test("daemon paths come from the daemon's home; optional mounts group by harness directory", () => {
+  const view = withDaemonPaths({ editable: false, warm: false, required: [
+    { label: "shared-home", source: "x", destination: "/home/paseo/.codex/auth.json", container: "main", access: "ro",
+      kind: "home", group: "Codex", sandbox: "/home/paseo/.codex/auth.json", homePath: ".paseo-sandbox/credentials/.codex/auth.json" },
+    { label: "Codex sessions", source: "x", destination: "/home/paseo/.codex/sessions", container: "main", access: "rw",
+      kind: "session", group: "Codex", sandbox: "/home/paseo/.codex/sessions" },
+    { label: "data", source: "PVC data:/x", destination: "/data", container: "main", access: "rw", kind: "volume", group: "Other", sandbox: "/data" },
+    { label: "legacy", source: "PVC old:/x", destination: "/old", container: "main", access: "rw" },
+  ], optional: [
+    { id: "codex-cache", claimName: "c", subPath: "s", mountPath: "/home/paseo/.codex/cache", access: "ro", enabled: false, revision: "a".repeat(64) },
+    { id: "data", claimName: "c", subPath: "s", mountPath: "/home/paseo/mounts/data", access: "ro", enabled: false, revision: "a".repeat(64) },
+  ] }, "/var/home/paseo");
+  assert.deepEqual(view.required.map(({ daemon }) => daemon),
+    ["/var/home/paseo/.paseo-sandbox/credentials/.codex/auth.json", "(kept per workspace)", "(cluster storage)", undefined]);
+  assert.deepEqual(view.optional.map(({ group }) => group), ["Codex", "Other"]);
+});
+

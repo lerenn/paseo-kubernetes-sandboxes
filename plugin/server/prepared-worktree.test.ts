@@ -229,7 +229,7 @@ const commitOnMain = async (f: Awaited<ReturnType<typeof fixture>>, content: str
 test("a base that moves between prepare and claim is followed in place: same checkout, same reservation", async () => {
   const f = await fixture();
   try {
-    const store = createReservationStore(f.base);
+    const store = createReservationStore(f.base, { parallel: false });
     const reserved = (await store.prepare("project", f.repo, "main", { connectionId: "c", profile: "docker" }))!;
     const inode = (await stat(reserved.path)).ino;
     // Paseo's create flow fetched: the base now points at a newer commit.
@@ -274,7 +274,7 @@ test("refresh follows a moved base without unparking the reservation for long or
 test("when the base cannot be updated in place the reservation and its pod are kept", { skip: process.getuid?.() === 0 }, async () => {
   const f = await fixture();
   try {
-    const store = createReservationStore(f.base);
+    const store = createReservationStore(f.base, { parallel: false });
     const reserved = (await store.prepare("project", f.repo, "main", null))!;
     await commitOnMain(f, "second");
     // The checkout cannot be written: the in-place update fails, Paseo checks out normally.
@@ -414,6 +414,189 @@ test("a claim during a refresh waits for it and adopts the refreshed checkout", 
     const moved = await commitOnMain(f, "second");
     const [, claimed] = await Promise.all([store.refresh(reserved.id), store.claim(f.request("feature"))]);
     assert.equal(claimed?.path, reserved.path);
+    assert.equal(f.git("-C", reserved.path, "rev-parse", "HEAD"), moved);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("parallel claim: the workspace is handed over at once and launches wait until it reached the base", async () => {
+  const f = await fixture();
+  try {
+    const store = createReservationStore(f.base, { updateDelayMs: 300 });
+    const reserved = (await store.prepare("project", f.repo, "main", null))!;
+    const moved = await commitOnMain(f, "second");
+    const started = Date.now();
+    const claimed = await store.claim(f.request("feature"));
+    assert.equal(claimed?.path, reserved.path);
+    assert.ok(Date.now() - started < 300, "claim does not wait for the update");
+    // Handed over on its own branch at the reserved commit; nothing may run yet.
+    assert.equal(f.git("-C", reserved.path, "symbolic-ref", "--short", "HEAD"), "feature");
+    assert.equal(f.git("-C", reserved.path, "rev-parse", "HEAD"), reserved.commit);
+    assert.equal(await store.pendingFor(reserved.path), true);
+    assert.equal(await store.pendingFor(join(reserved.path, "sub")), true);
+    // Two launches race the update: both wait, then see the base.
+    await Promise.all([store.awaitReady(reserved.path, 5_000), store.awaitReady(join(reserved.path, "sub"), 5_000)]);
+    assert.equal(f.git("-C", reserved.path, "rev-parse", "HEAD"), moved);
+    assert.equal(f.git("-C", reserved.path, "symbolic-ref", "--short", "HEAD"), "feature");
+    assert.equal(await readFile(join(reserved.path, "file"), "utf8"), "second");
+    assert.equal(await store.pendingFor(reserved.path), false);
+    // Unrelated paths never wait.
+    await store.awaitReady(f.repo, 1);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("parallel claim: a launch past the gate timeout fails instead of running on the old commit", async () => {
+  const f = await fixture();
+  try {
+    const store = createReservationStore(f.base, { updateDelayMs: 500 });
+    const reserved = (await store.prepare("project", f.repo, "main", null))!;
+    await commitOnMain(f, "second");
+    await store.claim(f.request("feature"));
+    await assert.rejects(store.awaitReady(reserved.path, 50), /still moving this workspace to its base/);
+    await store.awaitReady(reserved.path, 5_000);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("parallel claim: a restart while the update is pending resumes it before any launch", async () => {
+  const f = await fixture();
+  try {
+    const first = createReservationStore(f.base, { updateDelayMs: 60_000 });
+    const reserved = (await first.prepare("project", f.repo, "main", null))!;
+    const moved = await commitOnMain(f, "second");
+    await first.claim(f.request("feature"));
+    assert.equal(f.git("-C", reserved.path, "rev-parse", "HEAD"), reserved.commit);
+    // The daemon restarts before the update ran.
+    const second = createReservationStore(f.base);
+    const loading = second.load();
+    await second.awaitReady(reserved.path, 5_000);
+    await loading;
+    assert.equal(f.git("-C", reserved.path, "rev-parse", "HEAD"), moved);
+    assert.equal(await second.pendingFor(reserved.path), false);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("parallel claim: an edit or a commit made through Paseo during the window fails the update explicitly", async () => {
+  for (const change of ["edit", "commit"] as const) {
+    const f = await fixture();
+    try {
+      const store = createReservationStore(f.base, { updateDelayMs: 300 });
+      const reserved = (await store.prepare("project", f.repo, "main", null))!;
+      const moved = await commitOnMain(f, "second");
+      await store.claim(f.request("feature"));
+      await writeFile(join(reserved.path, "file"), "user edit");
+      if (change === "commit") {
+        f.git("-C", reserved.path, "-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-qam", "ui commit");
+      }
+      await assert.rejects(store.awaitReady(reserved.path, 5_000),
+        change === "edit" ? /files were changed in it before it reached its base/ : /its branch changed before it reached its base/);
+      // Nothing was overwritten or moved, and later launches keep failing with the same reason.
+      assert.equal(await readFile(join(reserved.path, "file"), "utf8"), "user edit");
+      assert.notEqual(f.git("-C", reserved.path, "rev-parse", "HEAD"), moved);
+      await assert.rejects(store.awaitReady(reserved.path, 100), /git reset --keep/);
+      // The record survives the claimed grace period and a restart.
+      await store.retire(reserved.id);
+      const restarted = createReservationStore(f.base);
+      await restarted.load();
+      await assert.rejects(restarted.awaitReady(reserved.path, 100), /could not be moved to its base commit/);
+      await restarted.forget(reserved.path);
+      await restarted.awaitReady(reserved.path, 100);
+    } finally {
+      await f.cleanup();
+    }
+  }
+});
+
+test("parallel claim: a changed paseo.json keeps the synchronous update", async () => {
+  const f = await fixture();
+  try {
+    const store = createReservationStore(f.base, { updateDelayMs: 60_000 });
+    const reserved = (await store.prepare("project", f.repo, "main", null))!;
+    await writeFile(join(f.repo, "paseo.json"), JSON.stringify({ worktree: { setup: "true" } }));
+    f.git("add", "paseo.json");
+    f.git("-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-qm", "config");
+    const moved = f.git("rev-parse", "HEAD");
+    await store.claim(f.request("feature"));
+    assert.equal(f.git("-C", reserved.path, "rev-parse", "HEAD"), moved);
+    assert.equal(await store.pendingFor(reserved.path), false);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("parallel claim: a transient lock is retried, a manual fix clears a failure, and symlinked paths are gated", async () => {
+  const f = await fixture();
+  try {
+    const store = createReservationStore(f.base, { updateDelayMs: 100 });
+    const reserved = (await store.prepare("project", f.repo, "main", null))!;
+    const moved = await commitOnMain(f, "second");
+    await store.claim(f.request("feature"));
+    // Paseo's own Git holds the index lock briefly.
+    const lock = join(f.repo, ".git", "worktrees", reserved.id, "index.lock");
+    await writeFile(lock, "");
+    setTimeout(() => void rm(lock, { force: true }), 400);
+    const alias = join(f.root, "alias");
+    await symlink(reserved.path, alias);
+    await store.awaitReady(join(alias, "sub"), 8_000);
+    assert.equal(f.git("-C", reserved.path, "rev-parse", "HEAD"), moved);
+
+    // A permanent failure (an edit through Paseo), then fixed by hand as the message says.
+    const second = createReservationStore(join(f.root, "other-worktrees"), { updateDelayMs: 300 });
+    const other = (await second.prepare("project", f.repo, "main", null))!;
+    const third = await commitOnMain(f, "third");
+    await second.claim(f.request("other-feature"));
+    await writeFile(join(other.path, "file"), "edited");
+    await assert.rejects(second.awaitReady(other.path, 8_000), /git reset --keep/);
+    f.git("-C", other.path, "checkout", "--", "file");
+    f.git("-C", other.path, "reset", "--keep", "--quiet", third);
+    await second.awaitReady(other.path, 2_000);
+    assert.equal(await second.pendingFor(other.path), false);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("parallel claim: a lock held through every retry shows its error, and the next launch retries on its own", async () => {
+  const f = await fixture();
+  try {
+    const store = createReservationStore(f.base, { updateDelayMs: 100 });
+    const reserved = (await store.prepare("project", f.repo, "main", null))!;
+    const moved = await commitOnMain(f, "second");
+    await store.claim(f.request("feature"));
+    const lock = join(f.repo, ".git", "worktrees", reserved.id, "index.lock");
+    await writeFile(lock, "");
+    // The retries end within the gate's 10 s, so the launch sees the real failure, not a timeout.
+    await assert.rejects(store.awaitReady(reserved.path, 10_000), /could not be moved to its base commit \(.*index\.lock/);
+    await rm(lock, { force: true });
+    // Nothing changed in the checkout, so the next launch retries instead of asking for a manual fix.
+    await store.awaitReady(reserved.path, 10_000);
+    assert.equal(f.git("-C", reserved.path, "rev-parse", "HEAD"), moved);
+    assert.equal(await store.pendingFor(reserved.path), false);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("parallel claim: a crash right after the branch was created still gates and finishes the move", async () => {
+  const f = await fixture();
+  try {
+    const first = createReservationStore(f.base, { updateDelayMs: 60_000 });
+    const reserved = (await first.prepare("project", f.repo, "main", null))!;
+    const moved = await commitOnMain(f, "second");
+    await first.claim(f.request("feature"));
+    // As if the daemon died between `git switch -c` and saving the claimed phase.
+    const record = join(f.base, ".sandbox-reservations", `${reserved.id}.json`);
+    const saved = JSON.parse(await readFile(record, "utf8"));
+    await writeFile(record, JSON.stringify({ ...saved, phase: "claiming", claimedAt: undefined }));
+    const second = createReservationStore(f.base);
+    void second.load();
+    await second.awaitReady(reserved.path, 5_000);
     assert.equal(f.git("-C", reserved.path, "rev-parse", "HEAD"), moved);
   } finally {
     await f.cleanup();

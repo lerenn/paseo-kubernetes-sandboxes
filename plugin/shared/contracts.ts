@@ -104,6 +104,14 @@ export const profileMounts = z.object({
     access: mountAccess,
     mapping: z.boolean().optional(),
     link: z.boolean().optional(),
+    // Newer controllers: what the mount is, its group, and its path in the sandbox.
+    kind: z.enum(["worktree", "repository", "source", "home", "session", "volume", "slot", "internal"]).optional(),
+    name: z.string().max(120).optional(),
+    group: z.string().max(80).optional(),
+    sandbox: z.string().optional(),
+    homePath: z.string().optional(),
+    // Added by the plugin server: the path on the daemon, or a note when there is none.
+    daemon: z.string().optional(),
   })),
   optional: z.array(z.object({
     id: profileId,
@@ -113,10 +121,13 @@ export const profileMounts = z.object({
     access: mountAccess,
     enabled: z.boolean(),
     revision: mountRevision,
+    group: z.string().max(80).optional(),
   })),
   editable: z.boolean(),
   warm: z.boolean(),
 });
+
+export type ProfileMounts = z.infer<typeof profileMounts>;
 
 export const readProfileMounts = defineRpc({
   name: "profile.mounts.read",
@@ -152,3 +163,7 @@ export function compatibleSandboxApi(value: string | string[] | undefined): bool
   if (value === undefined) return true;
   return typeof value === "string" && /^[1-9][0-9]{0,3}$/.test(value) && supportedSandboxApis.includes(Number(value));
 }
+
+// Controllers may append "(privileged)" to a label; views that mark privilege separately drop it.
+export const displayLabel = ({ label, privileged }: { label: string; privileged: boolean }) =>
+  privileged ? label.replace(/\s*\(privileged\)$/i, "") : label;

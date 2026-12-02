@@ -17,7 +17,7 @@ for role in gateway standard docker; do
 done
 config() { yq -r 'select(.kind == "ConfigMap" and .data."config.json" != null) | .data."config.json"' "$1" | jq -c ".profiles.$2"; }
 config "$work/shared-docker.yaml" docker | jq -e '
-  .label == "Docker" and .description == "A workspace pod with its own Docker daemon" and .idleMinutes == 120 and
+  .label == "Pod (+ Docker)" and .description == "A workspace pod with its own Docker daemon" and .idleMinutes == 120 and
   .podSpec == {"imagePullSecrets": [{"name": "registry-pull"}], "securityContext": {"supplementalGroups": [1000]}} and
   .container.securityContext.runAsUser == 1000 and .container.resources.limits.memory == "4Gi" and
   .worktree.claimName == "paseo-worktrees" and .mcpRelay.caSecretName == "paseo-mcp-ca" and

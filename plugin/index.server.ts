@@ -14,6 +14,7 @@ import { prepareWorkspaceCreation, workspaceCreationExecution } from "./server/w
 import { createReservationStore } from "./server/prepared-worktree.js";
 import { configureSafeGit, trustFileName } from "./server/safe-git.js";
 import { checkRoutingChange } from "./server/routing.js";
+import { withDaemonPaths } from "./server/mount-view.js";
 
 function state(sandbox: SandboxStatus): SandboxState {
   if (!sandbox) return "absent";
@@ -83,7 +84,14 @@ export default function contribute(server: PluginServerContext) {
   // Hold launches until the settings write changes the revision or the client disappears.
   let save: { revision: string; expires: number } | undefined;
   let routingOperations = 0;
-  async function launch(input: LaunchInput, paseo: PaseoApi) {
+  async function launch(input: LaunchInput, paseo: PaseoApi, { gate = true } = {}) {
+    // A workspace adopted from a reserved checkout may still be moving to its base commit.
+    // Nothing starts in it, sandboxed or local, until that is done. Teardown and history only
+    // read or remove the workspace, so they are not held back (a failed workspace can be archived).
+    // The gate and the sandbox start share Paseo's 30-second hook budget.
+    const started = Date.now();
+    if (gate && !input.reuseOnly && !input.allowUnassigned) await reservations.awaitReady(input.cwd, 10_000);
+    const startTimeoutMs = () => Math.max(1_000, 25_000 - (Date.now() - started));
     if (!input.workspaceId) return undefined;
     routingOperations++;
     try {
@@ -93,12 +101,12 @@ export default function contribute(server: PluginServerContext) {
       const config = await configuration();
       const id = input.workspaceId;
       if (config.workspaces.some((workspace) => workspace.id === id) || config.localWorkspaces.includes(id)) {
-        return await wrapFor({ configuration: async () => config }, input);
+        return await wrapFor({ configuration: async () => config, startTimeoutMs: startTimeoutMs() }, input);
       }
       const workspace = await paseo.workspaces.ref(id).refresh();
       if (!workspace) throw new Error("Kubernetes Sandbox could not read the workspace execution route.");
       const effective = withWorkspaceExecution(config, [workspace]);
-      return await wrapFor({ configuration: async () => effective }, input);
+      return await wrapFor({ configuration: async () => effective, startTimeoutMs: startTimeoutMs() }, input);
     } finally {
       routingOperations--;
     }
@@ -161,8 +169,8 @@ export default function contribute(server: PluginServerContext) {
     const { connections } = await configuration();
     const connection = connections.find((candidate) => candidate.id === connectionId && isConfigured(candidate));
     if (!connection) throw new Error("The selected Gateway connection is unavailable.");
-    return profileMounts.parse(await call(connection, update ? "PUT" : "GET",
-      `/v1/profiles/${encodeURIComponent(profile)}/mounts`, update));
+    return withDaemonPaths(profileMounts.parse(await call(connection, update ? "PUT" : "GET",
+      `/v1/profiles/${encodeURIComponent(profile)}/mounts`, update)), homedir());
   }
   server.handle(readProfileMounts, ({ connectionId, profile }) => mountRequest(connectionId, profile));
   server.handle(setProfileMount, ({ connectionId, profile, id, enabled, revision }) =>
@@ -252,7 +260,14 @@ export default function contribute(server: PluginServerContext) {
       }, paseo);
       return wrap ? { ...request, wrap } : undefined;
     }),
+    // Claim the warm pod as soon as the workspace exists, while its checkout finishes moving to
+    // the base; launches still wait for the checkout.
+    server.addHook("workspace.create.after", async ({ workspace }, { paseo }) => {
+      if (!await reservations.pendingFor(workspace.cwd)) return;
+      await launch({ workspaceId: workspace.id, cwd: workspace.cwd, env: {} }, paseo, { gate: false }).catch(() => undefined);
+    }),
     server.addHook("workspace.archive.after", async ({ workspace }) => {
+      void reservations.forget(workspace.cwd).catch(() => undefined);
       const route = workspaceRoute(withWorkspaceExecution(await configuration(), [workspace]), workspace.id);
       if (!route || !isConfigured(route.connection)) return;
       await stopSandbox(route.connection, workspace.id).catch(() => {

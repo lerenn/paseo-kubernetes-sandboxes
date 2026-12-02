@@ -9,7 +9,7 @@ import {
   type Configuration, type NamedConnection,
 } from "../shared/settings.js";
 import { executionProfiles } from "../shared/execution.js";
-import { ProfileMounts } from "./profile-mounts.js";
+import { ProfilePage } from "./profile-details.js";
 import { Badge, Button, Card, Choice, Field } from "./components.js";
 
 const controllerIcon = "Server";
@@ -70,25 +70,6 @@ function profileAvailability(connection: NamedConnection, result: ControllerChec
   return result.profiles.length === 0 ? "No profiles authorized for this token." : null;
 }
 
-const resourceLabels = [
-  ["cpu", "CPU"],
-  ["memory", "RAM"],
-  ["ephemeral-storage", "Ephemeral storage"],
-] as const;
-
-const resourceColumns = [
-  ["requests", "Request"],
-  ["limits", "Limit"],
-] as const;
-
-const profileColumns = [
-  ["profile", "Profile"],
-  ["id", "ID"],
-  ["controller", "Controller"],
-  ["privilege", "Privilege"],
-  ["container", "Container"],
-] as const;
-
 function DefaultExecutionPicker({ config, rows, theme, disabled, onChange }: {
   config: Configuration;
   rows: { connection: NamedConnection; profile: SandboxProfile }[];
@@ -144,79 +125,6 @@ function DefaultExecutionPicker({ config, rows, theme, disabled, onChange }: {
   );
 }
 
-function ProfilesTable({ rows, theme }: {
-  rows: { connection: NamedConnection; profile: SandboxProfile }[];
-  theme: PluginScreenProps["theme"];
-}) {
-  const text = { color: theme.colors.foregroundMuted, fontSize: 13 };
-  const primary = { color: theme.colors.foreground };
-  const heading = [text, table.heading];
-  const border = { borderColor: theme.colors.border };
-  const row = [table.row, profileTable.row];
-  return (
-    <ScrollView horizontal style={profileTable.scroll} contentContainerStyle={profileTable.content}>
-      <View role="table" accessibilityLabel="Available profiles" style={[table.frame, border, profileTable.frame]}>
-        <View role="rowgroup" style={{ backgroundColor: theme.colors.surface2 }}>
-          <View role="row" style={[row, profileTable.groupHeader]}>
-            {profileColumns.map(([key, label]) => (
-              <Text key={key} role="columnheader" aria-rowspan={2} style={[heading, profileTable[key]]}>{label}</Text>
-            ))}
-            {resourceLabels.map(([key, label]) => (
-              <Text key={key} role="columnheader" aria-colspan={2} style={[heading, primary, profileTable.resourceGroup, profileTable.groupLabel]}>{label}</Text>
-            ))}
-          </View>
-          <View role="row" style={[row, profileTable.subHeader]}>
-            {profileColumns.map(([key]) => <View key={key} aria-hidden style={profileTable[key]} />)}
-            {resourceLabels.map(([key, label]) => (
-              <View key={key} role="presentation" style={profileTable.resourceGroup}>
-                {resourceColumns.map(([field, title]) => (
-                  <Text key={field} role="columnheader" accessibilityLabel={`${label} ${title.toLowerCase()}`} style={[heading, profileTable.quantity]}>{title}</Text>
-                ))}
-              </View>
-            ))}
-          </View>
-        </View>
-        {rows.map(({ connection, profile }) => (
-          <View key={JSON.stringify([connection.id, profile.id])} role="rowgroup" style={[table.divider, border]}>
-            {(profile.resources?.length ? profile.resources : [undefined]).map((container, index) => (
-              <View key={container ? JSON.stringify([container.kind, container.name]) : "missing"} role="row" style={row}>
-                <Text role="cell" style={[text, primary, profileTable.profile]}>{index === 0 ? profile.label : null}</Text>
-                <Text role="cell" style={[text, profileTable.id]}>{index === 0 ? profile.id : null}</Text>
-                <View role="cell" style={[profileTable.controller, profileTable.controllerCell]}>
-                  {index === 0 && <>
-                    <Icon name={controllerIcon} size={14} color={theme.colors.foregroundMuted} />
-                    <View style={profileTable.controllerLabel}>
-                      <Text style={[text, primary]}>{profile.controller ?? connection.name}</Text>
-                      <Text style={text}>{profile.controller ? `via ${connection.name} (${connection.id})` : connection.id}</Text>
-                    </View>
-                  </>}
-                </View>
-                <View role="cell" style={profileTable.privilege}>
-                  {index === 0 && profile.privileged && <Badge theme={theme} label="Privileged" tone="warning" />}
-                </View>
-                <Text role="cell" style={[text, primary, profileTable.container]}>
-                  {container?.kind === "main" && "Main container"}
-                  {container?.kind === "sidecar" && `Sidecar (${container.name})`}
-                  {container?.kind === "init" && `Init container (${container.name})`}
-                  {profile.resources?.length === 0 && "No containers reported"}
-                </Text>
-                {resourceLabels.map(([key, label]) => (
-                  <View key={key} role="presentation" style={profileTable.resourceGroup}>
-                    {resourceColumns.map(([field, title]) => {
-                      const value = container ? container[field][key] ?? "Unset" : "Unavailable";
-                      return <Text key={field} role="cell" accessibilityLabel={`${label} ${title.toLowerCase()}: ${value}`} style={[text, profileTable.quantity]}>{value}</Text>;
-                    })}
-                  </View>
-                ))}
-              </View>
-            ))}
-          </View>
-        ))}
-      </View>
-    </ScrollView>
-  );
-}
-
 const workspaceColumns = [
   ["title", "Workspace"], ["path", "Worktree path"], ["profile", "Profile"],
   ["status", "Status"], ["actions", "Actions"],
@@ -245,6 +153,7 @@ export function SandboxScreen({ theme, layout }: PluginScreenProps) {
   const [busy, setBusy] = useState(false);
   const [rowErrors, setRowErrors] = useState<Record<string, string>>({});
   const [error, setError] = useState<string | null>(null);
+  const [discoveryRun, setDiscoveryRun] = useState(0);
   const revision = settings.status === "ready" ? settings.revision : null;
   const checks = discovery?.revision === revision ? discovery.checks : undefined;
 
@@ -272,7 +181,7 @@ export function SandboxScreen({ theme, layout }: PluginScreenProps) {
       void check(connection).then(record, () => record(null));
     }
     return () => { current = false; };
-  }, [revision]);
+  }, [revision, discoveryRun]);
 
   async function action(fn: () => Promise<void>, workspaceId?: string) {
     setBusy(true);
@@ -424,12 +333,15 @@ export function SandboxScreen({ theme, layout }: PluginScreenProps) {
             )}
           </Card>}
 
-          {tab === "profiles" && <Card theme={theme} icon="Layers" title="Profiles" description="Profiles authorized by your Gateway credential. Resource values come from the profile configuration. Persistent workspace storage uses shared volumes.">
+          {tab === "profiles" && <Card theme={theme} icon="Layers" title="Profiles" description="Profiles authorized by your Gateway credential, one at a time: its overview, container resources and mounts.">
             <DefaultExecutionPicker config={config} rows={profileRows} theme={theme}
               disabled={busy || settings.status !== "ready"}
               onChange={(defaultExecution) => void action(() => save({ ...config, defaultExecution }))} />
             {config.connections.length === 0 && <Text style={text}>Set up the Gateway to see available profiles.</Text>}
-            {profileRows.length > 0 && <ProfilesTable rows={profileRows} theme={theme} />}
+            {profileRows.length > 0 && <ProfilePage theme={theme} rows={profileRows} config={config} revision={revision}
+              disabled={busy || settings.status !== "ready"}
+              onSetDefault={(defaultExecution) => void action(() => save({ ...config, defaultExecution }))}
+              onRefresh={() => setDiscoveryRun((run) => run + 1)} />}
             {profileSources.map(({ connection, status }) => status && (
               <View key={connection.id} style={[table.divider, { borderColor: theme.colors.border, paddingTop: 12, gap: 4 }]}>
                 <Text role="heading" style={[text, table.heading, { color: theme.colors.foreground }]}>
@@ -438,10 +350,6 @@ export function SandboxScreen({ theme, layout }: PluginScreenProps) {
                 <Text style={text}>{status}</Text>
               </View>
             ))}
-          </Card>}
-
-          {tab === "profiles" && profileRows.length > 0 && <Card theme={theme} icon="HardDrive" title="Mounts" description="Volume mappings reported by the controller for each profile.">
-            <ProfileMounts key={revision} theme={theme} rows={profileRows} revision={revision} />
           </Card>}
 
           {tab === "workspaces" && <Card theme={theme} icon="FolderGit2" title="Workspaces" description="Choose a sandbox profile for each workspace.">

@@ -2,7 +2,7 @@ import { sessionFinalizer, sessionMappings, sessionSlotSubPath, sessionMount, se
 import { readFileSync } from "node:fs";
 import { mountMappings } from "./profile-mounts.mjs";
 import { relayShape } from "./mcp-relay.mjs";
-import { pathsOverlap, podProfileRevision, sharedHomeVolume, volumeSubPath } from "./policy.mjs";
+import { credentialFiles, pathsOverlap, podProfileRevision, sharedHomeVolume, volumeSubPath } from "./policy.mjs";
 
 const dockerShape = JSON.parse(readFileSync(new URL(
   "../charts/paseo-sandboxes/files/docker-sidecar.json", import.meta.url), "utf8"));
@@ -268,18 +268,57 @@ export function buildPod(name, principal, profileName, profile, { root, gitDir, 
 }
 
 
+// Rows for the Mounts table. Besides the backend details (kept for older plugins), each row has a
+// kind and a group so the plugin can show daemon and sandbox paths, grouped: the workspace, one
+// group per harness (from its config directory), other storage, and backend internals.
 export function requiredProfileMounts(profile) {
-  const rows = mountMappings(profile).flatMap(([label, { claimName, subPath, basePath }]) =>
-    (label === "Worktree" && profile.docker?.enabled ? ["main", dockerShape.name] : ["main"]).map((container) => ({
-      label, source: pvcSource(claimName, subPath), destination: basePath,
-      access: "rw", container, mapping: true,
-    })));
-  // Each linked worktree's source checkout, the directory holding its .git, is mounted read-only.
+  const harnesses = Object.entries(profile.sessionPersistence?.harnesses ?? {})
+    .map(([harness, { configDir }]) => ({ harness, group: harnessName(harness), configDir }));
+  const harnessOf = (path) => harnesses.find(({ configDir }) => path === configDir || path.startsWith(configDir + "/"));
+  // Well-known home directories that are not a harness's: SSH material.
+  const sshDir = (path) => /\/\.ssh(\/|$)/.test(path);
+  const groupFor = (path) => harnessOf(path)?.group ?? (sshDir(path) ? "SSH" : "Other");
+  // A file in a harness's configuration directory: credentials, settings, or its file name.
+  const fileName = (path) => {
+    if (sshDir(path)) {
+      const file = path.slice(path.lastIndexOf("/") + 1);
+      return file === "known_hosts" ? "SSH known hosts" : file === "config" ? "SSH config"
+        : /^id_/.test(file) ? `SSH key (${file.replace(/\.pub$/, "")}${file.endsWith(".pub") ? ", public" : ""})` : `SSH ${file}`;
+    }
+    const owner = harnessOf(path);
+    if (!owner) return path.slice(path.lastIndexOf("/") + 1);
+    const relative = `${owner.configDir.slice(owner.configDir.lastIndexOf("/") + 1)}${path.slice(owner.configDir.length)}`;
+    if (credentialFiles.includes(relative)) return `${owner.group} credentials`;
+    if (settingsFiles.includes(relative)) return `${owner.group} settings`;
+    return `${owner.group} ${relative.slice(relative.lastIndexOf("/") + 1)}`;
+  };
+  const rows = [];
+  // Per-workspace paths use placeholders shaped by the profile's path depth.
+  const worktree = profile.worktree;
+  rows.push({
+    label: "Worktree", name: "Paseo worktree", source: pvcSource(worktree.claimName, worktree.subPath), destination: worktree.basePath,
+    access: "rw", container: profile.docker?.enabled ? `main, ${dockerShape.name}` : "main", mapping: true,
+    kind: "worktree", group: "Workspace", sandbox: `${worktree.basePath}/${worktreePlaceholder(worktree)}`,
+  });
+  // A linked worktree's source checkout and Git directory are read-only; only objects, refs and the
+  // workspace's own admin directory are writable over them (see writableGitPaths).
   if (profile.repository) {
     const { claimName, subPath, basePath } = profile.repository;
+    const repository = `${basePath}/${repositoryPlaceholder(profile.repository)}`;
+    const git = (path) => ({ source: pvcSource(claimName, subPath ? `${subPath}/…/${path}` : `…/${path}`), destination: `${basePath}/…/${path}` });
     rows.push({
-      label: "Source checkout", source: pvcSource(claimName, subPath ? `${subPath}/…` : "…"), destination: `${basePath}/…`,
-      access: "ro", container: "main", mapping: true,
+      label: "Source checkout", name: "Source code", source: pvcSource(claimName, subPath ? `${subPath}/…` : "…"), destination: `${basePath}/…`,
+      access: "ro", container: "main", mapping: true, kind: "source", group: "Workspace", sandbox: repository,
+    }, {
+      label: "Linked Git metadata", name: "Git metadata", ...git(".git"),
+      access: "ro", container: "main", mapping: true, kind: "repository", group: "Workspace", sandbox: `${repository}/.git`,
+    }, ...writableGitPaths.map((entry) => ({
+      label: `Git ${entry}`, name: `Git ${entry}`, ...git(`.git/${entry}`),
+      access: "rw", container: "main", mapping: true, kind: "repository", group: "Workspace", sandbox: `${repository}/.git/${entry}`,
+    })), {
+      label: "Workspace Git admin", name: "Workspace Git admin", ...git(".git/worktrees/<worktree>"),
+      access: "rw", container: "main", mapping: true, kind: "repository", group: "Workspace",
+      sandbox: `${repository}/.git/worktrees/<worktree>`,
     });
   }
   // Use the pod builder for fixed volumes, omitting workspace-dependent mounts.
@@ -302,28 +341,64 @@ export function requiredProfileMounts(profile) {
       const source = claim ? pvcSource(claim.claimName, subPath) :
         `${Object.keys(volume)[0] ?? "Volume"} ${sourceName}${subPath ? ":/" + subPath : ""}`;
       if (mount.name === sessionVolume) {
-        rows.push({ label: "Session storage", source: pvcSource(claim.claimName, sessionSlotSubPath("<pod>")),
-          destination: mount.mountPath, access: "rw", container: container.name });
+        rows.push({ label: "Session storage", name: "Session slot", source: pvcSource(claim.claimName, sessionSlotSubPath("<pod>")),
+          destination: mount.mountPath, access: "rw", container: container.name,
+          kind: "slot", group: "Internal", sandbox: mount.mountPath });
         continue;
       }
+      const access = mount.readOnly || claim?.readOnly || volume.secret || volume.configMap ||
+        volume.projected || volume.downwardAPI ? "ro" : "rw";
+      // The shared home is the daemon's home directory: its subpaths are daemon paths.
+      const home = mount.name === sharedHomeVolume && !mount.subPathExpr;
+      const kind = home ? "home" : claim ? "volume" : "internal";
+      const name = home ? fileName(mount.mountPath) : mount.name === "docker-state"
+        ? `${capitalize(mount.mountPath.slice(mount.mountPath.lastIndexOf("/") + 1))} data` : internalNames[mount.name] ?? mount.name;
       rows.push({
-        label: mount.name, source, destination: mount.mountPath, container: container.name,
-        access: mount.readOnly || claim?.readOnly || volume.secret || volume.configMap ||
-          volume.projected || volume.downwardAPI ? "ro" : "rw",
+        label: mount.name, name, source, destination: mount.mountPath, container: container.name, access, kind,
+        group: mount.name === "sandbox-git" ? "SSH" : kind === "internal" ? "Internal" : groupFor(mount.mountPath), sandbox: mount.mountPath,
+        ...(home && { homePath: mount.subPath ?? "" }),
       });
     }
   }
   // The launcher links each harness's session directories into the pod's slot.
   if (profile.sessionPersistence) {
     for (const { harness, configDir, directory } of sessionMappings(profile.sessionPersistence)) {
-      rows.push({ label: `${harnessNames[harness]} ${directory.replace("_", " ")}`, source: `Session storage:/<workspace>/${harness}/${directory}`,
-        destination: `${configDir}/${directory}`, access: "rw", container: "main", link: true });
+      rows.push({ label: `${harnessNames[harness]} ${directory.replace("_", " ")}`, name: `${harnessName(harness)} ${sessionNames[directory] ?? directory.replace(/_/g, " ")}`,
+        source: `Session storage:/<workspace>/${harness}/${directory}`,
+        destination: `${configDir}/${directory}`, access: "rw", container: "main", link: true,
+        kind: "session", group: groupFor(`${configDir}/${directory}`), sandbox: `${configDir}/${directory}` });
     }
   }
-  return rows;
+  // One row per mount shared by several containers (the Docker socket in main and the sidecar).
+  const merged = [];
+  for (const row of rows) {
+    const same = merged.find((other) => other.kind === row.kind && other.name === row.name &&
+      other.sandbox === row.sandbox && other.access === row.access && other.source === row.source);
+    if (same) same.container = `${same.container}, ${row.container}`;
+    else merged.push({ ...row });
+  }
+  return merged;
 }
 
 const harnessNames = { claude: "Claude", codex: "Codex" };
+// Provider settings files (mirrors plugin/server/provider-files.ts); credentials come from policy.
+const settingsFiles = [".claude/settings.json", ".codex/config.toml"];
+const harnessName = (harness) => harnessNames[harness] ?? harness[0].toUpperCase() + harness.slice(1);
+const sessionNames = { projects: "sessions", sessions: "sessions", archived_sessions: "archived sessions" };
+const internalNames = { [relayShape.name]: "MCP relay certificate", "docker-socket": "Docker socket", "sandbox-git": "SSH git settings" };
+const capitalize = (text) => text[0].toUpperCase() + text.slice(1);
+
+// Placeholders for the per-workspace part of a path, one segment per level of the volume's depth.
+function worktreePlaceholder({ basePath, pathDepth }) {
+  if (pathDepth === 2) return basePath.endsWith("/.paseo/worktrees") ? "<project-hash>/<worktree>" : "<project>/<worktree>";
+  if (pathDepth > 2) return [...Array.from({ length: pathDepth - 1 }, (_, index) => `<dir-${index + 1}>`), "<worktree>"].join("/");
+  return "<worktree>";
+}
+function repositoryPlaceholder({ pathDepth }) {
+  const levels = Math.max(1, (pathDepth ?? 2) - 1);
+  const named = ["<repository>", "<owner>", "<host>"];
+  return Array.from({ length: levels }, (_, index) => named[index] ?? `<dir-${levels - index}>`).reverse().join("/");
+}
 
 function pvcSource(claim, subPath) {
   return `PVC ${claim}:/${subPath ?? ""}`;
