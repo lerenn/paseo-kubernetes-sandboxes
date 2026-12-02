@@ -95,8 +95,8 @@ export function createCrashRecovery(options: {
     if (agent.metadata[continuedKey] === crash) return;
     // Recorded first, so a daemon restart or a second failed turn never sends it twice.
     await control.setMetadata({ [continuedKey]: crash });
-    log(`Kubernetes Sandbox: the sandbox of workspace ${agent.workspaceId} failed (${describeFailure(failure)}); ` +
-      `reopening agent ${agent.id}.`);
+    log(`Kubernetes Sandbox: the sandbox of workspace ${agent.workspaceId} ` +
+      `${failure.reason === "ProfileChanged" ? "was replaced (profile changed)" : `failed (${describeFailure(failure)})`}; reopening agent ${agent.id}.`);
     let reopened = false;
     for (const delay of reloadDelays) {
       if (delay) await wait(delay);

@@ -251,6 +251,22 @@ export function podProfileRevision({ optionalMounts, ...profile }) {
   return profileRevision(profile);
 }
 
+// Only what shapes a pod: a label, description, idle time, warm-pool size or profileChange edit
+// doesn't make a running sandbox stale.
+export function podSettingsRevision({ optionalMounts, label, description, idleMinutes, warmPoolCount, profileChange,
+  appendPrivilegedSuffix, ...settings }) {
+  return profileRevision(settings);
+}
+
+// Whether a pod was built from older settings of its profile. Pods from before settings revisions
+// compare their whole-profile revision.
+export function podStale(pod, profile) {
+  const annotations = pod.metadata.annotations ?? {};
+  return "paseo.dev/settings-revision" in annotations
+    ? annotations["paseo.dev/settings-revision"] !== podSettingsRevision(profile)
+    : annotations["paseo.dev/profile-revision"] !== podProfileRevision(profile);
+}
+
 export function createPolicy(config) {
   const profiles = new Map(Object.entries(config.profiles ?? {}));
   for (const [name, profile] of profiles) validateProfile(name, profile);

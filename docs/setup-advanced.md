@@ -189,7 +189,7 @@ Keep a dedicated directory with a simple `config`, or none, for sandboxes.
 
 A running sandbox keeps the files it started with until it is relaunched. Unclaimed warm pods are replaced when the files change. To rotate a key, replace it on the daemon and relaunch running sandboxes. Before deleting a key, stop sandboxes that mount it: a missing file at a mounted name makes the kubelet create an empty directory there, which the plugin then skips with a warning.
 
-**Upgrade.** Enabling SSH (the default when a shared home is configured) changes every profile's settings. Sandboxes running before the upgrade report "Profile settings changed" until they are stopped and launched again, and warm pods are replaced. Check key permissions (`chmod 600 ~/.ssh/id_*`) first: a launch is refused while a private key is readable by others. Other unusual files, such as a symlinked `config` or a group-writable `known_hosts`, are skipped with a warning.
+**Upgrade.** Enabling SSH (the default when a shared home is configured) changes every profile's settings. Sandboxes running before the upgrade are replaced at their next launch (see [When a profile changes](#profile-change)), and warm pods are replaced. Check key permissions (`chmod 600 ~/.ssh/id_*`) first: a launch is refused while a private key is readable by others. Other unusual files, such as a symlinked `config` or a group-writable `known_hosts`, are skipped with a warning.
 
 ### Optional shared daemon home
 
@@ -797,7 +797,9 @@ kubectl -n <namespace> logs deploy/<controller> | grep '"sandbox failed"'
 
 Changing a profile (resources, environment, mounts, sidecars) restarts the controller with the new settings. Workspace pods built from the old settings are not refused any more. The next launch in such a workspace replaces its pod through the normal path: a `"sandbox deleted"` JSON line with reason `profile-changed`, a `SandboxDeleted` Event, and a replacement with the new settings. The daemon log and the workspace badge say `restarted (profile changed)`. An agent whose turn ended when the controller restarted is reopened on the new pod and told once: "The sandbox was restarted because its profile changed. Running processes and Docker containers were lost. Continue where you left off."
 
-By default (`profileChange: graceful`) a pod in which a command is still running keeps serving, new commands included, and is replaced at the first launch after they all end. Set `profileChange: immediate` on a profile (or in the sandbox-wide block) for settings that must apply at once, such as a removed mount or a tightened security context: its pods are replaced at the next launch even while commands run in them. Stop a sandbox in Paseo to apply a change to it right away. Profile-change replacements don't count toward the crash-loop guard.
+Only settings that shape the pod count: a new label, description, idle time, warm-pool size or `profileChange` doesn't replace running sandboxes. (Sandboxes started before this release compare the whole profile, so any edit replaces them once.)
+
+By default (`profileChange: graceful`) a pod that still has a command open through Paseo (an agent's harness, a terminal, a script) keeps serving, new commands included, and is replaced at the first launch after they all end. Processes left running in the background and Docker containers don't count. Set `profileChange: immediate` on a profile (or in the sandbox-wide block) for settings that must apply at once, such as a removed mount or a tightened security context: its pods are replaced at the next launch even while commands run in them. A status check never replaces a pod with commands running. Stop a sandbox in Paseo to apply a change to it right away. Profile-change replacements don't count toward the crash-loop guard.
 
 Today a controller restart also ends the commands it was streaming, so after a profile change no command is running and the next launch replaces the pod.
 

@@ -824,11 +824,17 @@ async function profileChange(id, port, namespace, launch, starts, root) {
   kubectl("-n", namespace, "rollout", "status", `deployment/${service}`, "--timeout=300s");
   await forward(namespace, port);
   starts.length = 0;
+  // Every launch answers while the old pod retires and the new one starts: never a 409.
+  const refusals = [];
   const replaced = await eventually(`${id} relaunch after a profile change`, async () => {
-    const { sandbox: status } = await launch(root);
+    const { sandbox: status } = await launch(root).catch((error) => {
+      if (/: 409 /.test(error.message)) refusals.push(error.message);
+      throw error;
+    });
     const pod = status?.ready && current();
     return pod && pod.metadata.uid !== before.metadata.uid && pod;
   });
+  assert.deepEqual(refusals, [], "no launch was refused while the pod was replaced");
   assert.deepEqual(starts.filter(({ replaced: r }) => r).map(({ replaced: r }) => r.reason), ["ProfileChanged"]);
   assert.equal(replaced.spec.containers.find(({ name }) => name === "main").resources.limits.memory, "320Mi");
   await eventually(`${id} profile-change event`, () =>

@@ -223,3 +223,19 @@ test("profileChange is graceful by default, immediate on request, and nothing el
   assert.equal(createPolicy(with_("immediate")).profileChange("default"), "immediate");
   assert.throws(() => createPolicy(with_("sometimes")), /profileChange must be graceful or immediate/);
 });
+
+test("a pod is stale only when what shapes it changed, and older pods compare their whole profile", async () => {
+  const { podProfileRevision, podSettingsRevision, podStale } = await import("./policy.mjs");
+  const base = { ...profile, container: { resources: { limits: { memory: "1Gi" } } } };
+  const pod = (annotations) => ({ metadata: { annotations } });
+  const current = pod({ "paseo.dev/profile-revision": podProfileRevision(base), "paseo.dev/settings-revision": podSettingsRevision(base) });
+  assert.equal(podStale(current, base), false);
+  // Cosmetic and pool edits don't make it stale.
+  assert.equal(podStale(current, { ...base, label: "Pod", description: "x", idleMinutes: 5, warmPoolCount: 3, profileChange: "immediate" }), false);
+  // Resources do.
+  assert.equal(podStale(current, { ...base, container: { resources: { limits: { memory: "2Gi" } } } }), true);
+  // A pod from before settings revisions: any profile edit counts, as before.
+  const older = pod({ "paseo.dev/profile-revision": podProfileRevision(base) });
+  assert.equal(podStale(older, base), false);
+  assert.equal(podStale(older, { ...base, label: "Pod" }), true);
+});
