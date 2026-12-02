@@ -415,7 +415,7 @@ The workspace can't run again until an administrator confirms that the old write
 
 2. **Prove that no writer remains.** Every check must pass before you continue.
    - The pod's node is Ready, or has been fenced: powered off, or deleted after its machine was confirmed gone.
-   - On that node, the container runtime has no sandbox and no container, including stopped ones, for the pod. Use the host pod's UID in a vCluster:
+   - On that node, the container runtime has no sandbox and no container, including stopped ones, for the pod. Without a vCluster, filter by the pod's UID:
 
      ```sh
      crictl pods --label io.kubernetes.pod.uid=<uid> -q
@@ -423,7 +423,14 @@ The workspace can't run again until an administrator confirms that the old write
      ```
 
      Both must print nothing. From the API, `kubectl get --raw /api/v1/nodes/<node>/proxy/runningpods/` must not list the UID either.
-   - In a vCluster, the host pod whose `vcluster.loft.sh/object-uid` annotation is the guest UID no longer exists in the host namespace.
+   - In a vCluster, the host pod has a different UID, which is gone once the host pod is. vCluster names host pods `<guest pod>-x-<guest namespace>-x-<vcluster>`, and keeps the prefix `<guest pod>-x-` even when it shortens a long name. Check on the host node by that prefix, which also matches stopped containers:
+
+     ```sh
+     crictl pods --name '^<guest pod>-x-' -q
+     crictl ps -a -o json | jq -r '.containers[] | select(.labels["io.kubernetes.pod.name"] | startswith("<guest pod>-x-")) | .id'
+     ```
+
+     Both must print nothing. Also check that no pod in the host namespace has the `vcluster.loft.sh/object-uid` annotation set to the guest UID.
 
 3. **Preview the release.** The command runs inside the controller pod and changes nothing with `--dry-run`:
 
@@ -443,7 +450,7 @@ The workspace can't run again until an administrator confirms that the old write
 
 5. **Continue or archive.** The workspace's next launch resumes the same Claude and Codex sessions on a new pod. You can also archive the workspace in Paseo as usual.
 
-If the command reports an error, the pod and its storage are left as they were. Run it again after fixing the cause; each step is safe to repeat. Don't remove the finalizer by hand, because the controller then keeps the workspace's binding and blocks the workspace.
+If the command fails before its `storage-retired` step, nothing has changed. If it fails after that step, for example because the pod changed, the session state is already back in `data/workspaces/` and the binding is gone, but the finalizer is still held. That state is safe: the workspace can't start a new pod while the old one is Terminating. Run the command again after fixing the cause; every step is safe to repeat. Don't remove the finalizer by hand, because the controller then keeps the workspace's binding and blocks the workspace.
 
 ### Lifecycle
 

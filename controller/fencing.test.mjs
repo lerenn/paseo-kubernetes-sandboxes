@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmod, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -13,6 +13,7 @@ const id = (c) => "sbx-" + c.repeat(32);
 const pod = (overrides = {}) => ({
   metadata: {
     name: id("a"), uid: "uid-a", resourceVersion: "7", finalizers: [sessionFinalizer],
+    ownerReferences: [{ apiVersion: "v1", kind: "Service", name: "backend", uid: "service-uid" }],
     deletionTimestamp: "2026-12-02T09:45:00Z",
     labels: { [label.managed]: managedBy, [label.instance]: "backend", [label.pool]: "standard", [label.assignment]: id("b") },
     ...overrides.metadata,
@@ -47,6 +48,7 @@ test("retire-fenced releases only the exact stuck pod and moves its session stat
   let current = pod();
   const released = [];
   const kube = {
+    async getService() { return { metadata: { uid: "service-uid" } }; },
     async getPod(name) { return name === current?.metadata.name ? structuredClone(current) : undefined; },
     async removeFinalizer(p, finalizer) { released.push([p.metadata.uid, p.metadata.resourceVersion, finalizer]); current = undefined; },
   };
@@ -54,6 +56,9 @@ test("retire-fenced releases only the exact stuck pod and moves its session stat
   await assert.rejects(run({ uid: "other" }), /has UID uid-a, not other/);
   await assert.rejects(run({ serviceName: "other-backend" }), /not a sandbox of this controller/);
   await assert.rejects(run({ now: Date.parse("2026-12-02T09:50:00Z") }), /is not stuck/);
+  current.metadata.ownerReferences = [{ uid: "other-service" }];
+  await assert.rejects(run(), /not a sandbox of this controller/);
+  current = pod();
   await run({ dryRun: true });
   assert.deepEqual(released, []);
   assert.deepEqual(await readdir(join(root, "slots")), [id("a")]);
@@ -64,4 +69,39 @@ test("retire-fenced releases only the exact stuck pod and moves its session stat
   assert.deepEqual(await readdir(join(root, "bindings")), []);
   assert.deepEqual(released, [["uid-a", "7", sessionFinalizer]]);
   await assert.rejects(run(), /no longer exists/);
+});
+
+test("retire-fenced refuses a workspace bound elsewhere or already parked, and re-checks before releasing", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "retire-fenced-"));
+  await chmod(root, 0o2700);
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const storage = await sessionStorage(root, { uid: process.getuid(), gid: process.getgid() });
+  const mappings = sessionMappings({ harnesses: { claude: { configDir: "/home/paseo/.claude" } } });
+  let current = pod();
+  const released = [];
+  const kube = {
+    async getService() { return { metadata: { uid: "service-uid" } }; },
+    async getPod() { return current && structuredClone(current); },
+    async removeFinalizer(p) { released.push(p.metadata.resourceVersion); },
+  };
+  const run = () => retireFenced({ kube, storage, serviceName: "backend", pod: id("a"), uid: "uid-a", now });
+  // The workspace is bound to a newer pod: this stale pod must not move its state.
+  await storage.prepareSlot(id("c"));
+  storage.created(id("c"));
+  await storage.activate(id("c"), id("b"), mappings);
+  await assert.rejects(run(), /bound to pod sbx-c+, not sbx-a+/);
+  await storage.retire(id("c"), id("b"));
+  // An existing workspaces/<workspace> is never overwritten, and nothing is released.
+  await storage.prepareSlot(id("a"));
+  storage.created(id("a"));
+  await mkdir(join(root, "slots", id("a"), id("b")), { recursive: true });
+  await assert.rejects(run(), /already has a destination/);
+  assert.deepEqual(released, []);
+  await rm(join(root, "slots", id("a"), id("b")), { recursive: true });
+  // The pod changed after the storage step: the release is refused.
+  let reads = 0;
+  kube.getPod = async () => (++reads === 1 ? structuredClone(current) : { ...structuredClone(current),
+    metadata: { ...current.metadata, finalizers: [] } });
+  await assert.rejects(run(), /no longer holds the session-writer finalizer/);
+  assert.deepEqual(released, []);
 });

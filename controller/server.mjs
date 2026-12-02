@@ -90,7 +90,7 @@ async function sweep() {
   const pods = [];
   for await (const pod of kube.listPods(selector)) pods.push(pod);
   const stranded = new Set(strandedClaims(pods));
-  for (const pod of pods) await alertStuck(pod);
+  for (const pod of pods) alertStuck(pod);
   for (const uid of stuckEvents.keys()) if (!pods.some(({ metadata }) => metadata.uid === uid)) stuckEvents.delete(uid);
   for (const pod of pods) {
     if (pod.metadata.labels?.[label.pool] && !pod.metadata.labels?.[label.assignment]) continue;
@@ -132,17 +132,19 @@ function status(pod) {
 // Alerts about sandboxes whose session writer can't be confirmed stopped, without releasing them:
 // a log line on every sweep and a Warning Event on the pod at most once an hour.
 const stuckEvents = new Map();
-async function alertStuck(pod) {
+function alertStuck(pod) {
   const seconds = stuckTerminatingSeconds(pod);
   if (seconds === undefined) return;
   const message = stuckMessage(pod, seconds);
   console.warn(message);
   const last = stuckEvents.get(pod.metadata.uid) ?? 0;
   if (Date.now() - last < 60 * 60_000) return;
+  // Mark the attempt so a slow API is called once per sweep; a failed event is retried next sweep.
   stuckEvents.set(pod.metadata.uid, Date.now());
-  try { await kube.createEvent(pod, "SessionWriterUnconfirmed", message); } catch (error) {
+  kube.createEvent(pod, "SessionWriterUnconfirmed", message).catch((error) => {
+    stuckEvents.set(pod.metadata.uid, last);
     console.error("Could not record the stuck sandbox event.", error.message);
-  }
+  });
 }
 
 async function readBody(request) {
