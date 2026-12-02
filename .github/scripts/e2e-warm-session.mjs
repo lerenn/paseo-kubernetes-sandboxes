@@ -181,6 +181,8 @@ async function install(id, port) {
       profile: {
         id,
         description: `E2E ${id} sandbox`,
+        // A limit the crash-recovery step can exceed.
+        container: { resources: { limits: { memory: "256Mi" } } },
         ...(id === "docker" && {
           docker: { enabled: true, image: dockerImage, socketGroup: 1000 },
           podSpec: { securityContext: { supplementalGroups: [1000] } },
@@ -614,6 +616,8 @@ async function steps(id, port, stops) {
   assert.equal(JSON.parse(kubectl("-n", namespace, "get", "pod", sandbox, "-o", "json")).metadata.uid,
     replacement.metadata.uid, "a controller restart keeps the workspace pod");
 
+  if (id === "standard") await crashRecovery(id, port, namespace, launch, starts, first.root);
+
   await call(port, "DELETE", "/v1/sandboxes/ws");
   await submoduleChecks(id, port, privileged);
   console.log(`${id}: warm claim kept UID ${warm.metadata.uid}; Claude ${claudeSession} and Codex ${codexSession} resumed in ${replacement.metadata.uid}; pool replenished with ${replenished.metadata.uid}.`);
@@ -693,6 +697,107 @@ async function submoduleChecks(id, port, privileged) {
   await call(port, "DELETE", "/v1/sandboxes/sub");
   await call(port, "DELETE", "/v1/sandboxes/plain");
   console.log(`${id}: submodules work in the sandbox; ${submodules.length} submodules started in ${subMs} ms, none in ${plainMs} ms`);
+}
+
+// 8. Crash recovery: an OOM-killed or evicted workspace pod is replaced on the next launch, which says
+// why; a replacement that dies again soon is kept and launches fail with the reason until a stop.
+async function crashRecovery(id, port, namespace, launch, starts, root) {
+  const service = `${id}-sandbox-controller`;
+  const sandbox = sandboxName("e2e", "ws", service);
+  const current = () => JSON.parse(kubectl("-n", namespace, "get", "pod", sandbox, "-o", "json"));
+  const events = (reason) => JSON.parse(kubectl("-n", namespace, "get", "events", "--field-selector", `reason=${reason}`, "-o", "json")).items;
+  const oom = async (label) => {
+    const before = current();
+    // main stopped: OOM-killed, as expected, or stopped some other way, which ends the wait with its state.
+    const killed = () => {
+      const pod = current();
+      const main = pod.status.containerStatuses?.find(({ name }) => name === "main");
+      const terminated = main?.state?.terminated;
+      if (!terminated) return false;
+      // The runtime sometimes misses the kernel's OOM kill and reports Error with SIGKILL's exit code.
+      if (terminated.reason === "OOMKilled" || (terminated.reason === "Error" && terminated.exitCode === 137)) return true;
+      throw new Error(`${label}: main stopped without an OOM kill: ${JSON.stringify({ main, phase: pod.status.phase, reason: pod.status.reason, uid: pod.metadata.uid })}`);
+    };
+    // More than main's 256Mi: tail buffers a line that never ends. The whole container is OOM-killed.
+    // A fresh container may refuse the exec for a moment, so run the hog until the kill shows.
+    let last = "";
+    let unexpected;
+    await eventually(`${label}: main OOM-killed`, () => {
+      try { if (killed()) return true; } catch (error) { unexpected = error; return true; }
+      const result = run("kubectl", ["--kubeconfig", kubeconfig, "-n", namespace, "exec", sandbox, "-c", "main", "--", "sh", "-c",
+        "head -c 1G /dev/zero | tail"], { allowFailure: true });
+      last = result.stderr.trim().split("\n").at(-1) ?? "";
+      if (killed()) return true;
+      throw new Error(`no OOM kill yet (exec: ${last || result.status})`);
+    }, 180_000);
+    if (unexpected) throw unexpected;
+    return before;
+  };
+
+  // The first OOM: the next launch replaces the pod and says what it replaced.
+  starts.length = 0;
+  const dead = await oom(`${id} first OOM`);
+  // How long the dead pod takes to retire (session hand-off and finalizer), from its OOM kill.
+  const killedAt = Date.now();
+  const gone = (async () => {
+    await eventually(`${id} dead pod retired`, () => !pods(namespace, "app.kubernetes.io/managed-by=paseo-sandbox-controller")
+      .some((pod) => pod.metadata.uid === dead.metadata.uid));
+    return Date.now() - killedAt;
+  })();
+  gone.catch(() => {}); // awaited below; a relaunch failure must not leave it unhandled
+  const relaunched = await eventually(`${id} relaunch after OOM`, async () => {
+    const { sandbox: status } = await launch(root);
+    const pod = status?.ready && current();
+    return pod && pod.metadata.uid !== dead.metadata.uid && pod;
+  });
+  assert.ok(ready(relaunched));
+  const readyMs = Date.now() - killedAt;
+  const retiredMs = await gone;
+  console.log(`${id}: the OOM-killed pod retired ${(retiredMs / 1000).toFixed(1)} s after its kill; ` +
+    `the replacement was Ready ${(readyMs / 1000).toFixed(1)} s after it.`);
+  const oomLike = (failure) => failure.reason === "OOMKilled" || failure.likelyOOM === true;
+  const replacedOOM = starts.filter(({ replaced }) => replaced).map(({ replaced }) => replaced);
+  assert.equal(replacedOOM.length, 1, JSON.stringify(starts));
+  assert.ok(oomLike(replacedOOM[0]) && replacedOOM[0].container === "main" && replacedOOM[0].limit === "256Mi", JSON.stringify(replacedOOM[0]));
+  const oomText = /(OOMKilled in main \(limit 256Mi\)|Killed in main \(exit code 137, likely out of memory; limit 256Mi\))/;
+  await eventually(`${id} SandboxFailed event`, () => events("SandboxFailed").some(({ involvedObject, message, type }) =>
+    involvedObject.uid === dead.metadata.uid && type === "Warning" && oomText.test(message)));
+  const { lastFailure } = await call(port, "GET", "/v1/sandboxes/ws");
+  assert.ok(oomLike(lastFailure), JSON.stringify(lastFailure));
+  assert.equal(lastFailure.podUid, dead.metadata.uid);
+  // The replacement serves commands in the same workspace, with its session slot bound.
+  const resumed = await exec(port, "ws", root, `test "$(pwd)" = "${root}" && echo ok`);
+  assert.equal(resumed.code, 0, resumed.stderr);
+  assert.equal(resumed.stdout.trim(), "ok");
+
+  // The replacement dies the same way right away: kept, and launches fail with the reason.
+  const again = await oom(`${id} second OOM`);
+  await eventually(`${id} crash-loop guard`, async () => {
+    try {
+      await launch(root);
+      return false;
+    } catch (error) {
+      return /409 The sandbox crashed again/.test(error.message) && oomText.test(error.message);
+    }
+  }, 60_000);
+  assert.equal(current().metadata.uid, again.metadata.uid, "the crash-looping pod is kept for inspection");
+
+  // Stopping clears the guard; the next launch starts fresh.
+  await call(port, "DELETE", "/v1/sandboxes/ws");
+  await eventually(`${id} crashed pod retired`, () => !pods(namespace, "app.kubernetes.io/managed-by=paseo-sandbox-controller")
+    .some((pod) => pod.metadata.uid === again.metadata.uid));
+  const fresh = await eventually(`${id} launch after stop`, async () => (await launch(root)).sandbox?.ready && current());
+
+  // Eviction: the kubelet marks the pod Failed/Evicted (simulated through the status subresource).
+  starts.length = 0;
+  kubectl("-n", namespace, "patch", "pod", sandbox, "--subresource=status", "--type=merge", "-p",
+    JSON.stringify({ status: { phase: "Failed", reason: "Evicted", message: "The node was low on resource: memory." } }));
+  await eventually(`${id} relaunch after eviction`, async () => {
+    const { sandbox: status } = await launch(root);
+    return status?.ready && current().metadata.uid !== fresh.metadata.uid;
+  });
+  assert.deepEqual(starts.filter(({ replaced }) => replaced).map(({ replaced }) => replaced.reason), ["Evicted"]);
+  console.log(`${id}: OOM-killed pod ${dead.metadata.uid} replaced by ${relaunched.metadata.uid}; crash loop held; evicted pod replaced.`);
 }
 
 let relay;

@@ -270,3 +270,28 @@ test("while setup runs the hook starts no pod, and right after setup a pod witho
   assert.deepEqual(calls, ["ensure", "stop", "ensure"]);
   assert.deepEqual(notes, []);
 });
+
+test("a launch that replaced a dead sandbox pod reports the failure", async () => {
+  const restarts: unknown[] = [];
+  const failure = { container: "main", reason: "OOMKilled", exitCode: 137, limit: "6Gi" };
+  await wrapFor({ ...deps, restarted: (workspaceId, value) => restarts.push([workspaceId, value]),
+    ensure: async () => ({ cold: "no warm pod was built for this checkout", replaced: failure }) }, launch);
+  assert.deepEqual(restarts, [[launch.workspaceId, failure]]);
+});
+
+test("a launch refused because the replacement crashed again reports the kept crash", async () => {
+  const kept: unknown[] = [];
+  const failure = { container: "main", reason: "OOMKilled", exitCode: 137, limit: "6Gi" };
+  await assert.rejects(wrapFor({ ...deps, crashKept: (workspaceId, value) => kept.push([workspaceId, value]),
+    ensure: async () => { throw new ControllerError(409, "The sandbox crashed again (OOMKilled in main (limit 6Gi)) 2 min after it was restarted…", { failure }); } }, launch),
+    /crashed again/);
+  assert.deepEqual(kept, [[launch.workspaceId, { ...failure, replaced: false }]]);
+});
+
+test("only a launch the controller served clears a kept crash; one still waiting for setup does not", async () => {
+  const served: string[] = [];
+  await wrapFor({ ...deps, ensured: (id: string) => { served.push(id); }, setup: async () => ({ stateFile: "/s", timeoutSeconds: 600 }) }, launch);
+  assert.equal(served.length, 0);
+  await wrapFor({ ...deps, ensured: (id: string) => { served.push(id); }, ensure: async () => ({ warm: true as const }) }, launch);
+  assert.equal(served.join(), String(launch.workspaceId));
+});

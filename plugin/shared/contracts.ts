@@ -82,6 +82,14 @@ export const workspaceSetupRetry = defineRpc({
   input: z.object({ workspaceId: z.string().min(1).max(200) }),
   output: z.object({ setup: workspaceSetup }),
 });
+// The workspace's last sandbox restart after a pod failure (for 10 minutes), or a crash kept by the crash-loop guard.
+// One call for every badge: the daemon's own record, never a controller request.
+export const sandboxRestarts = defineRpc({
+  name: "sandbox.restarts",
+  input: z.object({}),
+  // kept: the pod crashed again soon after a restart and was kept; launches fail until it is stopped.
+  output: z.object({ restarts: z.record(z.string(), z.object({ reason: z.string(), short: z.string(), at: z.string(), kept: z.boolean() })) }),
+});
 
 // Stops and removes a workspace's sandbox (it is recreated at the next launch).
 export const sandboxStop = defineRpc({

@@ -1,0 +1,128 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { SandboxFailure } from "./controller.js";
+import { continuedKey, continueMessage, createCrashRecovery, describeFailure, type AgentControl } from "./crash-recovery.js";
+
+const oom: SandboxFailure = { container: "main", reason: "OOMKilled", exitCode: 137, limit: "6Gi", podUid: "pod-1" };
+
+function fakeAgent(options: { reloadFailures?: number; activeAfterReload?: boolean; onReload?: () => void } = {}) {
+  const calls: string[] = [];
+  const metadata: Record<string, string> = {};
+  let failures = options.reloadFailures ?? 0;
+  let active: unknown = null;
+  const control: AgentControl = {
+    get activeTurn() { return active; },
+    async refresh() { calls.push("refresh"); },
+    async reload() {
+      calls.push("reload");
+      if (failures-- > 0) throw new Error("hook timed out");
+      options.onReload?.();
+      if (options.activeAfterReload) active = { id: "t" };
+    },
+    async send(text) { calls.push(`send:${text}`); },
+    async setMetadata(patch) { Object.assign(metadata, patch); calls.push(`metadata:${JSON.stringify(patch)}`); },
+  };
+  return { control, calls, metadata };
+}
+const agent = (metadata: Record<string, unknown> = {}, extra = {}) =>
+  ({ id: "a1", workspaceId: "ws", background: false, metadata, ...extra });
+const quick = { confirmDelaysMs: [0], reloadDelaysMs: [0, 1, 1], log: () => {} };
+
+test("a turn ended by a dead sandbox pod reopens the agent once and asks it to continue once", async () => {
+  const logs: string[] = [];
+  const recovery = createCrashRecovery({ ...quick, log: (m) => logs.push(m), lastFailure: async () => ({ ...oom, at: new Date().toISOString() }) });
+  const fake = fakeAgent({ reloadFailures: 1 });
+  recovery.turnStarted("a1");
+  await recovery.turnFailed(agent(), fake.control);
+  assert.deepEqual(fake.calls, [
+    `metadata:${JSON.stringify({ [continuedKey]: "pod-1" })}`, "refresh", "reload", "refresh", "reload", "refresh", `send:${continueMessage(oom)}`,
+  ]);
+  assert.equal(continueMessage(oom),
+    "The sandbox pod restarted (OOMKilled in main (limit 6Gi)). Running processes and Docker containers were lost. Continue where you left off.");
+  assert.ok(logs.some((line) => /could not reopen agent a1 yet: hook timed out/.test(line)));
+  // The same crash again (a second failed turn, or after a daemon restart): nothing more.
+  const again = fakeAgent();
+  await recovery.turnFailed(agent(fake.metadata), again.control);
+  assert.deepEqual(again.calls, []);
+});
+
+test("no message when the user moved on, the agent is busy, the pod did not die, or the agent is a helper", async () => {
+  const failure = async () => ({ ...oom, at: new Date().toISOString() });
+  // The user sent a message while the agent was being reopened.
+  const recovery = createCrashRecovery({ ...quick, lastFailure: failure });
+  const moved = fakeAgent({ onReload: () => recovery.turnStarted("a1") });
+  await recovery.turnFailed(agent(), moved.control);
+  assert.ok(!moved.calls.some((call) => call.startsWith("send:")));
+  // The failed turn still shows as active for a moment: recovery waits for it rather than giving up.
+  let settling = 1;
+  const lagging = fakeAgent();
+  Object.defineProperty(lagging.control, "activeTurn", { get: () => (settling-- > 0 ? { id: "failed" } : null) });
+  await createCrashRecovery({ ...quick, lastFailure: failure }).turnFailed(agent(), lagging.control);
+  assert.ok(lagging.calls.includes("reload") && lagging.calls.some((call) => call.startsWith("send:")), JSON.stringify(lagging.calls));
+  // Something else started a turn on the reopened agent.
+  const busy = fakeAgent({ activeAfterReload: true });
+  await createCrashRecovery({ ...quick, lastFailure: failure }).turnFailed(agent(), busy.control);
+  assert.ok(!busy.calls.some((call) => call.startsWith("send:")));
+  // An ordinary failed turn: the sandbox is fine, or failed long ago.
+  for (const lastFailure of [async () => undefined, async () => ({ ...oom, at: new Date(Date.now() - 3_600_000).toISOString() })]) {
+    const fine = fakeAgent();
+    await createCrashRecovery({ ...quick, lastFailure }).turnFailed(agent(), fine.control);
+    assert.deepEqual(fine.calls, []);
+  }
+  // An idle agent whose turn fails for another reason 10 minutes after the crash is not told about it.
+  const later = fakeAgent();
+  await createCrashRecovery({ ...quick, lastFailure: async () => ({ ...oom, finishedAt: new Date(Date.now() - 600_000).toISOString() }) })
+    .turnFailed(agent(), later.control);
+  assert.deepEqual(later.calls, []);
+  // A turn the user started while the crash was being confirmed is never interrupted.
+  const recovering = createCrashRecovery({ ...quick, lastFailure: async () => { recovering.turnStarted("a1"); return { ...oom, at: new Date().toISOString() }; } });
+  const user = fakeAgent();
+  await recovering.turnFailed(agent(), user.control);
+  assert.ok(!user.calls.includes("reload"), JSON.stringify(user.calls));
+  // Background helpers and agents outside a workspace are left to their parent.
+  const helper = fakeAgent();
+  await createCrashRecovery({ ...quick, lastFailure: failure }).turnFailed(agent({}, { background: true }), helper.control);
+  await createCrashRecovery({ ...quick, lastFailure: failure }).turnFailed(agent({}, { workspaceId: null }), helper.control);
+  assert.deepEqual(helper.calls, []);
+});
+
+test("a pod that shows its failure only a moment after the turn failed is still recognized", async () => {
+  let reads = 0;
+  const recovery = createCrashRecovery({ ...quick, confirmDelaysMs: [0, 1],
+    lastFailure: async () => (++reads > 1 ? { ...oom, at: new Date().toISOString() } : undefined) });
+  const fake = fakeAgent();
+  await recovery.turnFailed(agent(), fake.control);
+  assert.ok(fake.calls.some((call) => call.startsWith("send:")));
+});
+
+test("restarts and kept crashes come from what the daemon saw, in one record for every badge", async () => {
+  let clock = 0;
+  const logs: string[] = [];
+  let controllerFailure: SandboxFailure | undefined;
+  const recovery = createCrashRecovery({ ...quick, lastFailure: async () => controllerFailure, now: () => clock, log: (m) => logs.push(m) });
+  // A launch replaced a dead pod: shown for 10 minutes.
+  recovery.restarted("ws", oom);
+  assert.deepEqual(logs, ["Kubernetes Sandbox: sandbox restarted for workspace ws: OOMKilled in main (limit 6Gi)."]);
+  assert.deepEqual(recovery.recentRestarts(),
+    { ws: { reason: "OOMKilled in main (limit 6Gi)", short: "OOMKilled", at: new Date(0).toISOString(), kept: false } });
+  clock = 11 * 60_000;
+  assert.deepEqual(recovery.recentRestarts(), {});
+  // A launch refused by the crash-loop guard: shown as kept until a launch succeeds, logged once.
+  recovery.crashKept("ws2", { ...oom, at: "2026-12-02T15:00:00.000Z", replaced: false });
+  recovery.crashKept("ws2", { ...oom, at: "2026-12-02T15:00:00.000Z", replaced: false });
+  assert.equal(logs.filter((line) => /crashed again and was kept/.test(line)).length, 1);
+  clock += 60 * 60_000;
+  assert.equal(recovery.recentRestarts().ws2?.kept, true);
+  recovery.launched("ws2");
+  assert.deepEqual(recovery.recentRestarts(), {});
+  // A failed turn whose pod the guard kept: shown, and no reopen or message.
+  controllerFailure = { ...oom, podUid: "pod-9", replaced: false };
+  const fake = fakeAgent();
+  await recovery.turnFailed({ id: "a2", workspaceId: "ws3", background: false, metadata: {} }, fake.control);
+  assert.deepEqual(fake.calls, []);
+  assert.equal(recovery.recentRestarts().ws3?.kept, true);
+  assert.equal(describeFailure({ reason: "Evicted", message: "The node was low on resource: memory." }),
+    "Evicted: The node was low on resource: memory.");
+  assert.equal(describeFailure({ container: "main", reason: "Error", exitCode: 137, limit: "6Gi", likelyOOM: true }),
+    "Killed in main (exit code 137, likely out of memory; limit 6Gi)");
+});

@@ -8,6 +8,7 @@ import { createPolicy, podProfileRevision, requireMcpRelay, sandboxName } from "
 import { readTLS, reloadTLS } from "./tls.mjs";
 import { createMountSelections, MountUpdateError } from "./profile-mounts.mjs";
 import { buildPod, keptEnvironmentFor, label, managedBy, mountedSubmodules, requiredProfileMounts, sameGitAdmin } from "./pod.mjs";
+import { createCrashTracker, describeFailure, podFailure } from "./crash.mjs";
 import { claimOrCold, createReporter, createWarmPool, createWithSlot, strandedClaims } from "./warm-pool.mjs";
 import { slotWorkspace, stuckMessage, stuckTerminatingSeconds } from "./fencing.mjs";
 
@@ -79,9 +80,36 @@ const storage = await sessionStorage(sessionStorageRoot, { uid: sessionControlle
 // this controller's Deployment for a cold start (kubectl get events).
 const report = createReporter({
   log: (line) => console.log(line),
-  event: (pod, reason, message) => kube.createEvent(
-    pod ?? { apiVersion: "apps/v1", kind: "Deployment", metadata: { name: serviceName } }, reason, message, "Normal"),
+  event: (pod, reason, message, type = "Normal") => kube.createEvent(
+    pod ?? { apiVersion: "apps/v1", kind: "Deployment", metadata: { name: serviceName } }, reason, message, type),
 });
+// Workspace pods that died (OOMKilled, evicted, a container that exited), and the crash-loop guard.
+const crashes = createCrashTracker();
+
+// A dead workspace pod: report it once, then delete it so the next launch replaces it, unless it was
+// itself a replacement that died within the crash-loop window. Run inside withSandbox(workspace).
+// Returns the failure and whether it was replaced, or undefined when the pod is alive.
+async function retireDead(pod, workspace) {
+  const failure = podFailure(pod);
+  if (!failure) return undefined;
+  const decision = crashes.died(workspace, pod.metadata.uid, failure);
+  if (decision === "looped") {
+    if (!reportedFailures.has(pod.metadata.uid)) {
+      report.pod(pod, "pod-failed", `${describeFailure(failure)}; crashed again soon after a restart, so it is kept`, "failed");
+      reportedFailures.add(pod.metadata.uid);
+    }
+    return { failure, replaced: false };
+  }
+  // The session-writer finalizer hand-off is the normal one: main is not running, so retirement is quick.
+  try {
+    if (await kube.deletePod(pod) !== null) report.pod(pod, "pod-failed", describeFailure(failure), "failed");
+  } catch (error) {
+    // The name now belongs to a newer pod (UID precondition): this one is already gone.
+    if (!(error instanceof KubernetesError) || error.status !== 409) throw error;
+  }
+  return { failure, replaced: true };
+}
+const reportedFailures = new Set();
 const warmPool = createWarmPool({ kube, owner, selector, owns, storage, effectiveMounts: mounts.effective, report });
 const hasWarmPools = Object.values(config.profiles).some((profile) => profile.warmPoolCount > 0);
 
@@ -115,16 +143,27 @@ async function sweep() {
     names.add(name);
     await withSandbox(name, async () => {
       if (!owns(pod, pod.metadata.labels?.[label.principal])) return;
+      // The list is a snapshot; a launch may have handled this pod since.
+      const fresh = podFailure(pod) ? await kube.getPod(pod.metadata.name) : pod;
+      if (!fresh || fresh.metadata.uid !== pod.metadata.uid || fresh.metadata.deletionTimestamp) return;
+      // A replaced pod is gone; a kept crash-looping pod still idles out.
+      const dead = await retireDead(fresh, name);
+      if (dead?.replaced) return;
       if (!activity.has(name)) touch(name);
       const idle = policy.idleMs(pod.metadata.annotations?.["paseo.dev/profile"]);
       const entry = activity.get(name);
       if (idle && !pod.metadata.deletionTimestamp && !entry.active && Date.now() - entry.last >= idle) {
         if (await kube.deletePod(pod) !== null) report.pod(pod, "idle-timeout", `${Math.round(idle / 60_000)} min`, "deleted");
         activity.delete(name);
+        // A kept crash-looping pod that idled out is gone like a stop: the next launch starts fresh.
+        if (dead) crashes.clear(name);
       }
     });
   }
   for (const name of activity.keys()) if (!names.has(name) && !activity.get(name).active) activity.delete(name);
+  crashes.prune();
+  const uids = new Set(pods.map(({ metadata }) => metadata.uid));
+  for (const uid of reportedFailures) if (!uids.has(uid)) reportedFailures.delete(uid);
 }
 
 function status(pod) {
@@ -302,6 +341,10 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
       if (exec) {
         if (request.httpVersionMajor !== 2) return send(response, 505, { error: "Command streaming requires HTTP/2." });
         const sandbox = status(pod);
+        const failure = podFailure(pod);
+        if (failure) {
+          return send(response, 409, { error: crashes.loopMessage(name, pod.metadata.uid) ?? `Sandbox pod failed: ${describeFailure(failure)}. Launch again to restart it.` });
+        }
         if (!sandbox?.ready || sandbox.deleting) return send(response, 409, { error: "Sandbox is not ready." });
         const expectedProfile = request.headers["x-paseo-sandbox-profile"];
         if (expectedProfile !== undefined && expectedProfile !== sandbox.profile) {
@@ -330,18 +373,37 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
           sessions: { mappings, workspace: name },
         });
       }
-      if (request.method === "GET") return send(response, 200, { sandbox: status(pod) });
+      if (request.method === "GET") {
+        // A dead pod is handled as soon as anyone looks, so the daemon can tell at once why an agent's
+        // turn ended, and the next launch replaces it without waiting for the sweep.
+        if (pod && owns(pod, principal) && (await retireDead(pod, name))?.replaced) pod = await kube.getPod(pod.metadata.name);
+        const lastFailure = crashes.last(name);
+        return send(response, 200, { sandbox: status(pod), ...(lastFailure && { lastFailure }) });
+      }
       if (request.method === "DELETE") {
         if (pod) {
           // Stopping a pod that is already terminating (a second stop, or after the idle sweep) is not a new delete.
           const deleted = await kube.deletePod(pod);
           if (deleted !== null && !pod.metadata.deletionTimestamp) report.pod(pod, "deleted-by-request", undefined, "deleted");
         }
+        // Stopping clears the crash-loop guard: the next launch starts fresh.
+        crashes.clear(name);
         return send(response, 202, { sandbox: null });
       }
-      if (!pod) await storage.requireUnbound(name);
-      // How this request started the sandbox, for the daemon's log: a claimed warm pod or a cold start.
+      // How this request started the sandbox, for the daemon's log: a claimed warm pod or a cold start,
+      // and whether it replaces a pod that died.
       let start;
+      if (pod) {
+        const dead = await retireDead(pod, name);
+        if (dead && !dead.replaced) return send(response, 409, { error: crashes.loopMessage(name), failure: dead.failure });
+        if (dead) {
+          // The old pod is retiring; the daemon keeps launching until its replacement is ready, and
+          // is told about the failure here, once.
+          crashes.told(name);
+          return send(response, 200, { sandbox: { ...status(pod), deleting: true }, start: { replaced: dead.failure } });
+        }
+      }
+      if (!pod) await storage.requireUnbound(name);
       if (!pod && desiredProfile.warmPoolCount > 0) {
         pod = await claimOrCold(warmPool, principal, body.profile, name, { root: body.root, gitDir: body.gitDir, git: body.git, ssh: body.ssh },
           undefined, body.credentialRevision, (summary) => { start = { cold: summary }; });
@@ -373,6 +435,9 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
         await storage.activate(pod.metadata.name, name, sessionMappings(desiredProfile.sessionPersistence));
       }
       touch(name);
+      // The first launch served by a new pod after a failure says what it replaced.
+      const replaced = !pod.metadata.deletionTimestamp && crashes.replaced(name);
+      if (replaced) start = { ...start, replaced };
       return send(response, 200, { sandbox: status(pod), ...(start && { start }) });
     });
   } catch (error) {

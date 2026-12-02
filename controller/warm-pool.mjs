@@ -51,7 +51,7 @@ export async function claimOrCold(pool, principal, profileName, workspace, paths
 // Kubernetes Event, with only what the pod's labels and annotations already show.
 export const discardReasons = [
   "reservation-gone", "inventory-expired", "inventory-invalid", "no-inventory-after-restart", "pod-not-live",
-  "checkout-mismatch", "revision-mismatch", "idle-timeout", "stranded-claim", "deleted-by-request",
+  "checkout-mismatch", "revision-mismatch", "idle-timeout", "stranded-claim", "deleted-by-request", "pod-failed",
 ];
 const reasonText = {
   "reservation-gone": "its checkout is no longer reserved on the Paseo daemon",
@@ -64,6 +64,7 @@ const reasonText = {
   "idle-timeout": "it was idle for the profile's idle time",
   "stranded-claim": "its claim landed after the workspace's own pod had started",
   "deleted-by-request": "Paseo asked to stop it",
+  "pod-failed": "the pod failed",
 };
 export function describeDiscard({ reason, detail }) {
   return `${reasonText[reason] ?? reason}${detail ? ` (${detail})` : ""}`;
@@ -73,7 +74,8 @@ export function describeDiscard({ reason, detail }) {
 export function discardRecord(pod, reason, detail, action = "discarded") {
   const { labels = {}, name } = pod.metadata;
   return {
-    msg: action === "discarded" ? "warm pod discarded" : action === "skipped" ? "warm pod skipped" : "sandbox deleted",
+    msg: action === "discarded" ? "warm pod discarded" : action === "skipped" ? "warm pod skipped"
+      : action === "failed" ? "sandbox failed" : "sandbox deleted",
     action, pod: name, profile: labels[label.pool] ?? pod.metadata.annotations?.["paseo.dev/profile"],
     principal: labels[label.principal], reservation: labels[label.reservation], reason, ...(detail && { detail }),
   };
@@ -86,6 +88,12 @@ export function createReporter({ log = console.log, event = async () => {} } = {
       log(JSON.stringify(discardRecord(pod, reason, detail, action)));
       // A launch's skipped candidates are only logged; its cold start is recorded once, on the controller.
       if (action === "skipped") return;
+      // A failed sandbox is a Warning; the replacement, if any, follows as a normal delete and launch.
+      if (action === "failed") {
+        event(pod, "SandboxFailed", `Failed: ${detail}. Reason: ${reason}.`, "Warning")
+          .catch((error) => log(JSON.stringify({ msg: "could not record event", error: error.message })));
+        return;
+      }
       event(pod, action === "discarded" ? "WarmPodDiscarded" : "SandboxDeleted",
         `Deleted: ${describeDiscard({ reason, detail })}. Reason: ${reason}.`).catch((error) => log(JSON.stringify({ msg: "could not record event", error: error.message })));
     },

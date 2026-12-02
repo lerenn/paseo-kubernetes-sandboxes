@@ -1,6 +1,6 @@
 import { discoverSshFiles } from "./ssh-files.js";
 import { isConfigured, profileRequiredMessage, workspaceRoute, type Configuration } from "../shared/settings.js";
-import { ensureSandbox, getSandbox, profiles, stopSandbox, type SandboxStart } from "./controller.js";
+import { ensureSandbox, getSandbox, keptFailure, profiles, stopSandbox, type SandboxFailure, type SandboxStart } from "./controller.js";
 import { credentialRevision } from "./provider-files.js";
 import { syncCredentialMirror } from "./credential-mirror.js";
 import { resolveRepo, type RepoInfo } from "./repo.js";
@@ -26,6 +26,12 @@ export type HookDeps = {
   // Right after setup, before anything ran in the worktree: replace a pod (such as a claimed warm pod)
   // that doesn't mount the submodules setup created.
   replaceStale?: boolean;
+  // A launch replaced a dead sandbox pod.
+  restarted?: (workspaceId: string, failure: SandboxFailure) => void;
+  // A launch was refused because the replacement pod crashed too and was kept.
+  crashKept?: (workspaceId: string, failure: SandboxFailure) => void;
+  // The controller started (or confirmed) the sandbox for this launch.
+  ensured?: (workspaceId: string) => void;
 };
 
 export type LaunchInput = {
@@ -112,7 +118,8 @@ export async function wrapFor(deps: HookDeps, input: LaunchInput): Promise<Wrap 
         { timeoutMs: deadline - Date.now(), ...(revision ? { credentialRevision: revision } : {}) },
       );
       const logCold = (start: Awaited<ReturnType<typeof ensure>>) => {
-        if (start && "cold" in start) {
+        if (start?.replaced) deps.restarted?.(input.workspaceId!, start.replaced);
+        if (start?.cold !== undefined) {
           (deps.log ?? console.error)(`Kubernetes Sandbox: workspace ${input.workspaceId} (${workspace.profile}) started cold: ${start.cold}.`);
         }
         return start;
@@ -123,6 +130,7 @@ export async function wrapFor(deps: HookDeps, input: LaunchInput): Promise<Wrap 
         return mounted && repo.git.layout === "linked" ? (repo.git.submodules ?? []).filter(({ module }) => !mounted.includes(module)) : [];
       };
       let missing = missingFrom(logCold(await ensure()));
+      deps.ensured?.(input.workspaceId);
       if (missing.length && deps.replaceStale) {
         await (deps.stop ?? stopSandbox)(connection, input.workspaceId);
         missing = missingFrom(logCold(await ensure()));
@@ -134,6 +142,8 @@ export async function wrapFor(deps: HookDeps, input: LaunchInput): Promise<Wrap 
       }
     }
   } catch (e) {
+    const kept = keptFailure(e);
+    if (kept && input.workspaceId) deps.crashKept?.(input.workspaceId, kept);
     // Fail the launch: running unwrapped would silently leave the sandbox.
     throw new Error(`Kubernetes Sandbox could not start the sandbox: ${e instanceof Error ? e.message : "unknown error"}`);
   }

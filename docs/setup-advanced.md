@@ -766,3 +766,17 @@ grep 'Kubernetes Sandbox' "${PASEO_HOME:-$HOME/.paseo}/daemon.log" | grep -E 'st
 ```
 
 Records carry the pod name, profile, principal, reservation id and reason only. The revision components are short digests stored as pod annotations (`paseo.dev/rev-profile`, `paseo.dev/rev-credentials`, `paseo.dev/rev-mounts` and `paseo.dev/rev-shape`), never the settings or credentials themselves.
+
+### When a sandbox pod dies
+<a name="crash-recovery"></a>
+
+Sandbox pods run with `restartPolicy: Never`, so a pod whose main container is OOM-killed, whose Docker or MCP relay sidecar exits, or which the node evicts never serves its workspace again. The controller detects such a pod as soon as the daemon asks about it (a launch, or a status check after an agent's turn failed), or otherwise in its sweep, within a minute. It records why, as a `"sandbox failed"` JSON line and a Warning `SandboxFailed` Event on the pod, for example `OOMKilled in main (limit 6Gi)`. Some container runtimes miss the kernel's OOM kill and report an `Error` with exit code 137 instead; for a container with a memory limit the controller then says `Killed in main (exit code 137, likely out of memory; limit 6Gi)`. Then it deletes the pod through the normal path, so the session state is handed over as on a stop. The next launch starts a replacement, warm if a matching warm pod exists, and reports what it replaced. The daemon log says `sandbox restarted for workspace <id>: OOMKilled in main (limit 6Gi)`, and the workspace badge shows `restarted (OOMKilled)` for 10 minutes. The badges read the daemon's own record of what its launches and agents saw, in one call for all of them, every minute while something restarted and backing off to every 5 minutes otherwise, so a restart can take up to 5 minutes to appear. They never poll the controllers.
+
+An agent whose turn was cut short by the crash is reopened on the replacement and told once: "The sandbox pod restarted (OOMKilled in main (limit 6Gi)). Running processes and Docker containers were lost. Continue where you left off." The plugin sends it at most once per crash, only to an agent whose turn failed within 2 minutes of the pod stopping (an idle agent whose later turn fails for another reason is not told), never to background helpers, and only if no turn has started since the failure, for example from a message you sent. It never reopens an agent while it has a turn running, so it does not interrupt yours. A message you send at the same moment as the plugin's final check can still race with it.
+
+**Crash loop.** If a replacement dies again within 10 minutes of starting, the controller keeps it for inspection and does not replace it again. Launches then fail with `The sandbox crashed again (…) N min after it was restarted…`, and the badge shows `crashed (OOMKilled)` until a launch succeeds or the sandbox is stopped. The kept pod is still removed by the profile's idle timeout, which ends the guard like a stop: the next launch starts a fresh pod. Each crash still produces its log line and Event. Raise the profile's limits if needed (`container.resources`, `docker.resources`), then stop the sandbox in Paseo, which clears the guard, and launch again. The guard is kept in the controller's memory: after a controller restart, one more replacement is allowed.
+
+```sh
+kubectl -n <namespace> get events --field-selector reason=SandboxFailed
+kubectl -n <namespace> logs deploy/<controller> | grep '"sandbox failed"'
+```
