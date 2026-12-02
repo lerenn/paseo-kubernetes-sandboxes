@@ -10,7 +10,7 @@ const fixture = () => ({
     standard: {
       image: "fixture",
       worktree: { claimName: "data", basePath: "/worktrees", subPath: "trees", pathDepth: 1 },
-      sharedHome: { claimName: "home", mounts: [{ subPath: ".codex/auth.json", mountPath: "/home/paseo/.codex/auth.json", access: "ro" }] },
+      sharedHome: { claimName: "home", mounts: [{ subPath: ".paseo-sandbox/credentials/.codex/auth.json", mountPath: "/home/paseo/.codex/auth.json", access: "ro" }] },
       podSpec: { volumes: [{ name: "session-state", persistentVolumeClaim: { claimName: "session-state" } }] },
       container: { volumeMounts: [{ name: "session-state", mountPath: "/home/paseo/.paseo" }] },
       optionalMounts: { sample },

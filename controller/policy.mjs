@@ -29,6 +29,12 @@ const relativePath = (value) => typeof value === "string" && value.length <= 409
 export const pathsOverlap = (a, b) => a === b || a.startsWith(b + "/") || b.startsWith(a + "/");
 const home = "/home/paseo";
 const harnessRoots = [".claude", ".codex"];
+// Provider files that hold refresh tokens, and the plugin's redacted mirror of every provider file.
+// Mirrors plugin/server/provider-files.ts and the chart's sharedHome.providers preset.
+const credentialFiles = [".claude/.credentials.json", ".codex/auth.json"];
+const credentialMirror = ".paseo-sandbox";
+const mirroredFiles = [".claude/.credentials.json", ".claude/settings.json", ".codex/auth.json", ".codex/config.toml"]
+  .map((file) => `${credentialMirror}/credentials/${file}`);
 export const sharedHomeVolume = "shared-home";
 
 export function validateVolume(volume) {
@@ -71,6 +77,14 @@ function validateSharedHome(profile) {
         pathsOverlap(mount.subPath, ".paseo") || pathsOverlap(mount.mountPath, home + "/.paseo") ||
         harnessRoots.some((path) => mount.subPath === path || mount.mountPath === home + "/" + path)) {
       throw new Error("Shared home mounts require safe relative subPaths, destinations below /home/paseo outside .paseo, and explicit ro or rw access.");
+    }
+    // Sandboxes get provider credentials only through the plugin's redacted mirror, read-only.
+    // The daemon's own credential files still hold refresh tokens, and a writable mirror could be
+    // redirected through a symlinked directory.
+    if (credentialFiles.some((file) => pathsOverlap(mount.subPath, file)) ||
+        (pathsOverlap(mount.subPath, credentialMirror) &&
+          !(mount.access === "ro" && mirroredFiles.includes(mount.subPath)))) {
+      throw new Error("Shared home mounts may not include the daemon's own credential files. Mount provider credentials through sharedHome.providers, which uses the read-only credential mirror.");
     }
     if (targets.some((path) => pathsOverlap(path, mount.mountPath))) {
       throw new Error("Shared home mount destinations must be disjoint.");

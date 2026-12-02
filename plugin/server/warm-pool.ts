@@ -43,6 +43,7 @@ export function createWarmPlanner(options: {
   publish?: (connection: NamedConnection, body: unknown) => Promise<unknown>;
   syncCredentials?: () => Promise<unknown>;
   credentialRevision?: typeof credentialRevision;
+  credentialIntervalMs?: number;
   intervalMs?: number;
 }) {
   const { store, stateDirectory } = options;
@@ -188,6 +189,7 @@ export function createWarmPlanner(options: {
   }
 
   let due = Infinity;
+  let credentialTimer: ReturnType<typeof setInterval> | undefined;
   function schedule(delay = options.intervalMs ?? 5_000) {
     if (stopped) return;
     // Never postpone an earlier pass, such as one requested by a draft.
@@ -208,6 +210,11 @@ export function createWarmPlanner(options: {
       await store.load();
       await loadTargets();
       schedule(0);
+      // Keep the credential mirror current for every sandbox, with or without warm pools.
+      const sync = () => void (options.syncCredentials ?? syncCredentialMirror)().catch(() => undefined);
+      sync();
+      credentialTimer = setInterval(sync, options.credentialIntervalMs ?? 5_000);
+      credentialTimer.unref?.();
     },
     // New workspace draft: project, base branch and the selected Execution.
     draft: (projectId: string, repo: string, ref: string, execution: Execution) => use(projectId, repo, ref, execution, true),
@@ -225,6 +232,7 @@ export function createWarmPlanner(options: {
     stop() {
       stopped = true;
       clearTimeout(timer);
+      clearInterval(credentialTimer);
     },
   };
 }

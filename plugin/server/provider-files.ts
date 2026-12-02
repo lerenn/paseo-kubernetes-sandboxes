@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { lstat, realpath, stat } from "node:fs/promises";
+import { realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, posix } from "node:path";
 import { z } from "zod";
@@ -11,12 +11,12 @@ export const providerFiles = Object.freeze([
   ".codex/auth.json", ".codex/config.toml",
 ]);
 
-async function isRegularFile(path: string) {
+// The real path of a regular file, following symlinks such as those a dotfile manager creates.
+async function regularFile(path: string) {
   try {
-    const entry = await lstat(path);
-    return entry.isFile();
+    return (await stat(path)).isFile() ? await realpath(path) : undefined;
   } catch {
-    return false;
+    return undefined;
   }
 }
 
@@ -31,8 +31,8 @@ export async function trackedProviderFiles(connectionId: string, profile: string
   let root: string;
   try { root = await realpath(home); } catch { root = home; }
   for (const file of providerFiles) {
-    const path = join(root, file);
-    if (await isRegularFile(path)) defaults.push(path);
+    const path = await regularFile(join(root, file));
+    if (path) defaults.push(path);
   }
   return [...new Set([...defaults, ...extra, ...(gitByConnection[connectionId]?.[profile] ?? [])])].sort();
 }

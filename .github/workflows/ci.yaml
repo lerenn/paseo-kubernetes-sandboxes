@@ -112,7 +112,7 @@ jobs:
             helm template "$profile" charts/paseo-sandboxes -n "$profile" -f "$RUNNER_TEMP/$profile-values.yaml" \
               --set "controller.profile.worktree.pathDepth=1" \
               --set "controller.profile.warmPoolCount=1" \
-              --set-json "controller.profile.sharedHome={\"claimName\":\"paseo-home\",\"mounts\":[{\"subPath\":\".codex/auth.json\",\"mountPath\":\"/home/paseo/.codex/auth.json\",\"access\":\"ro\"}]}" \
+              --set-json "controller.profile.sharedHome={\"claimName\":\"paseo-home\",\"mounts\":[{\"subPath\":\".paseo-sandbox/credentials/.codex/auth.json\",\"mountPath\":\"/home/paseo/.codex/auth.json\",\"access\":\"ro\"}]}" \
               > "$RUNNER_TEMP/$profile-home.yaml"
             yq -r 'select(.kind == "ConfigMap") | .data."config.json"' "$RUNNER_TEMP/$profile-home.yaml" |
               node --input-type=module -e '

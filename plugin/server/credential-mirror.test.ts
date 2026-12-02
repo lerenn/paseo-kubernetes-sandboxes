@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -84,4 +84,41 @@ test("every redaction keeps the file loadable and removes or empties the refresh
   assert.equal(codexOut.tokens.access_token, "at");
   assert.equal(mirrorContent(".codex/auth.json", Buffer.from("[]"), log), undefined);
   assert.equal(mirrorContent(".codex/config.toml", Buffer.from("model = 'x'"), log)?.toString(), "model = 'x'");
+});
+
+test("refresh tokens are removed at every depth, including Claude's MCP server logins", () => {
+  const log = () => {};
+  const source = { claudeAiOauth: { accessToken: "a", refreshToken: "r1" },
+    mcpOAuth: { "server|1": { accessToken: "m", refreshToken: "r2", clientId: "c" } }, other: [{ refresh_token: "r3" }] };
+  const out = JSON.parse(mirrorContent(".claude/.credentials.json", Buffer.from(JSON.stringify(source)), log)!.toString());
+  assert.deepEqual(out, { claudeAiOauth: { accessToken: "a" }, mcpOAuth: { "server|1": { accessToken: "m", clientId: "c" } }, other: [{}] });
+  const codexOut = JSON.parse(mirrorContent(".codex/auth.json",
+    Buffer.from(JSON.stringify({ tokens: { refresh_token: "r", access_token: "a" }, last_refresh: "t" })), log)!.toString());
+  assert.deepEqual(codexOut, { tokens: { refresh_token: "", access_token: "a" }, last_refresh: "t" });
+});
+
+test("the mirror refuses a symlinked directory, follows a symlinked source and logs out a removed one", async (t) => {
+  const root = await home(t);
+  // A dotfile manager's symlink is followed to the daemon's real file.
+  await writeFile(join(root, "real-credentials.json"), claude("linked"));
+  await symlink(join(root, "real-credentials.json"), join(root, ".claude/.credentials.json"));
+  await writeFile(join(root, ".codex/auth.json"), codex);
+  // A symlinked mirror directory would redirect the write elsewhere.
+  const outside = join(root, "outside");
+  await mkdir(outside);
+  await mkdir(join(root, mirrorRoot), { recursive: true });
+  await symlink(outside, join(root, mirrorRoot, ".codex"));
+  const logs: string[] = [];
+  const results = await syncCredentialMirror(root, (message) => logs.push(message));
+  assert.deepEqual(results.map(({ file, state }) => [file, state]), [
+    [".claude/.credentials.json", "written"], [".claude/settings.json", "absent"],
+    [".codex/auth.json", "refused"], [".codex/config.toml", "absent"],
+  ]);
+  assert.equal(JSON.parse(await readFile(join(root, mirrorRoot, ".claude/.credentials.json"), "utf8")).claudeAiOauth.accessToken, "linked");
+  assert.deepEqual(await readdir(outside), []);
+  assert.match(logs.join("\n"), /must be a directory owned by the daemon user/);
+  // The daemon logged out: sandboxes see a logged-out file, not the last access token.
+  await rm(join(root, ".claude/.credentials.json"));
+  await syncCredentialMirror(root, (message) => logs.push(message));
+  assert.equal(await readFile(join(root, mirrorRoot, ".claude/.credentials.json"), "utf8"), "{}");
 });

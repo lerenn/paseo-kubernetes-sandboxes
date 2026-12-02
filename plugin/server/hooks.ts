@@ -62,7 +62,11 @@ export async function wrapFor(deps: HookDeps, input: LaunchInput): Promise<Wrap 
       }
     }
     // Sandboxes mount the credential mirror; bring it up to date before any pod starts or command runs.
-    await (deps.syncCredentials ?? syncCredentialMirror)().catch(() => undefined);
+    // A hung home volume must not use up Paseo's hook deadline, so wait at most a few seconds.
+    await Promise.race([
+      (deps.syncCredentials ?? syncCredentialMirror)().catch(() => undefined),
+      new Promise((resolve) => setTimeout(resolve, Math.min(5_000, Math.max(0, (deadline - Date.now()) / 4))).unref?.()),
+    ]);
     if (input.reuseOnly) {
       const sandbox = await (deps.status ?? getSandbox)(connection, input.workspaceId);
       if (!sandbox?.ready || sandbox.deleting || sandbox.profile !== workspace.profile) return undefined;

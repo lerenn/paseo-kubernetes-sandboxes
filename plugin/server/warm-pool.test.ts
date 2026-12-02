@@ -148,3 +148,22 @@ test("a Local draft prepares one unbound checkout and is preferred for claims", 
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("the planner keeps the credential mirror current even without warm pools", async () => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), "planner-sync-"));
+  let syncs = 0;
+  const planner = createWarmPlanner({
+    syncCredentials: async () => { syncs++; },
+    credentialRevision: async () => "0".repeat(64),
+    configuration: async () => ({ connections: [] }) as unknown as Configuration,
+    store: fakeStore().store, stateDirectory: join(root, "state"), intervalMs: 3_600_000, credentialIntervalMs: 10,
+  });
+  try {
+    await planner.start();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.ok(syncs >= 3, `synced ${syncs} times`);
+  } finally {
+    planner.stop();
+    await rm(root, { recursive: true, force: true });
+  }
+});
