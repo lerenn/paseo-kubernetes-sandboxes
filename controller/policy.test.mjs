@@ -52,8 +52,8 @@ test("Docker visibility requires an explicit enabled profile and principal allow
       trusted: { gatewayIdentity: "gateway.internal.test", profiles: ["docker"] },
     },
   });
-  assert.deepEqual(scoped.profilesFor("normal"), [{ id: "standard", label: "Standard", privileged: false, resources: [unsetResources("main", "main")] }]);
-  assert.deepEqual(scoped.profilesFor("trusted"), [{ id: "docker", label: "Docker (privileged)", privileged: true, resources: [
+  assert.deepEqual(scoped.profilesFor("normal"), [{ id: "standard", label: "Pod", privileged: false, resources: [unsetResources("main", "main")] }]);
+  assert.deepEqual(scoped.profilesFor("trusted"), [{ id: "docker", label: "Pod (+ Docker) (privileged)", privileged: true, resources: [
     { ...unsetResources("main", "main"), requests: { cpu: "1", memory: "256Mi" }, limits: { memory: "1Gi" } },
     { ...unsetResources("sidecar", "cache"), limits: { "ephemeral-storage": "3Gi" } },
     { ...unsetResources("sidecar", "docker"), requests: { cpu: "250m" } },

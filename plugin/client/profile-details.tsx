@@ -26,6 +26,8 @@ const isDefault = (row: Row, config: Configuration) => {
     current.profile === row.profile.id && current.privileged === row.profile.privileged);
 };
 
+// The controller may append "(privileged)" to a label; this page shows a Privileged tag instead.
+const displayLabel = ({ label, privileged }: SandboxProfile) => privileged ? label.replace(/\s*\(privileged\)$/i, "") : label;
 const containerName = ({ kind, name }: { kind: string; name: string }) =>
   kind === "main" ? "Main" : kind === "init" ? `Init (${name})`
     : name === "docker" ? "Docker sidecar" : name === "mcp-relay" ? "MCP relay" : `Sidecar (${name})`;
@@ -59,7 +61,7 @@ export function ProfilePage({ theme, rows, config, revision, disabled, onSetDefa
           <SettingsSelect label="Profile" value={keyOf(selected)} disabled={disabled}
             options={rows.map((row) => ({
               value: keyOf(row),
-              label: `${row.profile.label} · via Gateway (${row.connection.name})${row.profile.privileged ? " · Privileged" : ""}${isDefault(row, config) ? " · Default" : ""}`,
+              label: `${displayLabel(row.profile)} · via Gateway (${row.connection.name})${row.profile.privileged ? " · Privileged" : ""}${isDefault(row, config) ? " · Default" : ""}`,
             }))}
             onValueChange={(value) => { setSelection(value); remember(value); }} />
         </View>
@@ -74,7 +76,7 @@ export function ProfilePage({ theme, rows, config, revision, disabled, onSetDefa
         <Text role="heading" style={heading}>Overview</Text>
         <View style={styles.overview}>
           <View style={styles.titleRow}>
-            <Text style={[strong, { fontSize: 16, fontWeight: "600" }]}>{profile.label}</Text>
+            <Text style={[strong, { fontSize: 16, fontWeight: "600" }]}>{displayLabel(profile)}</Text>
             <Text style={text}>{profile.id}</Text>
             {profile.privileged && <Badge theme={theme} label="Privileged" tone="warning" alignSelf="center" />}
           </View>
@@ -92,7 +94,7 @@ export function ProfilePage({ theme, rows, config, revision, disabled, onSetDefa
 
       <View style={styles.section}>
         <Text role="heading" style={heading}>Resources</Text>
-        <View role="table" accessibilityLabel={`${profile.label} resources`} style={[styles.table, border]}>
+        <View role="table" accessibilityLabel={`${displayLabel(profile)} resources`} style={[styles.table, border]}>
           <View role="row" style={[styles.row, { backgroundColor: theme.colors.surface2 }]}>
             {["Container", "CPU", "RAM", "Ephemeral storage"].map((label, index) => (
               <Text key={label} role="columnheader" style={[text, styles.header, index ? styles.resource : styles.container]}>

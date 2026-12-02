@@ -115,7 +115,7 @@ controllers:
       # nfsSyncExport: true
     profile:
       id: docker
-      label: Docker
+      label: "Pod (+ Docker)"
       description: A workspace pod with its own Docker daemon
       # admission:
       #   enabled: true

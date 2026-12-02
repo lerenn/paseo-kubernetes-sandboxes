@@ -17,7 +17,7 @@ test("one profile at a time: selector, default, overview, resources and its moun
   const rows = [
     { connection, profile: { id: "standard", label: "Pod", privileged: false, description: "Default sandbox",
       resources: [{ kind: "main" as const, name: "main", requests: { cpu: "250m" }, limits: { cpu: "2", memory: "2Gi" } }] } },
-    { connection, profile: { id: "docker", label: "Docker", privileged: true,
+    { connection, profile: { id: "docker", label: "Pod (+ Docker) (privileged)", privileged: true,
       resources: [{ kind: "main" as const, name: "main", requests: {}, limits: {} },
         { kind: "sidecar" as const, name: "docker", requests: { memory: "512Mi" }, limits: {} },
         { kind: "sidecar" as const, name: "mcp-relay", requests: {}, limits: {} }] } },
@@ -46,8 +46,9 @@ test("one profile at a time: selector, default, overview, resources and its moun
   // Defaults to the default profile; options name the Gateway, privilege and default.
   const select = view.root.findByType("select" as ElementType);
   assert.deepEqual(select.props.options.map(({ label }: { label: string }) => label),
-    ["Pod · via Gateway (Lab)", "Docker · via Gateway (Lab) · Privileged · Default"]);
-  assert.match(display(), /"Docker"/);
+    ["Pod · via Gateway (Lab)", "Pod (+ Docker) · via Gateway (Lab) · Privileged · Default"]);
+  assert.match(display(), /"Pod \(\+ Docker\)"/);
+  assert.doesNotMatch(display(), /\(privileged\)/);
   assert.match(display(), /privileged Docker daemon/);
   assert.match(display(), /"Docker sidecar".*"512Mi \/ —"/);
   assert.match(display(), /"MCP relay"/);

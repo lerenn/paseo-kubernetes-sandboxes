@@ -205,7 +205,7 @@ function containerResources(kind, name, resources) {
 
 function profileInfo(id, profile) {
   const privileged = Boolean(profile.docker?.enabled);
-  const label = profile.label?.trim() ?? (id === "standard" ? "Standard" : privileged ? "Docker" : id);
+  const label = profile.label?.trim() ?? (id === "standard" ? "Pod" : privileged ? "Pod (+ Docker)" : id);
   return {
     id,
     label: privileged && profile.appendPrivilegedSuffix !== false ? `${label} (privileged)` : label,

@@ -30,6 +30,6 @@ export function useSelectedExecution(hostId: string, selected: Selection | undef
   const profile = data?.connectionId === selected.connectionId
     ? data.profiles.find(({ id }) => id === selected.profile)
     : undefined;
-  const label = profile?.label ?? (selected.profile === "docker" ? "Docker" : selected.profile);
+  const label = profile?.label ?? (selected.profile === "docker" ? "Pod (+ Docker)" : selected.profile === "standard" ? "Pod" : selected.profile);
   return { value: { id: `profile:${selected.profile}`, label }, discover, data };
 }

@@ -86,8 +86,12 @@ export default function contribute(server: PluginServerContext) {
   let routingOperations = 0;
   async function launch(input: LaunchInput, paseo: PaseoApi, { gate = true } = {}) {
     // A workspace adopted from a reserved checkout may still be moving to its base commit.
-    // Nothing starts in it, sandboxed or local, until that is done.
-    if (gate) await reservations.awaitReady(input.cwd, 20_000);
+    // Nothing starts in it, sandboxed or local, until that is done. Teardown and history only
+    // read or remove the workspace, so they are not held back (a failed workspace can be archived).
+    // The gate and the sandbox start share Paseo's 30-second hook budget.
+    const started = Date.now();
+    if (gate && !input.reuseOnly && !input.allowUnassigned) await reservations.awaitReady(input.cwd, 10_000);
+    const startTimeoutMs = Math.max(1_000, 25_000 - (Date.now() - started));
     if (!input.workspaceId) return undefined;
     routingOperations++;
     try {
@@ -97,12 +101,12 @@ export default function contribute(server: PluginServerContext) {
       const config = await configuration();
       const id = input.workspaceId;
       if (config.workspaces.some((workspace) => workspace.id === id) || config.localWorkspaces.includes(id)) {
-        return await wrapFor({ configuration: async () => config }, input);
+        return await wrapFor({ configuration: async () => config, startTimeoutMs }, input);
       }
       const workspace = await paseo.workspaces.ref(id).refresh();
       if (!workspace) throw new Error("Kubernetes Sandbox could not read the workspace execution route.");
       const effective = withWorkspaceExecution(config, [workspace]);
-      return await wrapFor({ configuration: async () => effective }, input);
+      return await wrapFor({ configuration: async () => effective, startTimeoutMs }, input);
     } finally {
       routingOperations--;
     }

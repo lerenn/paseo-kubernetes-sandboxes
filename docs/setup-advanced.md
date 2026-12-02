@@ -153,7 +153,7 @@ The controller limits these mounts to the main workspace container. The managed 
 
 ### Optional Docker profile for trusted workspaces
 
-Define a separate profile with `docker.enabled: true` and a Docker-in-Docker image in `docker.image`. The main image needs the Docker CLI. The chart example includes the optional settings. Include the Docker profile in only the principal allowlists that need it. Paseo displays **Docker (privileged)** and requires a user to select it.
+Define a separate profile with `docker.enabled: true` and a Docker-in-Docker image in `docker.image`. The main image needs the Docker CLI. The chart example includes the optional settings. Include the Docker profile in only the principal allowlists that need it. Paseo displays it as **Pod (+ Docker)**, marked privileged, and requires a user to select it. Its ID stays `docker`.
 
 The sidecar runs privileged and shares the workspace's exact worktree mount path and PVC subdirectory, so Docker bind mounts reference the same files. It listens on a Unix socket shared with the main container. The controller sets `DOCKER_HOST` and keeps daemon-host Docker settings from overriding it. Set `docker.socketGroup` and the main container's supplemental groups for non-root access. Docker and containerd data live on a separate disk-backed `emptyDir`. Use `docker.sizeLimit` to bound that storage and `docker.resources` to set resource requests and limits.
 
@@ -297,7 +297,7 @@ controllers:
     image: ghcr.io/your-org/paseo-sandbox-with-docker-cli:stable
     profile:
       id: docker
-      label: Docker
+      label: "Pod (+ Docker)"
       description: A workspace pod with its own Docker daemon
       docker: {enabled: true, image: docker:28.5.2-dind, socketGroup: 1000}
       podSpec: {securityContext: {supplementalGroups: [1000]}}

@@ -529,3 +529,55 @@ test("parallel claim: a changed paseo.json keeps the synchronous update", async 
     await f.cleanup();
   }
 });
+
+test("parallel claim: a transient lock is retried, a manual fix clears a failure, and symlinked paths are gated", async () => {
+  const f = await fixture();
+  try {
+    const store = createReservationStore(f.base, { updateDelayMs: 100 });
+    const reserved = (await store.prepare("project", f.repo, "main", null))!;
+    const moved = await commitOnMain(f, "second");
+    await store.claim(f.request("feature"));
+    // Paseo's own Git holds the index lock briefly.
+    const lock = join(f.repo, ".git", "worktrees", reserved.id, "index.lock");
+    await writeFile(lock, "");
+    setTimeout(() => void rm(lock, { force: true }), 400);
+    const alias = join(f.root, "alias");
+    await symlink(reserved.path, alias);
+    await store.awaitReady(join(alias, "sub"), 8_000);
+    assert.equal(f.git("-C", reserved.path, "rev-parse", "HEAD"), moved);
+
+    // A permanent failure (an edit through Paseo), then fixed by hand as the message says.
+    const second = createReservationStore(join(f.root, "other-worktrees"), { updateDelayMs: 300 });
+    const other = (await second.prepare("project", f.repo, "main", null))!;
+    const third = await commitOnMain(f, "third");
+    await second.claim(f.request("other-feature"));
+    await writeFile(join(other.path, "file"), "edited");
+    await assert.rejects(second.awaitReady(other.path, 8_000), /git reset --keep/);
+    f.git("-C", other.path, "checkout", "--", "file");
+    f.git("-C", other.path, "reset", "--keep", "--quiet", third);
+    await second.awaitReady(other.path, 2_000);
+    assert.equal(second.pendingFor(other.path), false);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("parallel claim: a crash right after the branch was created still gates and finishes the move", async () => {
+  const f = await fixture();
+  try {
+    const first = createReservationStore(f.base, { updateDelayMs: 60_000 });
+    const reserved = (await first.prepare("project", f.repo, "main", null))!;
+    const moved = await commitOnMain(f, "second");
+    await first.claim(f.request("feature"));
+    // As if the daemon died between `git switch -c` and saving the claimed phase.
+    const record = join(f.base, ".sandbox-reservations", `${reserved.id}.json`);
+    const saved = JSON.parse(await readFile(record, "utf8"));
+    await writeFile(record, JSON.stringify({ ...saved, phase: "claiming", claimedAt: undefined }));
+    const second = createReservationStore(f.base);
+    void second.load();
+    await second.awaitReady(reserved.path, 5_000);
+    assert.equal(f.git("-C", reserved.path, "rev-parse", "HEAD"), moved);
+  } finally {
+    await f.cleanup();
+  }
+});
