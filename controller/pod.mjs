@@ -381,7 +381,9 @@ export function requiredProfileMounts(profile) {
   }
   // Use the pod builder for fixed volumes, omitting workspace-dependent mounts.
   const fixedProfile = { ...profile, docker: undefined };
-  const { spec } = buildPod("inventory", "inventory", "inventory", fixedProfile, { root: "/", git: { layout: "none" } },
+  // SSH files are discovered per launch (controller/ssh.mjs); show them with a key-name placeholder.
+  const { spec } = buildPod("inventory", "inventory", "inventory", fixedProfile,
+    { root: "/", git: { layout: "none" }, ...(profile.ssh && { ssh: ["config", "id_KEY", "id_KEY.pub", "known_hosts"] }) },
     { name: "inventory" }, []);
   if (profile.docker?.enabled) {
     const { socket, name, stateMounts } = dockerShape;
@@ -434,6 +436,11 @@ export function requiredProfileMounts(profile) {
       other.sandbox === row.sandbox && other.access === row.access && other.source === row.source);
     if (same) same.container = `${same.container}, ${row.container}`;
     else merged.push({ ...row });
+  }
+  for (const row of merged) {
+    for (const key of ["name", "label", "source", "destination", "sandbox"]) {
+      if (typeof row[key] === "string") row[key] = row[key].replaceAll("id_KEY", "id_*");
+    }
   }
   return merged;
 }

@@ -84,3 +84,13 @@ test("the generated Git config keeps the image's own and rewrites only the confi
     "[core]", "\tsshCommand = ssh -o StrictHostKeyChecking=yes -o BatchMode=yes", "",
   ].join("\n"));
 });
+
+test("the profile's mounts table lists the SSH files and Git settings with a key placeholder", async () => {
+  const { requiredProfileMounts } = await import("./pod.mjs");
+  const rows = requiredProfileMounts(profile).filter(({ group }) => group === "SSH");
+  assert.ok(rows.some(({ name, access }) => name === "SSH key (id_*)" && access === "ro"), JSON.stringify(rows));
+  assert.ok(rows.some(({ name }) => name === "SSH known hosts"));
+  assert.ok(rows.some(({ name }) => name === "SSH git settings"));
+  assert.ok(rows.every(({ container }) => container === "main"));
+  assert.deepEqual(requiredProfileMounts({ ...profile, ssh: undefined }).filter(({ group }) => group === "SSH"), []);
+});

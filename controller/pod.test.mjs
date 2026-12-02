@@ -226,6 +226,7 @@ test("SSH files in the shared home get their own group and names", async () => {
     ["SSH", "SSH git settings"],
     ["SSH", "SSH key (id_ed25519)"], ["SSH", "SSH known hosts"], ["SSH", "SSH config"], ["SSH", "SSH allowed_signers"],
   ]);
+});
 
 test("every sandbox with Git metadata turns off automatic gc and maintenance, composed with the profile's own Git settings", async () => {
   const { buildPod, composeGitEnvironment, keptEnvironmentFor } = await import("./pod.mjs");
