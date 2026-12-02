@@ -23,6 +23,8 @@ const sandboxStatus = z.object({
   phase: z.string(),
   ready: z.boolean(),
   deleting: z.boolean(),
+  // Set when the sandbox has been stopping for over 10 minutes without a confirmed writer stop.
+  stuckTerminatingSeconds: z.number().int().nonnegative().optional(),
 }).nullable();
 const statusResponse = z.object({ sandbox: sandboxStatus });
 export type SandboxStatus = z.infer<typeof sandboxStatus>;

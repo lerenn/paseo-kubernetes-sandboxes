@@ -37,7 +37,7 @@ export const controllerCheck = defineRpc({
   output: z.object({ checks: z.array(check), profiles: z.array(sandboxProfile), type: endpointType.optional() }),
 });
 
-export const sandboxState = z.enum(["running", "starting", "stopping", "failed", "absent", "unknown"]);
+export const sandboxState = z.enum(["running", "starting", "stopping", "stuck", "failed", "absent", "unknown"]);
 export type SandboxState = z.infer<typeof sandboxState>;
 export const workspaceRow = z.object({
   id: z.string(),

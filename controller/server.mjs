@@ -9,6 +9,7 @@ import { readTLS, reloadTLS } from "./tls.mjs";
 import { createMountSelections, MountUpdateError } from "./profile-mounts.mjs";
 import { buildPod, label, managedBy, requiredProfileMounts } from "./pod.mjs";
 import { claimOrCold, createWarmPool, createWithSlot, strandedClaims } from "./warm-pool.mjs";
+import { slotWorkspace, stuckMessage, stuckTerminatingSeconds } from "./fencing.mjs";
 
 const config = JSON.parse(readFileSync(process.env.CONTROLLER_CONFIG, "utf8"));
 const policy = createPolicy(config);
@@ -89,6 +90,8 @@ async function sweep() {
   const pods = [];
   for await (const pod of kube.listPods(selector)) pods.push(pod);
   const stranded = new Set(strandedClaims(pods));
+  for (const pod of pods) await alertStuck(pod);
+  for (const uid of stuckEvents.keys()) if (!pods.some(({ metadata }) => metadata.uid === uid)) stuckEvents.delete(uid);
   for (const pod of pods) {
     if (pod.metadata.labels?.[label.pool] && !pod.metadata.labels?.[label.assignment]) continue;
     if (stranded.has(pod)) {
@@ -115,12 +118,31 @@ async function sweep() {
 }
 
 function status(pod) {
+  const stuck = pod && stuckTerminatingSeconds(pod);
   return pod && {
     profile: pod.metadata.annotations["paseo.dev/profile"],
     phase: pod.status?.phase ?? "Pending",
     ready: pod.status?.conditions?.some(({ type, status }) => type === "Ready" && status === "True") ?? false,
     deleting: Boolean(pod.metadata.deletionTimestamp),
+    // An administrator must confirm the old writer is gone before this workspace can run again.
+    ...(stuck !== undefined && { stuckTerminatingSeconds: stuck }),
   };
+}
+
+// Alerts about sandboxes whose session writer can't be confirmed stopped, without releasing them:
+// a log line on every sweep and a Warning Event on the pod at most once an hour.
+const stuckEvents = new Map();
+async function alertStuck(pod) {
+  const seconds = stuckTerminatingSeconds(pod);
+  if (seconds === undefined) return;
+  const message = stuckMessage(pod, seconds);
+  console.warn(message);
+  const last = stuckEvents.get(pod.metadata.uid) ?? 0;
+  if (Date.now() - last < 60 * 60_000) return;
+  stuckEvents.set(pod.metadata.uid, Date.now());
+  try { await kube.createEvent(pod, "SessionWriterUnconfirmed", message); } catch (error) {
+    console.error("Could not record the stuck sandbox event.", error.message);
+  }
 }
 
 async function readBody(request) {
@@ -349,12 +371,6 @@ function canRetireStorage(pod) {
     ((pod.metadata.labels[label.pool] && !pod.metadata.labels[label.assignment]) || sessionWriterStopped(pod));
 }
 
-// The workspace whose session state a pod's slot holds: the claimed workspace of a
-// warm pod, the pod itself for a cold pod, and none for an unclaimed warm pod.
-function slotWorkspace(pod) {
-  const labels = pod.metadata.labels ?? {};
-  return labels[label.assignment] ?? (labels[label.pool] ? undefined : pod.metadata.name);
-}
 
 async function scheduleSessionRetirement() {
   try {

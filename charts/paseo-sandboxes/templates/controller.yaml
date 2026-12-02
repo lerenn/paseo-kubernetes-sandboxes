@@ -96,6 +96,10 @@ rules:
   - apiGroups: [""]
     resources: ["pods/exec"]
     verbs: ["get", "create"]
+  # Warning Events on sandbox pods whose session writer can't be confirmed stopped.
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create"]
   {{- if $mountSelections }}
   - apiGroups: [""]
     resources: ["configmaps"]
