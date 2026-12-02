@@ -272,7 +272,7 @@ export function requiredProfileMounts(profile) {
         ? `${capitalize(mount.mountPath.slice(mount.mountPath.lastIndexOf("/") + 1))} data` : internalNames[mount.name] ?? mount.name;
       rows.push({
         label: mount.name, name, source, destination: mount.mountPath, container: container.name, access, kind,
-        group: kind === "internal" ? "Internal" : groupFor(mount.mountPath), sandbox: mount.mountPath,
+        group: mount.name === "sandbox-git" ? "SSH" : kind === "internal" ? "Internal" : groupFor(mount.mountPath), sandbox: mount.mountPath,
         ...(home && { homePath: mount.subPath ?? "" }),
       });
     }
@@ -302,7 +302,7 @@ const harnessNames = { claude: "Claude", codex: "Codex" };
 const settingsFiles = [".claude/settings.json", ".codex/config.toml"];
 const harnessName = (harness) => harnessNames[harness] ?? harness[0].toUpperCase() + harness.slice(1);
 const sessionNames = { projects: "sessions", sessions: "sessions", archived_sessions: "archived sessions" };
-const internalNames = { [relayShape.name]: "MCP relay certificate", "docker-socket": "Docker socket" };
+const internalNames = { [relayShape.name]: "MCP relay certificate", "docker-socket": "Docker socket", "sandbox-git": "SSH git settings" };
 const capitalize = (text) => text[0].toUpperCase() + text.slice(1);
 
 // Placeholders for the per-workspace part of a path, one segment per level of the volume's depth.
