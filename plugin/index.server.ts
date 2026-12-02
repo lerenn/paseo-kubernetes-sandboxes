@@ -1,5 +1,5 @@
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { controllerCheck, executionOptions, prepareCheckout, prepareSettingsSave, profileMounts, readProfileMounts, setProfileMount, sandboxStop, workspacesList, type SandboxState } from "./shared/contracts.js";
 import { isConfigured, workspaceRoute, sandboxSettings, type Configuration } from "./shared/settings.js";
@@ -29,7 +29,8 @@ export default function contribute(server: PluginServerContext) {
     return result.values;
   }
   // Prepared checkouts are built into New workspace; warm pods of every profile mount one each.
-  const worktreesBase = join(process.env.PASEO_HOME ?? join(homedir(), ".paseo"), "worktrees");
+  const paseoHome = process.env.PASEO_HOME ?? join(homedir(), ".paseo");
+  const worktreesBase = join(paseoHome, "worktrees");
   const reservations = createReservationStore(worktreesBase);
   const planner = createWarmPlanner({
     configuration, store: reservations, stateDirectory: join(worktreesBase, ".sandbox-reservations"),
@@ -40,9 +41,40 @@ export default function contribute(server: PluginServerContext) {
     const { projects } = await paseo.projects.list();
     return projects.find((entry) => entry.projectId === projectId && entry.projectKind === "git");
   }
+  const legacySweeps = new Map<string, number>();
+  // Remove v0.6.x prepared checkouts no workspace uses, at most every 30 minutes per project.
+  async function sweepLegacy(paseo: PaseoApi, repo: string) {
+    if ((legacySweeps.get(repo) ?? 0) > Date.now() - 30 * 60_000) return;
+    legacySweeps.set(repo, Date.now());
+    // Every page; a failed or partial listing aborts the sweep.
+    const directories: string[] = [];
+    let cursor: string | undefined;
+    for (let page = 0; ; page++) {
+      if (page > 1000) return;
+      const { entries, pageInfo } = await paseo.workspaces.list({ includeBackground: true, page: { limit: 200, ...(cursor && { cursor }) } });
+      for (const entry of entries) {
+        for (const path of [entry.workspaceDirectory, entry.projectRootPath]) if (typeof path === "string" && path) directories.push(path);
+      }
+      if (!pageInfo) return;
+      if (!pageInfo.hasMore) break;
+      if (!pageInfo.nextCursor) return;
+      cursor = pageInfo.nextCursor;
+    }
+    // v0.6 kept its records next to its config file (PASEO_HOME unless relocated).
+    const legacyConfig = process.env.PASEO_SANDBOX_PREPARED_WORKTREE_CONFIG;
+    const { removed, kept } = await reservations.sweepLegacy(repo, directories,
+      [paseoHome, ...(legacyConfig ? [dirname(legacyConfig)] : [])]);
+    if (removed.length || kept.length) {
+      console.log(`Kubernetes Sandbox removed ${removed.length} unused v0.6 prepared checkouts and kept ${kept.length}:`,
+        kept.map(({ path, reason }) => `${path} (${reason})`).join("; "));
+    }
+  }
   server.handle(prepareCheckout, async ({ projectId, ref, execution }, { paseo }) => {
     const project = await gitProject(paseo, projectId);
-    if (project) await planner.draft(project.projectId, project.projectRootPath, ref, execution);
+    if (project) {
+      await planner.draft(project.projectId, project.projectRootPath, ref, execution);
+      void sweepLegacy(paseo, project.projectRootPath).catch(() => undefined);
+    }
     return {};
   });
   // Hold launches until the settings write changes the revision or the client disappears.

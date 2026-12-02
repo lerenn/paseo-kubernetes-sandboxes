@@ -25,6 +25,8 @@ function fakeStore() {
     },
     async claim() { return undefined; },
     async retire(id: string) { reservations.delete(id); },
+    async refresh() {},
+    async sweepLegacy() { return { removed: [], kept: [] }; },
   };
   return { store: store as unknown as ReservationStore, reservations };
 }
@@ -164,6 +166,70 @@ test("the planner keeps the credential mirror current even without warm pools", 
     assert.ok(syncs >= 3, `synced ${syncs} times`);
   } finally {
     planner.stop();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a moving base never changes the published reservation, so its Ready warm pod is kept and claimed", async () => {
+  const { createReservationStore } = await import("./prepared-worktree.js");
+  const root = await mkdtemp(join(await realpath(tmpdir()), "planner-base-"));
+  try {
+    const repo = join(root, "repo");
+    await mkdir(repo);
+    const git = (...args: string[]) => execFileSync("git", ["-C", repo, ...args], { stdio: "pipe" }).toString().trim();
+    git("init", "-q", "-b", "main");
+    const commit = async (content: string) => {
+      await writeFile(join(repo, "f"), content);
+      git("add", "f");
+      git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", content);
+    };
+    await commit("one");
+    const store = createReservationStore(join(root, "worktrees"));
+    const connection = { id: "lab", name: "Lab", controllerUrl: "https://gateway.test", tokenFile: "/token", gateway: true };
+    const published: string[][] = [];
+    const planner = createWarmPlanner({
+      syncCredentials: async () => {},
+      credentialRevision: async () => "0".repeat(64),
+      credentialIntervalMs: 3_600_000,
+      configuration: async () => ({ connections: [connection] }) as unknown as Configuration,
+      store, stateDirectory: join(root, "state"), intervalMs: 3_600_000,
+      discover: async () => [{ id: "docker", label: "Docker", privileged: true, warmPoolCount: 1 }],
+      publish: async (_connection, body) => {
+        const { reservations } = body as { reservations: { id: string; claimed: boolean }[] };
+        published.push(reservations.map(({ id, claimed }) => `${id}:${claimed}`));
+        return { reservations: reservations.map(({ id }) => ({ id, state: "ready" })) };
+      },
+    });
+    await planner.start();
+    const docker = { connectionId: "lab", profile: "docker" };
+    await planner.draft("p", repo, "main", docker);
+    for (let i = 0; i < 3; i++) await planner.reconcileNow();
+    const [reserved] = store.list();
+    assert.ok(reserved);
+    // The base moves twice while the workspace is being drafted; each pass refreshes in place.
+    for (const content of ["two", "three"]) {
+      await commit(content);
+      await planner.reconcileNow();
+      assert.deepEqual(store.list().map((r) => [r.id, r.commit]), [[reserved.id, git("rev-parse", "main")]]);
+    }
+    // It moves once more right before creation; the claim still adopts the same reservation.
+    await commit("four");
+    const claimed = await store.claim({
+      kind: "branch-off", repoRoot: repo, sourceCheckout: repo, untrusted: false,
+      slug: "w", branch: "w", path: join(root, "native"), baseRef: "refs/heads/main",
+    }, docker);
+    assert.equal(claimed?.path, reserved.path);
+    await planner.reconcileNow();
+    planner.stop();
+    // Every publish carried the same reservation ID, so the controller never replaced its pod.
+    const ids = new Set(published.flat().map((entry) => entry.split(":")[0]));
+    assert.ok(ids.has(reserved.id));
+    const first = published.findIndex((entries) => entries.some((entry) => entry.startsWith(reserved.id)));
+    assert.ok(first >= 0);
+    assert.ok(published.slice(first).every((entries) => entries.some((entry) => entry.startsWith(reserved.id))),
+      "never dropped from a publish once prepared");
+    assert.ok(published.at(-1)!.includes(`${reserved.id}:true`));
+  } finally {
     await rm(root, { recursive: true, force: true });
   }
 });
