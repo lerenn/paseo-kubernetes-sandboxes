@@ -1,5 +1,5 @@
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { controllerCheck, executionOptions, prepareCheckout, prepareSettingsSave, profileMounts, readProfileMounts, setProfileMount, sandboxStop, workspacesList, type SandboxState } from "./shared/contracts.js";
 import { isConfigured, workspaceRoute, sandboxSettings, type Configuration } from "./shared/settings.js";
@@ -55,11 +55,15 @@ export default function contribute(server: PluginServerContext) {
       for (const entry of entries) {
         for (const path of [entry.workspaceDirectory, entry.projectRootPath]) if (typeof path === "string" && path) directories.push(path);
       }
-      if (!pageInfo?.hasMore) break;
+      if (!pageInfo) return;
+      if (!pageInfo.hasMore) break;
       if (!pageInfo.nextCursor) return;
       cursor = pageInfo.nextCursor;
     }
-    const { removed, kept } = await reservations.sweepLegacy(repo, directories, paseoHome);
+    // v0.6 kept its records next to its config file (PASEO_HOME unless relocated).
+    const legacyConfig = process.env.PASEO_SANDBOX_PREPARED_WORKTREE_CONFIG;
+    const { removed, kept } = await reservations.sweepLegacy(repo, directories,
+      [paseoHome, ...(legacyConfig ? [dirname(legacyConfig)] : [])]);
     if (removed.length || kept.length) {
       console.log(`Kubernetes Sandbox removed ${removed.length} unused v0.6 prepared checkouts and kept ${kept.length}:`,
         kept.map(({ path, reason }) => `${path} (${reason})`).join("; "));

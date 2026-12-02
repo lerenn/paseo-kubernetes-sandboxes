@@ -181,7 +181,12 @@ export function createReservationStore(worktreesBase: string) {
       if (!await parkedOwned(r) || !await untouched(r, true)) throw new Error("Reservation changed.");
       r.phase = "refreshing";
       r.target = target;
-      await save(r);
+      if (!await save(r).then(() => true, () => false)) {
+        // Without a recovery record, do not move; try again on the next pass.
+        r.phase = "ready";
+        delete r.target;
+        return;
+      }
       await moveTo(r, target, true);
       healthy = await untouched(r, true);
     } catch {
@@ -264,9 +269,14 @@ export function createReservationStore(worktreesBase: string) {
   // Remove one only with positive evidence it was never claimed (a v0.6 unclaimed record and no
   // claim receipt), when no workspace uses it, it is still on its own branch, it has no changes,
   // its ignored files are only dependency or build output, and its commit is on a remote branch.
-  async function sweepLegacy(repo: string, workspaceDirectories: readonly string[], stateRoot: string) {
+  async function sweepLegacy(repo: string, workspaceDirectories: readonly string[], stateRoots: readonly string[]) {
     const result = { removed: [] as string[], kept: [] as { path: string; reason: string }[] };
-    const records = await legacyRecords(stateRoot);
+    const records = { claimed: new Set<string>(), unclaimed: new Set<string>() };
+    for (const root of new Set(stateRoots)) {
+      const found = await legacyRecords(root);
+      for (const branch of found.claimed) records.claimed.add(branch);
+      for (const branch of found.unclaimed) records.unclaimed.add(branch);
+    }
     const used = new Set<string>();
     for (const directory of workspaceDirectories) {
       used.add(directory);
@@ -373,8 +383,8 @@ export function createReservationStore(worktreesBase: string) {
       return r ? locked(r.id, () => refresh(r)) : Promise.resolve();
     },
 
-    sweepLegacy: (repo: string, workspaceDirectories: readonly string[], stateRoot: string) =>
-      sweepLegacy(repo, workspaceDirectories, stateRoot),
+    sweepLegacy: (repo: string, workspaceDirectories: readonly string[], stateRoots: readonly string[]) =>
+      sweepLegacy(repo, workspaceDirectories, stateRoots),
 
     async load() {
       const names = await readdir(recordsDirectory).catch(() => [] as string[]);

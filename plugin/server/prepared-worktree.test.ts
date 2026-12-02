@@ -347,7 +347,7 @@ test("legacy prepared checkouts are removed only with proof they were never clai
     const unrecorded = join(project, "paseo-prepared-00000010-0000-4000-8000-000000000000");
     f.git("worktree", "add", "-q", "-b", basename(unrecorded), unrecorded, "main");
 
-    const result = await store.sweepLegacy(f.repo, [join(f.root, "alias"), f.repo], stateRoot);
+    const result = await store.sweepLegacy(f.repo, [join(f.root, "alias"), f.repo], [stateRoot, join(f.root, "elsewhere")]);
     assert.deepEqual(result.removed, [path(1)]);
     assert.deepEqual(Object.fromEntries(result.kept.map(({ path: p, reason }) => [basename(p), reason])), {
       [legacy(2)]: "used by a workspace",
