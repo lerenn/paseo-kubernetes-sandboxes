@@ -206,3 +206,23 @@ test("a parked checkout redirected to a planted repository never runs its progra
   }
 });
 
+
+test("the daemon's Git ignores replace refs a sandbox could write", async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "safe-git-replace-")));
+  try {
+    const git = (...args: string[]) => execFileSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@t", ...args], { encoding: "utf8" }).trim();
+    git("init", "-q");
+    await writeFile(join(dir, "f"), "genuine\n");
+    git("add", "f");
+    git("commit", "-qm", "genuine");
+    const genuine = git("rev-parse", "HEAD");
+    await writeFile(join(dir, "f"), "planted\n");
+    git("commit", "-qam", "planted");
+    const planted = git("rev-parse", "HEAD");
+    git("replace", genuine, planted);
+    assert.equal(git("show", `${genuine}:f`), "planted", "plain Git honors the replace ref");
+    assert.equal((await runSafeGit(dir, ["show", `${genuine}:f`])).trim(), "genuine");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

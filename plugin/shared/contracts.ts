@@ -20,7 +20,8 @@ export const sandboxProfile = z.object({
   // SSH keys sandboxes mount from the shared home (sandbox.ssh), when enabled.
   ssh: z.object({
     path: z.string().regex(/^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/).refine((path) => !path.split("/").some((part) => part === "." || part === "..")),
-    hosts: z.array(z.string().regex(/^[A-Za-z0-9]([A-Za-z0-9.-]{0,252})$/)).max(16),
+    // Hosts, or host/owner prefixes (github.com/anyshift-io), Git reaches over SSH.
+    hosts: z.array(z.string().max(300).regex(/^[A-Za-z0-9][A-Za-z0-9.-]{0,252}(\/[A-Za-z0-9_][A-Za-z0-9._-]{0,99})*$/)).max(16),
   }).optional().catch(undefined),
   description: z.string().trim().min(1).max(200).regex(/^[^\p{Cc}]*$/u).optional().catch(undefined),
   privileged: z.boolean(),

@@ -57,7 +57,7 @@ The Paseo plugin sends the layout with each launch, and checks every launch and 
 
 A `core.hooksPath` or `core.fsmonitor` where a sandbox can write, such as husky's `.husky`, doesn't block a launch. The sandbox keeps using those hooks in the pod, and the plugin's Git never runs them. The plugin logs a warning, because Paseo's own Git may still run them on the daemon. An absolute `core.hooksPath` outside the checkouts, such as the repository's own `.git/hooks`, is unaffected.
 
-Every Git command the plugin runs as the daemon goes through one hardened helper (`runSafeGit` in `plugin/server/safe-git.ts`). It pins hooks, fsmonitor, command-running config and extra transports off. It takes credential, ssh and TLS settings from the daemon's own config. It refuses to run while a symlink sits where Git writes in place: the admin directory's files (`FETCH_HEAD`, `COMMIT_EDITMSG` and the like), `refs`, `logs` and `objects`. A sandbox racing to plant one between the check and Git's write can occasionally win; the plugin's own writes to a workspace's admin directory finish before that workspace runs any code. A symlinked `HEAD` (`core.preferSymlinkRefs`) or an `objects` directory linked to shared storage makes the plugin refuse the repository.
+Every Git command the plugin runs as the daemon goes through one hardened helper (`runSafeGit` in `plugin/server/safe-git.ts`). It pins hooks, fsmonitor, command-running config and extra transports off, and ignores replace refs (`GIT_NO_REPLACE_OBJECTS`), which a sandbox could write under `refs/replace` to swap any object the daemon's Git reads. It takes credential, ssh and TLS settings from the daemon's own config. It refuses to run while a symlink sits where Git writes in place: the admin directory's files (`FETCH_HEAD`, `COMMIT_EDITMSG` and the like), `refs`, `logs` and `objects`. A sandbox racing to plant one between the check and Git's write can occasionally win; the plugin's own writes to a workspace's admin directory finish before that workspace runs any code. A symlinked `HEAD` (`core.preferSymlinkRefs`) or an `objects` directory linked to shared storage makes the plugin refuse the repository.
 
 Admission enforces the mounts. Every backend's session-claim policy denies sandbox pods without them, and the Docker guest guard pins them exactly. The controller reports the layout in the sandbox status. The plugin refuses a sandbox without it, which catches a Gateway or controller from before this release.
 
@@ -134,8 +134,10 @@ sandbox:
   ssh:
     enabled: true          # the default; false removes every SSH mount and the Git config
     path: .ssh             # on the shared-home claim, the daemon's ~/.ssh by default
-    hosts: [github.com]    # https://<host>/ remotes go over SSH
+    hosts: [github.com]    # hosts, or host/owner prefixes, whose remotes go over SSH
 ```
+
+`hosts` entries are a host (`github.com`: every repository there) or a host and owner prefix (`github.com/anyshift-io`, `gitlab.example.com/group/subgroup`: only repositories under it). For example, `hosts: [github.com/anyshift-io, github.com/anyshift-engineering]` sends those two organizations over SSH and leaves other GitHub repositories to the image's own Git settings. Any matching repository the key can write to is pushable from every sandbox: scope `hosts` and the key's access to what agents may push to directly.
 
 To expose a dedicated key only, put it in its own directory, such as `~/.ssh/paseo-sandbox/` with its `.pub` and a `known_hosts`, and set `path: .ssh/paseo-sandbox`.
 
@@ -150,9 +152,11 @@ SSH keys need a shared home; without one they stay off, and the release notes wa
 Agent sockets, `authorized_keys` and anything else in the directory are never mounted, and nothing is mounted without a private key.
 
 Each file is mounted read-only, by itself, at `~/.ssh/<name>` in the main container. The Docker sidecar, other sidecars and init containers never get them. The main container also gets a generated Git config, which `GIT_CONFIG_SYSTEM` points at. That config:
-- includes the image's own `/etc/gitconfig`;
-- rewrites `https://<host>/` to `git@<host>:` for each configured host;
+- sends `https://<host>/<owner>/…`, `ssh://git@<host>/<owner>/…` and `git@<host>:<owner>/…` URLs of each configured scope to `git@<host>:<owner>/…`;
+- then includes the image's own `/etc/gitconfig`, whose other settings (`safe.directory`, credential helpers, other rewrites) still apply;
 - runs ssh with `StrictHostKeyChecking=yes` and `BatchMode=yes`.
+
+Git rewrites a URL once, with the longest matching `insteadOf` prefix, and on a tie with the rule it read first. Because the generated rules come first and also map the SSH forms, an image rule in the other direction, such as `url."https://github.com/".insteadOf = git@github.com:`, doesn't send configured scopes back to https. Outside them it still applies, and pushes are mapped the same way (`pushInsteadOf`). Matching is literal: owner names are case-sensitive, and URLs with a user name, a port, or another scheme (`https://user@github.com/…`, `ssh://git@github.com:22/…`, `git://`) aren't rewritten, so they use https or the image's own rules. Before v0.8.15, such an image rule won for `git@` and `ssh://` URLs, so submodules with SSH URLs went to https.
 
 A `core.sshCommand` or `url.*.insteadOf` in a mounted `~/.gitconfig` takes precedence over it. Every https fetch from a configured host, including public dependencies, then uses the key.
 

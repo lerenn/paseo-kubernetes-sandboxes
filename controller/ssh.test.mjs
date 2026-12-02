@@ -77,12 +77,57 @@ test("the SSH profile setting needs the shared home, a relative path and host na
 });
 
 test("the generated Git config keeps the image's own and rewrites only the configured hosts", () => {
-  assert.equal(sandboxGitConfig(["github.com", "gitlab.example.com"]), [
+  assert.equal(sandboxGitConfig(["github.com", "gitlab.example.com/group/sub"]), [
+    '[url "git@github.com:"]', "\tinsteadOf = https://github.com/", "\tinsteadOf = ssh://git@github.com/", "\tinsteadOf = git@github.com:",
+    "\tpushInsteadOf = https://github.com/", "\tpushInsteadOf = ssh://git@github.com/", "\tpushInsteadOf = git@github.com:",
+    '[url "git@gitlab.example.com:group/sub/"]', "\tinsteadOf = https://gitlab.example.com/group/sub/",
+    "\tinsteadOf = ssh://git@gitlab.example.com/group/sub/", "\tinsteadOf = git@gitlab.example.com:group/sub/",
+    "\tpushInsteadOf = https://gitlab.example.com/group/sub/", "\tpushInsteadOf = ssh://git@gitlab.example.com/group/sub/",
+    "\tpushInsteadOf = git@gitlab.example.com:group/sub/",
     "[include]", "\tpath = /etc/gitconfig",
-    '[url "git@github.com:"]', "\tinsteadOf = https://github.com/",
-    '[url "git@gitlab.example.com:"]', "\tinsteadOf = https://gitlab.example.com/",
     "[core]", "\tsshCommand = ssh -o StrictHostKeyChecking=yes -o BatchMode=yes", "",
   ].join("\n"));
+});
+
+// Git itself decides: the image's opposite rewrite (Lab #1388) must not send SSH URLs back to https.
+test("the generated Git config wins over an image config that rewrites SSH to https", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "ssh-gitconfig-"));
+  try {
+    writeFileSync(join(dir, "image"), '[url "https://github.com/"]\n\tinsteadOf = git@github.com:\n\tinsteadOf = ssh://git@github.com/\n' +
+      '\tpushInsteadOf = git@github.com:\n\tpushInsteadOf = ssh://git@github.com/\n');
+    const env = { ...process.env, GIT_CONFIG_SYSTEM: join(dir, "system"), GIT_CONFIG_GLOBAL: "/dev/null" };
+    execFileSync("git", ["init", "-q", join(dir, "repo")], { env });
+    const setScopes = (scopes) => writeFileSync(join(dir, "system"), sandboxGitConfig(scopes).replace("/etc/gitconfig", join(dir, "image")));
+    const url = (scopes, input) => {
+      setScopes(scopes);
+      return execFileSync("git", ["ls-remote", "--get-url", input], { cwd: join(dir, "repo"), encoding: "utf8", env }).trim();
+    };
+    // Where a push to a remote with this URL goes: pushInsteadOf applies first.
+    const pushUrl = (scopes, input) => {
+      setScopes(scopes);
+      execFileSync("git", ["-C", join(dir, "repo"), "remote", "add", "o", input], { env });
+      try {
+        return execFileSync("git", ["-C", join(dir, "repo"), "remote", "get-url", "--push", "o"], { encoding: "utf8", env }).trim();
+      } finally {
+        execFileSync("git", ["-C", join(dir, "repo"), "remote", "remove", "o"], { env });
+      }
+    };
+    for (const input of ["git@github.com:anyshift-io/x", "https://github.com/anyshift-io/x", "ssh://git@github.com/anyshift-io/x"]) {
+      for (const scopes of [["github.com"], ["github.com/anyshift-io", "github.com/anyshift-engineering"]]) {
+        assert.equal(url(scopes, input), "git@github.com:anyshift-io/x", input);
+        assert.equal(pushUrl(scopes, input), "git@github.com:anyshift-io/x", `push ${input}`);
+      }
+    }
+    // Outside the configured owners, the image's own rules still apply.
+    assert.equal(url(["github.com/anyshift-io"], "git@github.com:other/y"), "https://github.com/other/y");
+    assert.equal(url(["github.com/anyshift-io"], "https://github.com/anyshift-iox/y"), "https://github.com/anyshift-iox/y");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("the profile's mounts table lists the SSH files and Git settings with a key placeholder", async () => {

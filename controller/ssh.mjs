@@ -5,8 +5,9 @@
 // known_hosts and config. Each is mounted read-only, from the shared-home claim, at the same name under
 // the sandbox's ~/.ssh, in the main container only. Never a directory mount, which would also expose
 // agent sockets and anything else there. With at least one private key, the main container also gets a
-// generated system Git config (a ConfigMap the chart renders) that rewrites https://<host>/ to SSH for
-// the configured hosts and checks host keys strictly. It includes the image's own /etc/gitconfig, and a
+// generated system Git config (a ConfigMap the chart renders) that sends the configured hosts, or
+// host/owner prefixes, over SSH and checks host keys strictly. It includes the image's own /etc/gitconfig
+// after its own rules, so an image rewrite in the other direction loses (see sandboxGitConfig), and a
 // user's ~/.gitconfig still takes precedence over it.
 export const sshFileName = /^(id_[A-Za-z0-9_-]{1,64}(\.pub)?|known_hosts|config)$/;
 export const sshShape = Object.freeze({
@@ -22,6 +23,9 @@ export const sshShape = Object.freeze({
   maxFiles: 16,
 });
 const hostName = /^(?=.{1,253}$)[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/;
+// A host, or a host and an owner path (github.com/anyshift-io, gitlab.example.com/group/subgroup).
+export const sshScope = (value) => typeof value === "string" && value.length <= 300 &&
+  hostName.test(value.split("/")[0]) && value.split("/").slice(1).every((part) => /^[A-Za-z0-9_][A-Za-z0-9._-]{0,99}$/.test(part));
 const configMapName = /^[a-z0-9]([-a-z0-9]{0,251}[a-z0-9])?$/;
 const relativePath = (value) => typeof value === "string" && value.length <= 4096 && !value.startsWith("/") &&
   value.split("/").every((part) => part && part !== "." && part !== "..");
@@ -51,9 +55,9 @@ export function validateSsh(profile) {
   }
   if (!ssh || typeof ssh !== "object" || Object.keys(ssh).some((key) => !["path", "hosts", "gitConfigMap"].includes(key)) ||
       !relativePath(ssh.path) || !Array.isArray(ssh.hosts) || !ssh.hosts.length || ssh.hosts.length > 16 ||
-      !ssh.hosts.every((host) => typeof host === "string" && hostName.test(host)) ||
+      !ssh.hosts.every(sshScope) ||
       typeof ssh.gitConfigMap !== "string" || !configMapName.test(ssh.gitConfigMap)) {
-    throw new Error("sandbox.ssh needs a relative path on the shared home, 1 to 16 host names and the generated Git config.");
+    throw new Error("sandbox.ssh needs a relative path on the shared home, 1 to 16 hosts or host/owner prefixes and the generated Git config.");
   }
 }
 
@@ -87,11 +91,22 @@ export function addSsh(profile, names, main, volumes, sharedHomeVolume) {
 }
 
 // The generated system Git config; the chart renders the same text into the ConfigMap.
-export function sandboxGitConfig(hosts) {
+//
+// Git rewrites a URL once, with the longest matching insteadOf prefix, and on a tie with the one it read
+// first. The image's /etc/gitconfig may send SSH URLs to https (url."https://github.com/".insteadOf =
+// git@github.com:). So every URL form of a configured scope maps to SSH here, the SSH forms to
+// themselves, and these rules come before the image's: they win ties and are at least as long.
+export function sandboxGitConfig(scopes) {
   return [
+    ...scopes.flatMap((scope) => {
+      const [host, ...owner] = scope.split("/");
+      const path = owner.length ? `${owner.join("/")}/` : "";
+      const forms = [`https://${host}/${path}`, `ssh://git@${host}/${path}`, `git@${host}:${path}`];
+      // Push URLs are rewritten by pushInsteadOf first, so an image rule there would send pushes to https.
+      return [`[url "git@${host}:${path}"]`, ...forms.map((form) => `\tinsteadOf = ${form}`), ...forms.map((form) => `\tpushInsteadOf = ${form}`)];
+    }),
     "[include]",
     "\tpath = /etc/gitconfig",
-    ...hosts.flatMap((host) => [`[url "git@${host}:"]`, `\tinsteadOf = https://${host}/`]),
     "[core]",
     "\tsshCommand = ssh -o StrictHostKeyChecking=yes -o BatchMode=yes",
     "",

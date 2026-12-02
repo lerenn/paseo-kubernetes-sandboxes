@@ -83,6 +83,9 @@ function baseEnv(): NodeJS.ProcessEnv {
     GIT_PROXY_COMMAND: "",
     // No on-demand fetch from a partial-clone promisor remote the repository names.
     GIT_NO_LAZY_FETCH: "1",
+    // refs/replace is under the refs a sandbox can write: a replace ref would swap any commit, tree or
+    // blob the daemon's Git reads.
+    GIT_NO_REPLACE_OBJECTS: "1",
   };
   delete env.GIT_SSL_NO_VERIFY;
   return env;
