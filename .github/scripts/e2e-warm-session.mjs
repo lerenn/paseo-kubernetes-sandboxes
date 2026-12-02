@@ -708,19 +708,28 @@ async function crashRecovery(id, port, namespace, launch, starts, root) {
   const events = (reason) => JSON.parse(kubectl("-n", namespace, "get", "events", "--field-selector", `reason=${reason}`, "-o", "json")).items;
   const oom = async (label) => {
     const before = current();
-    const killed = () => current().status.containerStatuses
-      .find(({ name }) => name === "main")?.state?.terminated?.reason === "OOMKilled";
+    // main stopped: OOM-killed, as expected, or stopped some other way, which ends the wait with its state.
+    const killed = () => {
+      const pod = current();
+      const main = pod.status.containerStatuses?.find(({ name }) => name === "main");
+      const terminated = main?.state?.terminated;
+      if (!terminated) return false;
+      if (terminated.reason === "OOMKilled") return true;
+      throw new Error(`${label}: main stopped without an OOM kill: ${JSON.stringify({ main, phase: pod.status.phase, reason: pod.status.reason, uid: pod.metadata.uid })}`);
+    };
     // More than main's 256Mi: tail buffers a line that never ends. The whole container is OOM-killed.
     // A fresh container may refuse the exec for a moment, so run the hog until the kill shows.
     let last = "";
+    let unexpected;
     await eventually(`${label}: main OOM-killed`, () => {
-      if (killed()) return true;
+      try { if (killed()) return true; } catch (error) { unexpected = error; return true; }
       const result = run("kubectl", ["--kubeconfig", kubeconfig, "-n", namespace, "exec", sandbox, "-c", "main", "--", "sh", "-c",
         "head -c 1G /dev/zero | tail"], { allowFailure: true });
       last = result.stderr.trim().split("\n").at(-1) ?? "";
       if (killed()) return true;
       throw new Error(`no OOM kill yet (exec: ${last || result.status})`);
     }, 180_000);
+    if (unexpected) throw unexpected;
     return before;
   };
 
