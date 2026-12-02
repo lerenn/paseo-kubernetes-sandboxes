@@ -77,7 +77,8 @@ test("mounts show required paths and approved add and remove controls with recre
     assert.ok(button, label);
     await act(async () => { button.props.onPress(); });
   };
-  const display = () => JSON.stringify(view.toJSON());
+  // Paths carry zero-width break opportunities after each "/".
+  const display = () => JSON.stringify(view.toJSON()).replace(/\u200b/g, "");
   const settled = async (pattern: RegExp) => {
     for (let attempt = 0; attempt < 30 && !pattern.test(display()); attempt++) {
       await act(async () => { await new Promise((resolve) => setTimeout(resolve, 5)); });
@@ -87,7 +88,9 @@ test("mounts show required paths and approved add and remove controls with recre
   await act(async () => { view = create(render("initial")); });
   t.after(async () => { await act(async () => view.unmount()); client.clear(); });
   // Groups with several mounts start collapsed; internals are hidden; paths only, no claims.
-  await settled(/Workspace.*3 mounts · 1 read-only.*Required · Locked/);
+  await settled(/Workspace.*3 mounts · 1 read-only.*Required/);
+  // One lock indicator on the group row, no Locked button or repeated "Required" on its members.
+  assert.ok(view.root.findByProps({ accessibilityLabel: "Workspace mounts are required and locked" }));
   assert.deepEqual(reads, [target]);
   const table = view.root.findByProps({ role: "table" });
   const headers = table.findAllByProps({ role: "columnheader" }).map(({ children }) => children[0]);
@@ -105,10 +108,9 @@ test("mounts show required paths and approved add and remove controls with recre
   await press("Expand Claude mounts");
   await settled(/\(kept per workspace\).*\/home\/paseo\/\.claude\/projects/);
   assert.match(display(), /\/home\/paseo\/\.paseo-sandbox\/credentials\/\.claude\/\.credentials\.json.*\/home\/paseo\/\.claude\/\.credentials\.json/);
-  const locked = view.root.findAllByType("button" as ElementType).find(({ props }) =>
-    props.accessibilityLabel === "Mount Source checkout is required and locked");
-  assert.ok(locked);
-  assert.equal(locked.props.disabled, true);
+  assert.equal(view.root.findAllByType("button" as ElementType).filter(({ props }) =>
+    /is required and locked/.test(props.accessibilityLabel ?? "")).length, 0);
+  assert.match(display(), /\/home\/paseo\/\.claude\/projects".*"Linked"/);
   await press("Collapse Workspace mounts");
   await settled(/▸ Workspace/);
   // Internals only behind the toggle, with the Container column then shown.
