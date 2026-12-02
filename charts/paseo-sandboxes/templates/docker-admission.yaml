@@ -143,6 +143,7 @@ spec:
           [['repository', string(variables.repositoryPath), string(variables.repositorySubPath), 'ro']] +
           ['objects', 'refs'].map(e,
             ['repository', string(variables.repositoryPath) + '/' + e, string(variables.repositorySubPath) + '/' + e, 'rw']) +
+          [['repository', string(variables.repositoryPath) + '/refs/replace', string(variables.repositorySubPath) + '/refs/replace', 'ro']] +
           [['git-logs', string(variables.repositoryPath) + '/logs', '', 'rw'],
            ['git-worktrees', string(variables.repositoryPath) + '/worktrees', '', 'rw'],
            ['git-admin-logs', string(variables.gitAdminPath) + '/logs', '', 'rw'],
@@ -154,7 +155,8 @@ spec:
           [['worktree', string(variables.workspacePath) + '/.git', string(variables.workspaceSubPath) + '/.git', 'ro'],
            ['git-logs', string(variables.workspacePath) + '/.git/logs', '', 'rw']] +
           ['objects', 'refs'].map(e,
-            ['worktree', string(variables.workspacePath) + '/.git/' + e, string(variables.workspaceSubPath) + '/.git/' + e, 'rw']) :
+            ['worktree', string(variables.workspacePath) + '/.git/' + e, string(variables.workspaceSubPath) + '/.git/' + e, 'rw']) +
+          [['worktree', string(variables.workspacePath) + '/.git/refs/replace', string(variables.workspaceSubPath) + '/.git/refs/replace', 'ro']] :
         []
   validations:
     - expression: >-
@@ -362,15 +364,15 @@ spec:
                 (has(variables.pod.securityContext) && has(variables.pod.securityContext.runAsGroup) ? variables.pod.securityContext.runAsGroup : 0)) == {{ int $sessions.gid }} &&
               size(c.volumeMounts) == (variables.repositoryPath == '' ? 2 : 3) + size(variables.sharedHomeMounts) + 1 +
                 c.volumeMounts.filter(m, (m.name == 'shared-home' && variables.sshPath != '' && has(m.subPath) && m.subPath.startsWith(variables.sshPath + '/')) || m.name == 'sandbox-git').size() +
-                size(variables.gitMounts) + 7 * size(variables.submodules) &&
+                size(variables.gitMounts) + 8 * size(variables.submodules) &&
               size(variables.submodules) <= 128 &&
-          size(c.volumeMounts.filter(m, m.mountPath.startsWith((string(variables.repositoryPath) + '/modules/')))) == 7 * size(variables.submodules) &&
-          ['/objects', '/refs', '/commondir', '/gitdir'].all(e, size(c.volumeMounts.filter(m, m.mountPath.startsWith((string(variables.repositoryPath) + '/modules/')) &&
+          size(c.volumeMounts.filter(m, m.mountPath.startsWith((string(variables.repositoryPath) + '/modules/')))) == 8 * size(variables.submodules) &&
+          ['/objects', '/refs', '/refs/replace', '/commondir', '/gitdir'].all(e, size(c.volumeMounts.filter(m, m.mountPath.startsWith((string(variables.repositoryPath) + '/modules/')) &&
             m.mountPath.endsWith(e))) == size(variables.submodules)) &&
-          c.volumeMounts.all(m, !m.mountPath.startsWith((string(variables.repositoryPath) + '/modules/')) || (!m.mountPath.matches('/[.][.]?(/|$)') && m.mountPath.substring(size((string(variables.repositoryPath) + '/modules/'))).matches('^[A-Za-z0-9_][A-Za-z0-9._/-]*/(objects|refs|logs|worktrees/[A-Za-z0-9][A-Za-z0-9._-]{0,127}(/(commondir|gitdir|logs))?)$') &&
+          c.volumeMounts.all(m, !m.mountPath.startsWith((string(variables.repositoryPath) + '/modules/')) || (!m.mountPath.matches('/[.][.]?(/|$)') && m.mountPath.substring(size((string(variables.repositoryPath) + '/modules/'))).matches('^[A-Za-z0-9_][A-Za-z0-9._/-]*/(objects|refs|refs/replace|logs|worktrees/[A-Za-z0-9][A-Za-z0-9._-]{0,127}(/(commondir|gitdir|logs))?)$') &&
             (m.mountPath.endsWith('/logs') ? (m.name == 'git-submodule-logs' && variables.pod.volumes.exists(v, v.name == m.name && has(v.emptyDir))) :
               (m.name == 'repository' && has(m.subPath) && m.subPath == (string(variables.repositorySubPath) + '/modules/') + m.mountPath.substring(size((string(variables.repositoryPath) + '/modules/'))) &&
-                (has(m.readOnly) && m.readOnly) == (m.mountPath.endsWith('/commondir') || m.mountPath.endsWith('/gitdir')))))) &&
+                (has(m.readOnly) && m.readOnly) == (m.mountPath.endsWith('/commondir') || m.mountPath.endsWith('/gitdir') || m.mountPath.endsWith('/refs/replace')))))) &&
               variables.gitMounts.all(p, c.volumeMounts.exists(m, m.name == p[0] && m.mountPath == p[1] &&
                 (p[2] == '' ? !has(m.subPath) : (has(m.subPath) && m.subPath == p[2])) &&
                 (has(m.readOnly) && m.readOnly) == (p[3] == 'ro'))) &&
@@ -388,7 +390,7 @@ spec:
                  m.subPath == variables.sharedHomeMounts[m.mountPath][0] &&
                  (has(m.readOnly) && m.readOnly) == (variables.sharedHomeMounts[m.mountPath][1] == 'ro')))) &&
               (variables.repositoryPath == '' || (
-                c.volumeMounts.filter(m, m.name == 'repository').size() == 7 + 5 * size(variables.submodules) &&
+                c.volumeMounts.filter(m, m.name == 'repository').size() == 8 + 6 * size(variables.submodules) &&
                 c.volumeMounts.exists(m, m.name == 'repository' &&
                   m.mountPath == variables.repositoryPath.substring(0, size(variables.repositoryPath) - 5) &&
                   has(m.subPath) && m.subPath == variables.repositorySubPath.substring(0, size(variables.repositorySubPath) - 5) &&

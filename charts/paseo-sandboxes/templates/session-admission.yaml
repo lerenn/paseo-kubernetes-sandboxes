@@ -131,6 +131,8 @@ spec:
             variables.writableGit.all(e, variables.mainMounts.exists(m, m.name == variables.wName &&
               m.mountPath == variables.workspacePath + '/.git/' + e && has(m.subPath) &&
               m.subPath == variables.wSub + '/.git/' + e && (!has(m.readOnly) || !m.readOnly))) &&
+            variables.mainMounts.exists(m, m.name == variables.wName && m.mountPath == variables.workspacePath + '/.git/refs/replace' &&
+              has(m.subPath) && m.subPath == variables.wSub + '/.git/refs/replace' && has(m.readOnly) && m.readOnly) &&
             variables.mainMounts.exists(m, m.mountPath == variables.workspacePath + '/.git/logs' && !has(m.subPath) &&
               m.name in variables.emptyDirs)) ||
           (variables.gitLayout == 'linked' && variables.repositoryPath != '' && size(variables.gMounts) == 1 &&
@@ -142,6 +144,8 @@ spec:
               variables.mainMounts.exists(m, m.mountPath == path && !has(m.subPath) && m.name in variables.emptyDirs)) &&
             variables.writableGit.all(e, variables.mainMounts.exists(m, m.name == variables.gName &&
               m.mountPath == variables.repositoryPath + '/' + e && has(m.subPath) && m.subPath == variables.gSub + '/' + e)) &&
+            variables.mainMounts.exists(m, m.name == variables.gName && m.mountPath == variables.repositoryPath + '/refs/replace' &&
+              has(m.subPath) && m.subPath == variables.gSub + '/refs/replace' && has(m.readOnly) && m.readOnly) &&
             variables.mainMounts.exists(m, m.name == variables.gName && m.mountPath == variables.adminPath &&
               has(m.subPath) && m.subPath == variables.gSub + '/' + variables.gitAdmin) &&
             ['commondir', 'gitdir'].all(e, variables.mainMounts.exists(m, m.name == variables.gName &&
@@ -149,13 +153,13 @@ spec:
               has(m.subPath) && m.subPath == variables.gSub + '/' + variables.gitAdmin + '/' + e &&
               has(m.readOnly) && m.readOnly)) &&
           size(variables.submodules) <= 128 &&
-          size(variables.mainMounts.filter(m, m.mountPath.startsWith((variables.repositoryPath + '/modules/')))) == 7 * size(variables.submodules) &&
-          ['/objects', '/refs', '/commondir', '/gitdir'].all(e, size(variables.mainMounts.filter(m, m.mountPath.startsWith((variables.repositoryPath + '/modules/')) &&
+          size(variables.mainMounts.filter(m, m.mountPath.startsWith((variables.repositoryPath + '/modules/')))) == 8 * size(variables.submodules) &&
+          ['/objects', '/refs', '/refs/replace', '/commondir', '/gitdir'].all(e, size(variables.mainMounts.filter(m, m.mountPath.startsWith((variables.repositoryPath + '/modules/')) &&
             m.mountPath.endsWith(e))) == size(variables.submodules)) &&
-          variables.mainMounts.all(m, !m.mountPath.startsWith((variables.repositoryPath + '/modules/')) || (!m.mountPath.matches('/[.][.]?(/|$)') && m.mountPath.substring(size((variables.repositoryPath + '/modules/'))).matches('^[A-Za-z0-9_][A-Za-z0-9._/-]*/(objects|refs|logs|worktrees/[A-Za-z0-9][A-Za-z0-9._-]{0,127}(/(commondir|gitdir|logs))?)$') &&
+          variables.mainMounts.all(m, !m.mountPath.startsWith((variables.repositoryPath + '/modules/')) || (!m.mountPath.matches('/[.][.]?(/|$)') && m.mountPath.substring(size((variables.repositoryPath + '/modules/'))).matches('^[A-Za-z0-9_][A-Za-z0-9._/-]*/(objects|refs|refs/replace|logs|worktrees/[A-Za-z0-9][A-Za-z0-9._-]{0,127}(/(commondir|gitdir|logs))?)$') &&
             (m.mountPath.endsWith('/logs') ? (m.name == 'git-submodule-logs' && m.name in variables.emptyDirs) :
               (m.name == variables.gName && has(m.subPath) && m.subPath == (variables.gSub + '/modules/') + m.mountPath.substring(size((variables.repositoryPath + '/modules/'))) &&
-                (has(m.readOnly) && m.readOnly) == (m.mountPath.endsWith('/commondir') || m.mountPath.endsWith('/gitdir'))))))))
+                (has(m.readOnly) && m.readOnly) == (m.mountPath.endsWith('/commondir') || m.mountPath.endsWith('/gitdir') || m.mountPath.endsWith('/refs/replace'))))))))
     - name: sandbox
       expression: >-
         request.userInfo.username == {{ printf "system:serviceaccount:%s:%s" .Release.Namespace $controller | toJson }} &&

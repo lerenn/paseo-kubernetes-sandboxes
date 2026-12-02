@@ -19,6 +19,7 @@ export type WorktreeSetupEntry = {
   profiles?: readonly string[];
   command: readonly string[];
   timeoutSeconds: number;
+  baseBranches?: readonly string[];
 };
 export type SetupState = {
   state: "pending" | "done" | "failed";
@@ -93,8 +94,10 @@ const running = new Map<string, Promise<SetupState>>();
 // Runs the setup once for a workspace, or returns its recorded or in-flight result. A failure stays
 // failed until `retry`; a workspace any sandbox process has touched is never set up automatically.
 export function runWorktreeSetup(
-  { workspaceId, worktree, sourceCheckout, entry, retry = false, home = homedir(), after, signal }:
+  { workspaceId, worktree, sourceCheckout, entry, retry = false, home = homedir(), before, after, signal }:
   { workspaceId: string; worktree: string; sourceCheckout: string; entry: WorktreeSetupEntry; retry?: boolean; home?: string;
+    // Runs before the command (verifying the worktree's base and content); a failure fails setup.
+    before?: () => Promise<void>;
     // Runs after the command succeeded, before setup is recorded done (and launches proceed).
     after?: () => Promise<void>;
     // The workspace was archived: stop the command and record nothing more.
@@ -117,11 +120,18 @@ export function runWorktreeSetup(
     const startedAt = new Date().toISOString();
     const timeoutSeconds = entry.timeoutSeconds;
     await writeSetupState(file, { state: "pending", startedAt, timeoutSeconds });
-    const result = await new Promise<SetupState>((resolve) => {
+    const refused = before && await before().then(() => undefined, (error: unknown) =>
+      `${error instanceof Error ? error.message : "Workspace setup could not verify the worktree."} Retry from Kubernetes Sandbox → Workspaces.`);
+    const result = refused !== undefined
+      ? { state: "failed" as const, startedAt, timeoutSeconds, finishedAt: new Date().toISOString(), message: refused }
+      : await new Promise<SetupState>((resolve) => {
       const [executable, ...args] = entry.command;
       const child = spawn(executable!, args, {
         cwd: worktree, detached: true, stdio: ["ignore", "ignore", "pipe"],
-        env: { ...process.env, PASEO_SOURCE_CHECKOUT_PATH: sourceCheckout, PASEO_WORKTREE_PATH: worktree },
+        // Its Git ignores replace refs sandboxes could have written, and never fetches
+        // objects lazily from a promisor remote a repository names.
+        env: { ...process.env, PASEO_SOURCE_CHECKOUT_PATH: sourceCheckout, PASEO_WORKTREE_PATH: worktree,
+          GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1" },
       });
       let stderr = "";
       child.stderr.on("data", (chunk) => { stderr = (stderr + chunk).slice(-64 * 1024); });
@@ -178,7 +188,7 @@ export async function settleInterrupted(file: string) {
   }
 }
 
-export type SetupJob = { worktree: string; sourceCheckout: string; entry: WorktreeSetupEntry };
+export type SetupJob = { worktree: string; sourceCheckout: string; entry: WorktreeSetupEntry; before?: () => Promise<void> };
 // Launchers of agents whose provider gives up on a slow start by itself (Codex: 3 attempts of 30 s)
 // wait less, so the user sees why instead of the provider's timeout.
 export const shortWaitSeconds = 25;

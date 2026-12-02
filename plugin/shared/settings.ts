@@ -53,6 +53,10 @@ export const worktreeSetupEntry = z.object({
   // An argv list: no shell parses it.
   command: z.array(z.string().min(1).max(4096)).min(1).max(64),
   timeoutSeconds: z.number().int().min(10).max(7200).default(600),
+  // Setup runs only on a base in the history of one of these branches of origin (default: origin's
+  // default branch), which sandboxes can't push to if it is protected. "*" accepts any commit origin
+  // serves, including ones a sandbox with a push-capable key pushed.
+  baseBranches: z.array(z.string().regex(/^(\*|[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*)$/).max(200)).min(1).max(20).optional(),
 });
 
 export const settingsSchema = z.object({

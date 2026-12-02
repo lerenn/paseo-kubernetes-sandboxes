@@ -250,3 +250,28 @@ test("the daemon's Git refuses to run while a sandbox-planted symlink sits in me
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("launch preparation creates refs/replace for its read-only mount and refuses planted replace refs", async () => {
+  const { dir, main, wt, plain } = fixture();
+  const home = process.env.HOME;
+  process.env.HOME = dir;
+  try {
+    const prepare = () => prepareGitProtection({ root: wt, commonDir: join(main, ".git"), layout: "linked", admin: "wt" });
+    await prepare();
+    assert.ok(existsSync(join(main, ".git", "refs", "replace")));
+    const head = plain(main, "rev-parse", "HEAD");
+    writeFileSync(join(main, "file"), "two\n");
+    plain(main, "commit", "-qam", "two");
+    plain(main, "replace", head, plain(main, "rev-parse", "HEAD"));
+    await assert.rejects(prepare(), /replace refs.*git replace -d/);
+    // Packed ones too.
+    plain(main, "pack-refs", "--all");
+    assert.ok(!existsSync(join(main, ".git", "refs", "replace", head)));
+    await assert.rejects(prepare(), /replace refs/);
+    plain(main, "replace", "-d", head);
+    await prepare();
+  } finally {
+    process.env.HOME = home;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

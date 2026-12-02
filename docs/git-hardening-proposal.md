@@ -39,7 +39,10 @@ GIT_SSH_COMMAND=<the user's GIT_SSH_COMMAND, else global core.sshCommand, else G
 GIT_PROXY_COMMAND=<the user's value, else empty>
 GIT_TERMINAL_PROMPT=0
 GIT_OPTIONAL_LOCKS=0
+GIT_NO_REPLACE_OBJECTS=1
 ```
+
+`GIT_NO_REPLACE_OBJECTS` matters because `refs/replace` sits under refs a sandbox can write: a replace ref swaps any commit, tree or blob Git reads.
 
 Read the user's settings with `git config --system|--global --get-all <key>` outside any repository. Never read them from the workspace.
 
@@ -48,6 +51,15 @@ For a linked worktree, set `GIT_DIR`, `GIT_COMMON_DIR` and `GIT_WORK_TREE` to di
 Add `--ignore-submodules=all` to `git status` and `git diff` where submodule state isn't needed.
 
 Before running Git in a workspace, refuse while a symlink sits where Git writes in place: the worktree's admin directory (`FETCH_HEAD`, `COMMIT_EDITMSG`, `MERGE_MSG`, the sequencer's files), and the reflog, ref and object trees. Git appends to reflogs and truncates those files through symlinks, so a sandbox could otherwise make Paseo write into any file the daemon can write. `runSafeGit` does this check.
+
+## Base and object integrity for new worktrees
+
+A sandboxed workspace shares the repository's `refs` and `objects` with the daemon. Paseo creates a new worktree from `refs/heads/<base>` or `refs/remotes/origin/<base>` without fetching or checking either, and Git doesn't re-hash objects on read. A sandbox can therefore move the base branch to a commit it wrote, or store other content under an existing object ID. The next workspace, local or sandboxed, then checks out that content, and Paseo's `worktree.setup` runs it on the daemon.
+
+Proposal, for workspaces created from a base branch:
+1. Resolve the base on the remote, not from local refs: fetch `refs/heads/<base>` from origin with the daemon's credentials into a Paseo-private ref namespace or repository (a commit-only fetch, `--filter=tree:0`, is enough to check ancestry), and create the worktree at that commit.
+2. Before running `worktree.setup`, re-hash every object of the base commit (`rev-list --objects --no-walk <commit>` piped to `cat-file --batch`) and compare the checkout with its tree through a scratch index; refuse on any mismatch. The Kubernetes Sandbox plugin does both for its own setup (`plugin/server/verify-checkout.ts`): about 3 s for 100,000 objects, 6 s for a first commit-only fetch of 83,000 commits.
+3. Set `GIT_NO_REPLACE_OBJECTS=1` for every Paseo Git call.
 
 ## Not covered by command-line config
 

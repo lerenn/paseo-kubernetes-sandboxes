@@ -146,6 +146,9 @@ for (const [make, change] of [
     (p) => { p.spec.containers[0].volumeMounts.push({ name: "repository", mountPath: `${gitDir}/modules/sub/hooks`,
       subPath: subMount(p, "sub/objects").subPath.replace(/objects$/, "hooks") }); },
     (p) => { subMount(p, "sub/logs").mountPath = `${gitDir}/modules/sub/../sub/logs`; },
+    (p) => { delete subMount(p, "sub/refs/replace").readOnly; },
+    (p) => { const m = p.spec.containers[0].volumeMounts.find(({ mountPath }) => mountPath === `${gitDir}/refs/replace`); delete m.readOnly; },
+    (p) => { const list = p.spec.containers[0].volumeMounts; list.splice(list.findIndex(({ mountPath }) => mountPath === `${gitDir}/refs/replace`), 1); },
   ]) {
     const pod = withSubmodules();
     change(pod);
