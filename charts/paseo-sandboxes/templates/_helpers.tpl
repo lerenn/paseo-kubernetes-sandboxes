@@ -90,7 +90,7 @@ and each backend's profile adds only what makes it different. Merge rules:
 The resolved profile is validated as before and written to the controller config in the same shape.
 */ -}}
 {{- define "sandbox.sharedKeys" -}}
-{{- list "mcpRelay" "repository" "worktree" "sharedHome" "optionalMounts" "sidecars" "container" "podSpec" "idleMinutes" "warmPoolCount" | toJson -}}
+{{- list "mcpRelay" "repository" "worktree" "sharedHome" "ssh" "optionalMounts" "sidecars" "container" "podSpec" "idleMinutes" "warmPoolCount" | toJson -}}
 {{- end -}}
 {{- define "sandbox.profileKeys" -}}
 {{- dict
@@ -235,6 +235,60 @@ The resolved profile is validated as before and written to the controller config
 {{- default dict $relay | toJson -}}
 {{- end -}}
 
+{{- /*
+sandbox.ssh: { enabled: true, path: .ssh, hosts: [github.com] } by default. Active only with a shared home,
+whose claim holds the daemon's home; otherwise NOTES and the installation helper warn.
+*/ -}}
+{{- define "sandbox.ssh" -}}
+{{- $values := .values -}}
+{{- if kindIs "invalid" $values -}}{{- $values = dict -}}{{- end -}}
+{{- if not (kindIs "map" $values) -}}
+  {{- fail "sandbox.ssh must be an object with enabled, path and hosts." -}}
+{{- end -}}
+{{- range $key, $_ := $values -}}
+  {{- if not (has $key (list "enabled" "path" "hosts")) -}}
+    {{- fail (printf "sandbox.ssh.%s is not a setting. Use enabled, path and hosts." $key) -}}
+  {{- end -}}
+{{- end -}}
+{{- $enabled := true -}}
+{{- if hasKey $values "enabled" -}}
+  {{- if not (kindIs "bool" $values.enabled) -}}{{- fail "sandbox.ssh.enabled must be true or false." -}}{{- end -}}
+  {{- $enabled = $values.enabled -}}
+{{- end -}}
+{{- $path := ".ssh" -}}
+{{- if hasKey $values "path" -}}{{- $path = $values.path -}}{{- end -}}
+{{- if not (and (kindIs "string" $path) (regexMatch `^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$` $path) (not (regexMatch `(^|/)\.\.?(/|$)` $path))) -}}
+  {{- fail "sandbox.ssh.path must be a relative path on the shared home, such as .ssh." -}}
+{{- end -}}
+{{- $hosts := list "github.com" -}}
+{{- if hasKey $values "hosts" -}}{{- $hosts = $values.hosts -}}{{- end -}}
+{{- if not (and (kindIs "slice" $hosts) (ge (len $hosts) 1) (le (len $hosts) 16)) -}}
+  {{- fail "sandbox.ssh.hosts must list 1 to 16 host names." -}}
+{{- end -}}
+{{- range $hosts -}}
+  {{- if not (and (kindIs "string" .) (regexMatch `^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$` .)) -}}
+    {{- fail (printf "sandbox.ssh.hosts: %v is not a host name." .) -}}
+  {{- end -}}
+{{- end -}}
+{{- dict "enabled" $enabled "path" $path "hosts" $hosts "active" (and $enabled (not (kindIs "invalid" .sharedHome)) (not (empty .sharedHome))) | toJson -}}
+{{- end -}}
+
+{{- define "sandbox.gitConfigMap" -}}
+{{- printf "%s-sandbox-git" (include "sandbox.controllerName" . | trunc 49 | trimSuffix "-") -}}
+{{- end -}}
+
+{{- /* The generated system Git config; controller/ssh.mjs sandboxGitConfig produces the same text. */ -}}
+{{- define "sandbox.gitConfig" -}}
+[include]
+	path = /etc/gitconfig
+{{- range . }}
+[url "git@{{ . }}:"]
+	insteadOf = https://{{ . }}/
+{{- end }}
+[core]
+	sshCommand = ssh -o StrictHostKeyChecking=yes -o BatchMode=yes
+{{ end -}}
+
 {{- define "sandbox.workspaceProfiles" -}}
 {{- $profiles := include "sandbox.rawWorkspaceProfiles" . | fromJson -}}
 {{- /* Every sandbox pod carries the MCP relay, so agents always reach Paseo's MCP tools. */ -}}
@@ -292,6 +346,20 @@ The resolved profile is validated as before and written to the controller config
     {{- end -}}
     {{- $_ := set $profile.sharedHome "mounts" $mounts -}}
     {{- $_ := unset $profile.sharedHome "providers" -}}
+  {{- end -}}
+  {{- /* SSH keys from the shared home (controller/ssh.mjs), on by default. */ -}}
+  {{- $ssh := include "sandbox.ssh" (dict "values" $profile.ssh "sharedHome" $profile.sharedHome) | fromJson -}}
+  {{- $_ := unset $profile "ssh" -}}
+  {{- if $ssh.active -}}
+    {{- /* The SSH directory must not be reachable through another shared-home mount (controller/ssh.mjs). */ -}}
+    {{- $taken := list ".paseo" ".paseo-sandbox" ".claude" ".codex" -}}
+    {{- range (default list $profile.sharedHome.mounts) -}}{{- $taken = append $taken .subPath -}}{{- end -}}
+    {{- range $taken := $taken -}}
+      {{- if or (eq $taken $ssh.path) (hasPrefix (printf "%s/" $taken) $ssh.path) (hasPrefix (printf "%s/" $ssh.path) $taken) -}}
+        {{- fail (printf "sandbox.ssh.path %s overlaps %s on the shared home. Point it at a directory no other mount exposes." $ssh.path $taken) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- $_ := set $profile "ssh" (dict "path" $ssh.path "hosts" $ssh.hosts "gitConfigMap" (include "sandbox.gitConfigMap" $)) -}}
   {{- end -}}
   {{- if hasKey $profile "sessionPersistence" -}}
     {{- fail "Move profile.sessionPersistence storage settings to controller.sessionStorage; Claude and Codex session persistence is required." -}}

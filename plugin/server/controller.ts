@@ -112,7 +112,7 @@ export const stopSandbox = (c: Connection, workspaceId: string) => call(c, "DELE
 export async function ensureSandbox(
   c: Connection & { profile: string; privileged?: boolean },
   workspaceId: string,
-  paths: { root: string; gitDir: string | null; git: GitLayout },
+  paths: { root: string; gitDir: string | null; git: GitLayout; ssh?: string[] },
   { timeoutMs = 25_000, intervalMs = 1000, credentialRevision }: { timeoutMs?: number; intervalMs?: number; credentialRevision?: string } = {},
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -120,6 +120,8 @@ export async function ensureSandbox(
     profile: c.profile, privileged: c.privileged, root: paths.root, ...(paths.gitDir ? { gitDir: paths.gitDir } : {}),
     // The pod mounts this layout's code-execution paths read-only; the controller refuses launches without it.
     git: paths.git,
+    // SSH file names only (never contents), which the pod mounts read-only from the shared home.
+    ...(paths.ssh && { ssh: paths.ssh }),
     // Lets the controller refuse a warm pod built from older provider credentials and start cold.
     ...(credentialRevision ? { credentialRevision } : {}),
   };

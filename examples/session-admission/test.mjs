@@ -128,6 +128,13 @@ for (const [make, change] of [
   if (process.env.DEBUG_CASE) console.error("case", String(change));
   dryRun(pod, users.controller, { denied: gitDenied });
 }
+// This backend has no shared home, so SSH is off: the generated Git config volume is denied.
+{
+  const withGitConfig = sandbox();
+  withGitConfig.spec.volumes.push({ name: "sandbox-git", configMap: { name: `${controller}-sandbox-git` } });
+  withGitConfig.spec.containers[0].volumeMounts.push({ name: "sandbox-git", mountPath: "/etc/paseo/gitconfig", subPath: "gitconfig", readOnly: true });
+  dryRun(withGitConfig, users.controller, { denied: /SSH key files and the generated Git config/ });
+}
 // A later release's pods, with another tag of the same image, pass the policy in place during upgrades.
 const retagged = (pod) => { pod.spec.containers[0].image = pod.spec.containers[0].image.replace(/:[^:/@]+$/, ":v99.0.0"); return pod; };
 dryRun(retagged(controllerPod()), users.replicaSet);

@@ -33,7 +33,7 @@ So every sandbox pod, for every profile, mounts the Git directory read-only and 
 | Layout | In the main container |
 | --- | --- |
 | Linked worktree (`.git` file, how Paseo creates workspaces) | The Git directory is read-only. `objects` and `refs` are read-write. Reflogs (`logs`) are pod-local. `worktrees/` is a pod-local empty directory, so other workspaces' metadata stays out of sight and nothing written there reaches the daemon. The workspace's own `worktrees/<name>` (HEAD, index) is read-write, except its `commondir` and `gitdir` files and its pod-local `logs`. The checkout's `.git` file is read-only. |
-| Standalone checkout (`.git` directory) | `.git` is a read-only mount, so it can't be written or renamed away. `objects` and `refs` are read-write, and reflogs are pod-local. Its HEAD and index live in `.git` itself, so Git in such a sandbox is read-mostly: status, log, diff and creating branches work; commits and fetches don't. |
+| Standalone checkout (`.git` directory) | `.git` is a read-only mount, so it can't be written or renamed away. `objects` and `refs` are read-write, and reflogs are pod-local. Its HEAD and index live in `.git` itself, so Git in such a sandbox is read-mostly: status, log, diff and creating branches work; commits and fetches don't. The plugin logs a warning when it launches one. |
 | Not a Git checkout | Nothing. |
 
 In a linked worktree, `git commit`, `git fetch`, `git status` and branch work run as before. What fails in a sandbox:
@@ -42,7 +42,7 @@ In a linked worktree, `git commit`, `git fetch`, `git status` and branch work ru
 - deleting a packed branch or pruning packed remote branches: `git branch -d`, `git fetch --prune`;
 - shallow fetches that change the shallow boundary.
 
-Reflogs written in a sandbox stay in the pod: the daemon's Git appends to a reflog through any symlink in its path, so a sandbox must never be able to place one there. Changes the daemon makes to the Git directory while a sandbox runs are visible in it, except a rewritten `config` (after a relaunch) and reflogs.
+Reflogs written in a sandbox stay in the pod: the daemon's Git appends to a reflog through any symlink in its path, so a sandbox must never be able to place one there. Sandboxes turn off automatic gc and maintenance (`gc.auto=0`, `maintenance.auto=false`, set in the main container's environment), so no commit or fetch tries to pack refs in the read-only Git directory. They're appended to any `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n` you set in `sandbox.container.env` (for example a `url.*.insteadOf`), which keep their values and numbers. Those entries must be literal values, with a key and a value for every number below the count; the controller refuses anything else at startup. Every `GIT_*` variable the pod sets, and `GIT_SSH_COMMAND`, `GIT_SSH`, `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM` and `GIT_CONFIG_GLOBAL`, keep the pod's values over what a launch forwards from the daemon's environment. Changes the daemon makes to the Git directory while a sandbox runs are visible in it, except a rewritten `config` (after a relaunch) and reflogs.
 
 Because a sandbox doesn't see other workspaces' worktree metadata, Git there doesn't know about their HEAD, index or reflogs:
 - `git prune` or `git repack -a -d` in a sandbox can delete objects that only another workspace's index or detached HEAD still uses (`git gc` itself fails, as above);
@@ -80,6 +80,59 @@ Limits:
    - symlinks or hard links among them, and symlinks in `logs`, `refs`, `objects` and worktree admin directories.
 
    The launch checks catch links but not content.
+
+### SSH keys in sandboxes
+
+**Security trade-off.** With this on, which is the default, any agent in any sandbox can read the daemon's private SSH key and use it from inside the pod. It can also copy the key out. Use a dedicated deploy or machine key with the narrowest repository access that works, rather than a personal key. Keep only that key where sandboxes look, or turn the feature off.
+
+Sandboxes mount the daemon's SSH keys from the [shared home](#optional-shared-daemon-home), so agents can use Git over SSH with the daemon's access. It's set once for all backends:
+
+```yaml
+sandbox:
+  ssh:
+    enabled: true          # the default; false removes every SSH mount and the Git config
+    path: .ssh             # on the shared-home claim, the daemon's ~/.ssh by default
+    hosts: [github.com]    # https://<host>/ remotes go over SSH
+```
+
+To expose a dedicated key only, put it in its own directory, such as `~/.ssh/paseo-sandbox/` with its `.pub` and a `known_hosts`, and set `path: .ssh/paseo-sandbox`.
+
+SSH keys need a shared home; without one they stay off, and the release notes warn.
+
+**What a sandbox gets.** Before each launch and warm pod, the Paseo plugin lists that directory. It reads names and file metadata only, never contents. It offers:
+- private keys named `id_*` that have a matching `.pub`;
+- those `.pub` files;
+- `known_hosts`;
+- `config`.
+
+Agent sockets, `authorized_keys` and anything else in the directory are never mounted, and nothing is mounted without a private key.
+
+Each file is mounted read-only, by itself, at `~/.ssh/<name>` in the main container. The Docker sidecar, other sidecars and init containers never get them. The main container also gets a generated Git config, which `GIT_CONFIG_SYSTEM` points at. That config:
+- includes the image's own `/etc/gitconfig`;
+- rewrites `https://<host>/` to `git@<host>:` for each configured host;
+- runs ssh with `StrictHostKeyChecking=yes` and `BatchMode=yes`.
+
+A `core.sshCommand` or `url.*.insteadOf` in a mounted `~/.gitconfig` takes precedence over it. Every https fetch from a configured host, including public dependencies, then uses the key.
+
+**Refused or skipped.** The plugin refuses the launch while a private key can be read or written by group or others: run `chmod 600` on it. It leaves out, with a warning, any file that is a symlink, isn't a regular file, isn't owned by the daemon user, or has other hard links, and a `config`, `known_hosts` or `.pub` writable by others (`chmod go-w`). A key is left out with its `.pub`. ssh in the sandbox runs as the daemon's UID, as the shared home requires, so 0600 keys work over the read-only mount.
+
+**Warned.** A configured host missing from `known_hosts` is named in a warning, with no key or fingerprint. Git over SSH to it fails in sandboxes until you add it on the daemon, for example `ssh-keyscan github.com >> ~/.ssh/known_hosts`, after checking the fingerprint.
+
+The admission policies allow these mounts only read-only and only in the main container. The Docker guest guard also denies them, and every backend's session-claim policy denies the Git config, when the backend doesn't enable SSH. `sandbox.ssh.path` may not overlap another shared-home mount, worktree or repository storage, or Paseo's and the harnesses' directories, so nothing else exposes the SSH directory to a sandbox.
+
+The daemon's environment can't override the sandbox's Git config: `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_COUNT`, `GIT_CONFIG_PARAMETERS`, `GIT_SSH` and `GIT_SSH_COMMAND` keep the sandbox's own values.
+
+The daemon's `config` is mounted as it is. Settings that refer to things a sandbox doesn't have don't work there:
+- an `IdentityFile` not named `id_*`;
+- `Include` files;
+- a `ControlPath` under `~/.ssh`;
+- a `ProxyCommand` the image lacks.
+
+Keep a dedicated directory with a simple `config`, or none, for sandboxes.
+
+A running sandbox keeps the files it started with until it is relaunched. Unclaimed warm pods are replaced when the files change. To rotate a key, replace it on the daemon and relaunch running sandboxes. Before deleting a key, stop sandboxes that mount it: a missing file at a mounted name makes the kubelet create an empty directory there, which the plugin then skips with a warning.
+
+**Upgrade.** Enabling SSH (the default when a shared home is configured) changes every profile's settings. Sandboxes running before the upgrade report "Profile settings changed" until they are stopped and launched again, and warm pods are replaced. Check key permissions (`chmod 600 ~/.ssh/id_*`) first: a launch is refused while a private key is readable by others. Other unusual files, such as a symlinked `config` or a group-writable `known_hosts`, are skipped with a warning.
 
 ### Optional shared daemon home
 

@@ -30,8 +30,9 @@ const [kubeconfig, node, controllerImage] = process.argv.slice(2);
 if (!kubeconfig || !node || !controllerImage) throw new Error("Usage: e2e-warm-session.mjs <kubeconfig> <kind node> <controller image>");
 const runtime = process.env.CONTAINER_RUNTIME ?? "docker";
 const chart = fileURLToPath(new URL("../../charts/paseo-sandboxes", import.meta.url));
-// Debian with Git and bash, so the sandbox can commit and fetch.
-const workspaceImage = process.env.E2E_WORKSPACE_IMAGE ?? "buildpack-deps:bookworm-scm";
+// Debian with Git, ssh and bash, and a paseo user (UID 1000, home /home/paseo) as sandbox images have,
+// since ssh finds ~/.ssh through the user's passwd entry: .github/e2e/workspace.Dockerfile.
+const workspaceImage = process.env.E2E_WORKSPACE_IMAGE ?? "paseo-e2e-workspace:1";
 const dockerImage = process.env.E2E_DOCKER_IMAGE ?? "docker:28.5.2-dind";
 const home = "/tmp/paseo-home";
 const worktrees = "/home/paseo/.paseo/worktrees";
@@ -128,7 +129,8 @@ function storage(namespace) {
     chown 10001:1000 /e2e/${namespace}/sessions/data && chmod 2700 /e2e/${namespace}/sessions/data
     chown 1000:1000 /e2e/data /e2e/data/src /e2e/data/worktrees /e2e/data/worktrees/abcd1234`);
   // Separate claims, as in real installations: a pod cannot mount one claim as two volumes.
-  for (const [name, path] of [["sessions", `/e2e/${namespace}/sessions`], ["worktrees", "/e2e/data"], ["repositories", "/e2e/data"]]) {
+  for (const [name, path] of [["sessions", `/e2e/${namespace}/sessions`], ["worktrees", "/e2e/data"], ["repositories", "/e2e/data"],
+    ["home", "/e2e/home"]]) {
     apply({
       apiVersion: "v1", kind: "PersistentVolume", metadata: { name: `e2e-${namespace}-${name}` },
       spec: {
@@ -172,6 +174,9 @@ async function install(id, port) {
         warmPoolCount: 1,
         idleMinutes: 0,
         container: { securityContext: security },
+        // The daemon's home, with its SSH keys (sandbox.ssh is on by default; these hosts go over SSH).
+        sharedHome: { claimName: "home", mounts: [{ subPath: ".e2e-marker", mountPath: "/home/paseo/.e2e-marker", access: "ro" }] },
+        ssh: { hosts: [sshServer.host, sshServer.alias] },
       },
       profile: {
         id,
@@ -351,9 +356,10 @@ async function gitChecks(id, port, root, name) {
       git -c user.email=s@example.invalid -c user.name=s commit -qm sandbox && echo committed
     git fetch -q origin && echo fetched
     git branch "sandbox-$(date +%s%N)" && echo branched
-    git status --porcelain >/dev/null && echo status-ok`);
+    git status --porcelain >/dev/null && echo status-ok
+    [ "$(git config --get gc.auto)" = 0 ] && [ "$(git config --get maintenance.auto)" = false ] && echo auto-gc-off`);
   assert.equal(result.code, 0, result.stderr);
-  assert.deepEqual(result.stdout.trim().split("\n"), ["committed", "fetched", "branched", "status-ok"],
+  assert.deepEqual(result.stdout.trim().split("\n"), ["committed", "fetched", "branched", "status-ok", "auto-gc-off"],
     `${id}: the sandbox can't write the Git directory and can still commit, fetch and branch`);
   // Other worktrees' admin directories are a pod-local directory: nothing planted there reaches the daemon.
   // Reflogs are pod-local too: a symlink planted there never reaches the daemon's Git.
@@ -362,16 +368,94 @@ async function gitChecks(id, port, root, name) {
   console.log(`${id}: sandbox Git metadata protected; commit, fetch and branch work`);
 }
 
+// An SSH Git server in the cluster, reachable under two names. The daemon's known_hosts lists only the
+// first, so strict host key checking refuses the second. Keys are generated for the test.
+const sshServer = { namespace: "ssh", host: "git-ssh.ssh.svc", alias: "git-ssh-alias.ssh.svc" };
+function sshFixture() {
+  const dir = join(work, "ssh");
+  run("mkdir", ["-p", dir]);
+  for (const key of ["client", "host"]) run("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", `e2e-${key}`, "-f", join(dir, key)]);
+  const hostKey = readFileSync(join(dir, "host.pub"), "utf8").split(" ").slice(0, 2).join(" ");
+  writeFileSync(join(dir, "known_hosts"), `${sshServer.host} ${hostKey}\n`);
+  // The daemon's home on the shared-home claim, with its ~/.ssh as ssh requires it.
+  onNode("mkdir -p /e2e/home/.ssh && touch /e2e/home/.e2e-marker");
+  for (const [from, to] of [["client", "id_ed25519"], ["client.pub", "id_ed25519.pub"], ["known_hosts", "known_hosts"]]) {
+    run(runtime, ["cp", join(dir, from), `${node}:/e2e/home/.ssh/${to}`]);
+  }
+  onNode(`set -e; chown -R 1000:1000 /e2e/home; chmod 0700 /e2e/home/.ssh; chmod 0600 /e2e/home/.ssh/id_ed25519
+    chmod 0644 /e2e/home/.ssh/id_ed25519.pub /e2e/home/.ssh/known_hosts`);
+  kubectl("create", "namespace", sshServer.namespace);
+  kubectl("-n", sshServer.namespace, "create", "secret", "generic", "keys",
+    "--from-file", `ssh_host_ed25519_key=${join(dir, "host")}`, "--from-file", `authorized_keys=${join(dir, "client.pub")}`);
+  apply({
+    apiVersion: "apps/v1", kind: "Deployment", metadata: { name: "git-ssh", namespace: sshServer.namespace },
+    spec: {
+      selector: { matchLabels: { app: "git-ssh" } },
+      template: {
+        metadata: { labels: { app: "git-ssh" } },
+        spec: {
+          containers: [{
+            name: "sshd", image: "alpine:3.20",
+            command: ["sh", "-c", `set -e
+              apk add --no-cache openssh-server git >/dev/null
+              adduser -D -s /bin/sh git && passwd -u git >/dev/null 2>&1 || sed -i 's/^git:!/git:*/' /etc/shadow
+              install -d -o git -g git -m 700 /home/git/.ssh
+              install -o git -g git -m 600 /keys/authorized_keys /home/git/.ssh/authorized_keys
+              install -m 600 /keys/ssh_host_ed25519_key /etc/ssh/ssh_host_ed25519_key
+              git init -q --bare -b main /home/git/repo.git
+              git -c user.email=e2e@example.invalid -c user.name=e2e -C /tmp init -q -b main seed
+              git -C /tmp/seed -c user.email=e2e@example.invalid -c user.name=e2e commit -q --allow-empty -m seed
+              git -C /tmp/seed push -q /home/git/repo.git main
+              chown -R git:git /home/git/repo.git
+              exec /usr/sbin/sshd -D -e -h /etc/ssh/ssh_host_ed25519_key`],
+            volumeMounts: [{ name: "keys", mountPath: "/keys", readOnly: true }],
+            readinessProbe: { tcpSocket: { port: 22 }, periodSeconds: 2 },
+          }],
+          volumes: [{ name: "keys", secret: { secretName: "keys" } }],
+        },
+      },
+    },
+  });
+  for (const name of ["git-ssh", "git-ssh-alias"]) {
+    apply({ apiVersion: "v1", kind: "Service", metadata: { name, namespace: sshServer.namespace },
+      spec: { selector: { app: "git-ssh" }, ports: [{ port: 22, targetPort: 22 }] } });
+  }
+  kubectl("-n", sshServer.namespace, "rollout", "status", "deployment/git-ssh", "--timeout=300s");
+}
+
+// From inside the sandbox: the daemon's key is mounted read-only, Git reaches an https:// remote of a
+// configured host over SSH with it, and a host missing from known_hosts is refused. The Docker sidecar
+// never sees the keys.
+async function sshChecks(id, port, root, dockerPod) {
+  const result = await exec(port, "ws", root, `set -u
+    git ls-remote https://${sshServer.host}/repo.git >/dev/null 2>&1 && echo ssh-fetch-ok
+    git ls-remote https://${sshServer.alias}/repo.git >/dev/null 2>&1 && echo unknown-host-accepted
+    (printf '' >> /home/paseo/.ssh/id_ed25519) 2>/dev/null && echo key-writable
+    test -r /home/paseo/.ssh/id_ed25519 && echo key-readable
+    ls /home/paseo/.ssh | tr '\n' ' '; echo`);
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(result.stdout.trim().split("\n"), ["ssh-fetch-ok", "key-readable", "id_ed25519 id_ed25519.pub known_hosts"],
+    `${id}: Git reaches the SSH remote with the read-only key, and refuses an unknown host`);
+  if (dockerPod) {
+    const sidecar = run("kubectl", ["--kubeconfig", kubeconfig, "-n", "docker", "exec", dockerPod, "-c", "docker", "--",
+      "ls", "/home/paseo/.ssh"], { allowFailure: true });
+    assert.notEqual(sidecar.status, 0, `${id}: the Docker sidecar has no SSH keys`);
+  }
+  console.log(`${id}: Git over SSH works with the read-only key; unknown hosts are refused`);
+}
+
 async function steps(id, port, stops) {
   const namespace = id;
   const privileged = id === "docker";
   const reservation = () => randomBytes(16).toString("hex");
   const checkout = preparedCheckout;
   const revision = "a".repeat(64);
-  const publish = (reservations) => call(port, "PUT", "/v1/warm-pool", { profile: id, credentialRevision: revision, reservations })
+  // The SSH files the plugin would discover in the daemon's ~/.ssh (names only).
+  const ssh = ["id_ed25519", "id_ed25519.pub", "known_hosts"];
+  const publish = (reservations) => call(port, "PUT", "/v1/warm-pool", { profile: id, credentialRevision: revision, reservations, ssh })
     .then(({ reservations: states }) => Object.fromEntries(states.map((entry) => [entry.id, entry.state])));
   const launch = (root) => call(port, "PUT", "/v1/sandboxes/ws",
-    { profile: id, privileged, root, gitDir, git: { layout: "linked", admin: root.split("/").at(-1) } });
+    { profile: id, privileged, root, gitDir, git: { layout: "linked", admin: root.split("/").at(-1) }, ssh });
   // Like the daemon, keep publishing the current reservations so the inventory never expires.
   let current = [];
   const publisher = setInterval(() => void publish(current).catch(() => undefined), 5_000);
@@ -444,6 +528,7 @@ async function steps(id, port, stops) {
   assert.deepEqual(setup.stdout.trim().split("\n"), ["source-checkout", "source-read-only", "git-read-only", first.id]);
   // 3c. The warm pod mounted the admin directory where it was parked; the claim moved it, and Git works.
   await gitChecks(id, port, first.root, first.id);
+  await sshChecks(id, port, first.root, privileged && claimed.metadata.name);
 
   // 4. Replenish: the consumed reservation is reported assigned, a new one gets a new warm pod.
   const second = checkout(reservation());
@@ -474,6 +559,7 @@ async function steps(id, port, stops) {
 
   // The cold pod mounts the admin directory from worktrees/, where the claim left it.
   await gitChecks(`${id} cold`, port, first.root, first.id);
+  await sshChecks(`${id} cold`, port, first.root, privileged && sandbox);
 
   // 6. The same session IDs resume at the harness paths in the replacement pod.
   const resume = await exec(port, "ws", first.root, `set -e
@@ -523,6 +609,7 @@ let relay;
 try {
   relay = mcpUpstream();
   await gitFixture();
+  sshFixture();
   await install("standard", 18443);
   await install("docker", 18444);
   await scenario("standard", 18443);

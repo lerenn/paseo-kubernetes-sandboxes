@@ -1,6 +1,8 @@
 import { validateOptionalMounts } from "./profile-mounts.mjs";
 import { knownSessionHarness, sessionControllerUID, sessionMappings, sessionMount, sessionVolume } from "./session-storage.mjs";
 import { parseUpstream, relayShape } from "./mcp-relay.mjs";
+import { validateSsh } from "./ssh.mjs";
+import { composeGitEnvironment } from "./pod.mjs";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { posix } from "node:path";
 
@@ -162,6 +164,9 @@ function validateProfile(name, profile) {
   validateVolume(profile.worktree);
   if (profile.repository) validateVolume(profile.repository);
   if (profile.sharedHome !== undefined) validateSharedHome(profile);
+  validateSsh(profile);
+  // GIT_CONFIG_* in container.env must compose with the sandbox's Git settings (controller/pod.mjs).
+  composeGitEnvironment(profile.container?.env ?? []);
   validateOptionalMounts(profile);
   if (profile.sessionPersistence !== undefined) {
     const { claimName, gid, harnesses } = profile.sessionPersistence ?? {};
@@ -211,6 +216,8 @@ function profileInfo(id, profile) {
     label: privileged && profile.appendPrivilegedSuffix !== false ? `${label} (privileged)` : label,
     privileged,
     ...(profile.description && { description: profile.description.trim() }),
+    // Where the plugin finds the SSH files to offer, and which hosts Git reaches over SSH.
+    ...(profile.ssh && { ssh: { path: profile.ssh.path, hosts: profile.ssh.hosts } }),
     ...(profile.warmPoolCount > 0 && { warmPoolCount: profile.warmPoolCount }),
     resources: [
       containerResources("main", "main", profile.container?.resources),

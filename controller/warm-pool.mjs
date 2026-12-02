@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { KubernetesError } from "./kubernetes.mjs";
 import { buildPod, sameGitAdmin, label } from "./pod.mjs";
+import { parseSshFiles, sshMounts } from "./ssh.mjs";
 import { absolutePath, pathsOverlap, podProfileRevision, profileRevision } from "./policy.mjs";
 
 // Every warm pod is built for one prepared checkout reserved on the Paseo daemon, with the same
@@ -50,7 +51,7 @@ export function strandedClaims(pods) {
 
 // Bumped when buildPod's output changes for the same profile, so unclaimed warm pods built by an
 // older controller are replaced instead of claimed. Assigned pods are never affected.
-const podShape = "git-protection-1";
+const podShape = "git-protection-2";
 
 export function podReady(pod) {
   return !pod.metadata.deletionTimestamp &&
@@ -125,8 +126,10 @@ export function createWarmPool({ kube, owner, selector, owns, storage, effective
     return profileRevision([base, effectiveMounts(principal, profileName), podShape]);
   }
 
-  // A launch matches a warm pod only for the same checkout and Git metadata, including its admin directory.
-  const matches = (pod, { root, gitDir, git }) =>
+  // A launch matches a warm pod only for the same checkout and Git metadata, including its admin
+  // directory, and the same SSH files.
+  const matches = (pod, { root, gitDir, git }, sshFiles) =>
+    pod.metadata.annotations?.["paseo.dev/ssh-files"] === sshFiles &&
     pod.metadata.annotations?.["paseo.dev/worktree"] === root &&
     pod.metadata.annotations?.["paseo.dev/repository"] === (gitDir ?? "") &&
     pod.metadata.annotations?.["paseo.dev/git-layout"] === (git?.layout ?? "") &&
@@ -149,7 +152,7 @@ export function createWarmPool({ kube, owner, selector, owns, storage, effective
         pending.delete(id);
         continue;
       }
-      if (reservation && live(pod) && matches(pod, reservation) &&
+      if (reservation && live(pod) && matches(pod, reservation, sshMounts(current.profile, current.ssh).join(",")) &&
           pod.metadata.annotations?.["paseo.dev/pool-revision"] === revision) {
         states.set(id, podReady(pod) ? "ready" : "starting");
         pending.delete(id);
@@ -163,7 +166,7 @@ export function createWarmPool({ kube, owner, selector, owns, storage, effective
       // A claimed checkout whose pod is gone starts cold at launch.
       if (reservation.claimed) continue;
       const pod = buildPod(`sbx-${randomUUID().replaceAll("-", "")}`, principal, profileName, current.profile,
-        reservation, owner, undefined, effectiveMounts(principal, profileName));
+        { ...reservation, ssh: current.ssh }, owner, undefined, effectiveMounts(principal, profileName));
       pod.metadata.labels[label.pool] = profileName;
       pod.metadata.labels[label.reservation] = reservation.id;
       pod.metadata.annotations["paseo.dev/pool-revision"] = revision;
@@ -175,16 +178,18 @@ export function createWarmPool({ kube, owner, selector, owns, storage, effective
   return {
     assigned,
     withProfile: locked,
-    async publish(principal, profileName, profile, input, credentialRevision) {
+    async publish(principal, profileName, profile, input, credentialRevision, ssh) {
       return locked(principal, profileName, async () => {
         const id = key(principal, profileName);
         let reservations;
+        let sshFiles;
         try {
           if (!/^[a-f0-9]{64}$/.test(credentialRevision ?? "")) throw new Error("Invalid provider revision.");
           reservations = parseReservations(input, profile.warmPoolCount);
+          sshFiles = parseSshFiles(ssh);
           // Validate every checkout against the profile's volumes before creating any pod.
           for (const reservation of reservations) {
-            buildPod("sbx-validate", principal, profileName, profile, reservation, owner);
+            buildPod("sbx-validate", principal, profileName, profile, { ...reservation, ssh: sshFiles }, owner);
           }
         } catch (error) {
           // An invalid inventory stops claims and retires this profile's unassigned pods.
@@ -194,7 +199,7 @@ export function createWarmPool({ kube, owner, selector, owns, storage, effective
         {
           const previous = inventory.get(id);
           inventory.set(id, {
-            reservations, profile, principal, profileName, states: previous?.states ?? new Map(),
+            reservations, profile, principal, profileName, ssh: sshFiles, states: previous?.states ?? new Map(),
             revision: profileRevision([podProfileRevision(profile), credentialRevision]),
             validUntil: Date.now() + inventoryTtlMs,
           });
@@ -230,7 +235,7 @@ export function createWarmPool({ kube, owner, selector, owns, storage, effective
         if (!current || current.validUntil <= Date.now()) return null;
         const revision = desiredRevision(current, principal, profileName, credentialRevision);
         for await (const pod of list(principal, `${label.pool}=${profileName},!${label.assignment}`)) {
-          if (!owns(pod, principal) || !live(pod) || !matches(pod, paths) ||
+          if (!owns(pod, principal) || !live(pod) || !matches(pod, paths, sshMounts(current.profile, paths.ssh).join(",")) ||
               !current.reservations.some(({ id }) => id === pod.metadata.labels?.[label.reservation]) ||
               pod.metadata.annotations?.["paseo.dev/pool-revision"] !== revision) continue;
           try {

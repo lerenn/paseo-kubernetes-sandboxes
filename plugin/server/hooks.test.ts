@@ -47,6 +47,20 @@ test("the wrap uses shared paths and forwards only environment names", async () 
   ]);
 });
 
+test("a launch sends the SSH file names its profile offers, and none when the profile doesn't", async () => {
+  const seen: unknown[] = [];
+  const ensure: HookDeps["ensure"] = async (_settings, _workspace, paths) => { seen.push(paths.ssh); };
+  const sshFiles = async () => ["id_ed25519", "id_ed25519.pub", "known_hosts"];
+  await wrapFor({ ...deps, ensure, sshFiles,
+    profiles: async () => [{ id: "standard", label: "Pod", privileged: false, ssh: { path: ".ssh", hosts: ["github.com"] } }] }, launch);
+  await wrapFor({ ...deps, ensure, sshFiles, profiles: async () => [{ id: "standard", label: "Pod", privileged: false }] }, launch);
+  await wrapFor({ ...deps, ensure, sshFiles, profiles: async () => { throw new Error("Gateway down"); } }, launch);
+  assert.deepEqual(seen, [["id_ed25519", "id_ed25519.pub", "known_hosts"], undefined, undefined]);
+  // A refusal (such as a key others can read) fails the launch rather than starting without the setting.
+  await assert.rejects(wrapFor({ ...deps, ensure, sshFiles: async () => { throw new Error("chmod 600"); },
+    profiles: async () => [{ id: "standard", label: "Pod", privileged: false, ssh: { path: ".ssh", hosts: ["github.com"] } }] }, launch), /chmod 600/);
+});
+
 test("an opted-in launch fails closed on controller or repository errors", async () => {
   await assert.rejects(wrapFor({ ...deps, ensure: async () => { throw new Error("unavailable"); } }, launch), /could not start the sandbox/);
   await assert.rejects(wrapFor({ ...deps, repo: async () => { throw new Error("bad .git"); } }, launch), /could not read the workspace repository/);

@@ -48,6 +48,12 @@ sandbox:
   #     claimName: approved-datasets
   #     subPath: samples/v1
   #     mountPath: /home/paseo/mounts/sample-data
+  # SSH keys from the shared home, read-only in every sandbox (on by default; needs sharedHome). Any agent
+  # can read and use the key: use a dedicated deploy key. See docs/setup-advanced.md#ssh-keys-in-sandboxes.
+  # ssh:
+  #   enabled: true
+  #   path: .ssh
+  #   hosts: [github.com]
   container:
     securityContext:
       runAsNonRoot: true

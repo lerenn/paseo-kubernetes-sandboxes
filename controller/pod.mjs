@@ -2,6 +2,7 @@ import { sessionFinalizer, sessionMappings, sessionSlotSubPath, sessionMount, se
 import { readFileSync } from "node:fs";
 import { mountMappings } from "./profile-mounts.mjs";
 import { relayShape } from "./mcp-relay.mjs";
+import { addSsh, sshMounts } from "./ssh.mjs";
 import { credentialFiles, pathsOverlap, podProfileRevision, sharedHomeVolume, volumeSubPath } from "./policy.mjs";
 
 const dockerShape = JSON.parse(readFileSync(new URL(
@@ -90,6 +91,56 @@ function addMcpRelay(relay, sidecars, volumes) {
 // a pod-local empty directory.
 export const writableGitPaths = ["objects", "refs"];
 export const gitWorktreesVolume = "git-worktrees";
+// Git settings for every sandbox with Git metadata, from the environment, which takes precedence over
+// every config file: no automatic gc or maintenance, which would try to pack refs in the read-only Git
+// directory after a commit or fetch.
+// An administrator's own GIT_CONFIG_COUNT/KEY_n/VALUE_n in container.env (such as a url.insteadOf) are
+// kept, and these are appended after them.
+export const sandboxGitSettings = Object.freeze([["gc.auto", "0"], ["maintenance.auto", "false"]]);
+const gitConfigName = /^GIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+)$/;
+
+// The main container's environment with the sandbox Git settings composed into any GIT_CONFIG_* entries
+// the profile sets. Refuses entries Git would read inconsistently: a missing or non-literal count, or
+// keys and values that don't match it.
+export function composeGitEnvironment(env = []) {
+  const own = env.filter(({ name }) => gitConfigName.test(name));
+  const literal = (name) => {
+    const entry = own.find((item) => item.name === name);
+    if (!entry) return undefined;
+    if (typeof entry.value !== "string" || entry.valueFrom !== undefined) {
+      throw new Error(`container.env ${name} must be a literal value to combine with the sandbox's Git settings.`);
+    }
+    return entry.value;
+  };
+  let count = 0;
+  if (own.length) {
+    const value = literal("GIT_CONFIG_COUNT");
+    if (value === undefined || !/^(0|[1-9][0-9]?)$/.test(value)) {
+      throw new Error("container.env sets GIT_CONFIG_KEY_n or GIT_CONFIG_VALUE_n without a GIT_CONFIG_COUNT from 0 to 99.");
+    }
+    count = Number(value);
+    const expected = new Set(["GIT_CONFIG_COUNT", ...Array.from({ length: count }, (_, i) => [`GIT_CONFIG_KEY_${i}`, `GIT_CONFIG_VALUE_${i}`]).flat()]);
+    if (own.length !== expected.size || own.some(({ name }) => !expected.has(name)) ||
+        [...expected].some((name) => literal(name) === undefined)) {
+      throw new Error(`container.env GIT_CONFIG_KEY_n and GIT_CONFIG_VALUE_n must be set for every n below GIT_CONFIG_COUNT (${count}), and only those.`);
+    }
+  }
+  return [
+    ...env.filter(({ name }) => !gitConfigName.test(name)),
+    ...own.filter(({ name }) => name !== "GIT_CONFIG_COUNT"),
+    ...sandboxGitSettings.flatMap(([key, value], index) => [
+      { name: `GIT_CONFIG_KEY_${count + index}`, value: key }, { name: `GIT_CONFIG_VALUE_${count + index}`, value },
+    ]),
+    { name: "GIT_CONFIG_COUNT", value: String(count + sandboxGitSettings.length) },
+  ];
+}
+
+// Git variables a launch's forwarded environment may not replace: the pod's own (unset or composed)
+// values win, so a client can't drop the sandbox's Git settings, config files or ssh command.
+export const keptGitEnvironment = Object.freeze(["GIT_CONFIG_PARAMETERS", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM",
+  "GIT_CONFIG_GLOBAL", "GIT_SSH_COMMAND", "GIT_SSH", "GIT_CONFIG_COUNT"]);
+export const keptEnvironmentFor = (pod) => [...new Set([...keptGitEnvironment,
+  ...(pod.spec.containers.find(({ name }) => name === "main")?.env ?? []).map(({ name }) => name).filter((name) => /^GIT_/.test(name))])];
 export const gitLogsVolume = "git-logs";
 export const gitAdminLogsVolume = "git-admin-logs";
 // Whether two git-admin annotations name the same admin directory: a warm pod records where it was
@@ -117,7 +168,7 @@ export function parseGitLayout(git, gitDir) {
   throw new Error("This controller requires the workspace's Git layout. Upgrade the Paseo Kubernetes Sandbox plugin and the Gateway to v0.8.10 or later.");
 }
 
-export function buildPod(name, principal, profileName, profile, { root, gitDir, git }, owner, trustedMounts, optionalMounts = []) {
+export function buildPod(name, principal, profileName, profile, { root, gitDir, git, ssh }, owner, trustedMounts, optionalMounts = []) {
   const volumes = [];
   const volumeMounts = [];
   function mount(name, volume, path) {
@@ -233,6 +284,12 @@ export function buildPod(name, principal, profileName, profile, { root, gitDir, 
     workingDir: root,
     volumeMounts: [...(profile.container?.volumeMounts ?? []), ...volumeMounts],
   });
+  if (layout && layout.layout !== "none") {
+    main.env = composeGitEnvironment(main.env);
+  }
+  // SSH key files from the shared home, read-only and in main only (controller/ssh.mjs).
+  const sshFiles = sshMounts(profile, ssh);
+  addSsh(profile, sshFiles, main, volumes, sharedHomeVolume);
   const sidecars = (profile.sidecars ?? []).map(restrictedContainer);
   if (profile.docker?.enabled) addDocker(profile.docker, worktreeMount, main, sidecars, volumes);
 
@@ -252,6 +309,7 @@ export function buildPod(name, principal, profileName, profile, { root, gitDir, 
         "paseo.dev/worktree": root,
         "paseo.dev/repository": gitDir ?? "",
         "paseo.dev/git-layout": layout?.layout ?? "none",
+        "paseo.dev/ssh-files": sshFiles.join(","),
         "paseo.dev/git-admin": layout?.layout === "linked" ? `${layout.parked ? parkedAdmin : "worktrees"}/${layout.admin}` : "",
       },
     },
@@ -323,7 +381,9 @@ export function requiredProfileMounts(profile) {
   }
   // Use the pod builder for fixed volumes, omitting workspace-dependent mounts.
   const fixedProfile = { ...profile, docker: undefined };
-  const { spec } = buildPod("inventory", "inventory", "inventory", fixedProfile, { root: "/", git: { layout: "none" } },
+  // SSH files are discovered per launch (controller/ssh.mjs); show them with a key-name placeholder.
+  const { spec } = buildPod("inventory", "inventory", "inventory", fixedProfile,
+    { root: "/", git: { layout: "none" }, ...(profile.ssh && { ssh: ["config", "id_KEY", "id_KEY.pub", "known_hosts"] }) },
     { name: "inventory" }, []);
   if (profile.docker?.enabled) {
     const { socket, name, stateMounts } = dockerShape;
@@ -376,6 +436,11 @@ export function requiredProfileMounts(profile) {
       other.sandbox === row.sandbox && other.access === row.access && other.source === row.source);
     if (same) same.container = `${same.container}, ${row.container}`;
     else merged.push({ ...row });
+  }
+  for (const row of merged) {
+    for (const key of ["name", "label", "source", "destination", "sandbox"]) {
+      if (typeof row[key] === "string") row[key] = row[key].replaceAll("id_KEY", "id_*");
+    }
   }
   return merged;
 }
