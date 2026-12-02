@@ -189,7 +189,7 @@ Keep a dedicated directory with a simple `config`, or none, for sandboxes.
 
 A running sandbox keeps the files it started with until it is relaunched. Unclaimed warm pods are replaced when the files change. To rotate a key, replace it on the daemon and relaunch running sandboxes. Before deleting a key, stop sandboxes that mount it: a missing file at a mounted name makes the kubelet create an empty directory there, which the plugin then skips with a warning.
 
-**Upgrade.** Enabling SSH (the default when a shared home is configured) changes every profile's settings. Sandboxes running before the upgrade report "Profile settings changed" until they are stopped and launched again, and warm pods are replaced. Check key permissions (`chmod 600 ~/.ssh/id_*`) first: a launch is refused while a private key is readable by others. Other unusual files, such as a symlinked `config` or a group-writable `known_hosts`, are skipped with a warning.
+**Upgrade.** Enabling SSH (the default when a shared home is configured) changes every profile's settings. Sandboxes running before the upgrade are replaced at their next launch (see [When a profile changes](#profile-change)), and warm pods are replaced. Check key permissions (`chmod 600 ~/.ssh/id_*`) first: a launch is refused while a private key is readable by others. Other unusual files, such as a symlinked `config` or a group-writable `known_hosts`, are skipped with a warning.
 
 ### Optional shared daemon home
 
@@ -413,7 +413,7 @@ controllers:
       podSpec: {securityContext: {supplementalGroups: [1000]}}
 ```
 
-`sandbox` accepts `mcpRelay`, `worktree`, `repository`, `sharedHome`, `optionalMounts`, `sidecars`, `container`, `podSpec`, `idleMinutes` and `warmPoolCount`. Session storage stays per backend in `controllers.<id>.sessionStorage`, because each backend namespace has its own claim.
+`sandbox` accepts `mcpRelay`, `worktree`, `repository`, `sharedHome`, `optionalMounts`, `sidecars`, `container`, `podSpec`, `idleMinutes`, `warmPoolCount` and `profileChange`. Session storage stays per backend in `controllers.<id>.sessionStorage`, because each backend namespace has its own claim.
 
 A profile may set only:
 - `id`, `label`, `description` (one line of up to 200 characters, shown under the profile in **Execution**), `image` and `admission`;
@@ -791,3 +791,19 @@ An agent whose turn was cut short by the crash is reopened on the replacement an
 kubectl -n <namespace> get events --field-selector reason=SandboxFailed
 kubectl -n <namespace> logs deploy/<controller> | grep '"sandbox failed"'
 ```
+
+### When a profile changes
+<a name="profile-change"></a>
+
+Changing a profile (resources, environment, mounts, sidecars) restarts the controller with the new settings. Workspace pods built from the old settings are not refused any more. The next launch in such a workspace replaces its pod through the normal path: a `"sandbox deleted"` JSON line with reason `profile-changed`, a `SandboxDeleted` Event, and a replacement with the new settings. The daemon log and the workspace badge say `restarted (profile changed)`. An agent whose turn ended when the controller restarted is reopened on the new pod and told once: "The sandbox was restarted because its profile changed. Running processes and Docker containers were lost. Continue where you left off."
+
+Only settings that shape the pod count: a new label, description, idle time, warm-pool size or `profileChange` doesn't replace running sandboxes. (Sandboxes started before this release compare the whole profile, so any edit replaces them once.)
+
+By default (`profileChange: graceful`) a pod that still has a command open through Paseo (an agent's harness, a terminal, a script) keeps serving, new commands included, and is replaced at the first launch after they all end. Processes left running in the background and Docker containers don't count. Set `profileChange: immediate` on a profile (or in the sandbox-wide block) for settings that must apply at once, such as a removed mount or a tightened security context: its pods are replaced at the next launch even while commands run in them. A status check never replaces a pod with commands running. Stop a sandbox in Paseo to apply a change to it right away. Profile-change replacements don't count toward the crash-loop guard.
+
+Today a controller restart also ends the commands it was streaming, so after a profile change no command is running and the next launch replaces the pod.
+
+### When Paseo restarts an agent's process
+<a name="respawn"></a>
+
+Paseo can start an agent's harness again with the command it saved, for example when you send a message to an agent whose process ended, without running the plugin's launch hook. If the sandbox is gone by then (stopped, replaced after a crash, or never started after a profile change), the launcher asks the plugin, over a socket only the daemon user can open (`$PASEO_HOME/.kubernetes-sandbox/ensure.sock`), to start it again. The plugin runs the same launch as the hook, with all its checks, and the launcher retries once. If the plugin can't start it (for example the crash-loop guard holds it), the launcher prints why and exits 125. Agents opened before this release use their saved command without the socket until they are reopened. After a daemon restart, Paseo reopens agents through the launch hook, which also makes the socket usable again. With `profileChange: immediate`, a respawned harness that finds a stale pod restarts it like a launch would, even while other commands run in it.

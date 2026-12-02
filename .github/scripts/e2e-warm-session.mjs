@@ -618,7 +618,10 @@ async function steps(id, port, stops) {
   assert.equal(JSON.parse(kubectl("-n", namespace, "get", "pod", sandbox, "-o", "json")).metadata.uid,
     replacement.metadata.uid, "a controller restart keeps the workspace pod");
 
-  if (id === "standard") await crashRecovery(id, port, namespace, launch, starts, first.root);
+  if (id === "standard") {
+    await crashRecovery(id, port, namespace, launch, starts, first.root);
+    await profileChange(id, port, namespace, launch, starts, first.root);
+  }
 
   await call(port, "DELETE", "/v1/sandboxes/ws");
   await submoduleChecks(id, port, privileged);
@@ -802,6 +805,44 @@ async function crashRecovery(id, port, namespace, launch, starts, root) {
   });
   assert.deepEqual(starts.filter(({ replaced }) => replaced).map(({ replaced }) => replaced.reason), ["Evicted"]);
   console.log(`${id}: OOM-killed pod ${dead.metadata.uid} replaced by ${relaunched.metadata.uid}; crash loop held; evicted pod replaced.`);
+}
+
+// 9. A profile change (as GitOps would make it): the controller restarts with the new settings, and the
+// next launch replaces the workspace's pod built from the old ones, saying why, instead of refusing it.
+async function profileChange(id, port, namespace, launch, starts, root) {
+  const service = `${id}-sandbox-controller`;
+  const sandbox = sandboxName("e2e", "ws", service);
+  const current = () => JSON.parse(kubectl("-n", namespace, "get", "pod", sandbox, "-o", "json"));
+  const before = current();
+  const configMap = JSON.parse(kubectl("-n", namespace, "get", "configmap", service, "-o", "json"));
+  const config = JSON.parse(configMap.data["config.json"]);
+  const profile = config.profiles[id];
+  profile.container = { ...profile.container, resources: { ...profile.container?.resources, limits: { memory: "320Mi" } } };
+  configMap.data["config.json"] = JSON.stringify(config);
+  apply(configMap);
+  kubectl("-n", namespace, "rollout", "restart", `deployment/${service}`);
+  kubectl("-n", namespace, "rollout", "status", `deployment/${service}`, "--timeout=300s");
+  await forward(namespace, port);
+  starts.length = 0;
+  // Every launch answers while the old pod retires and the new one starts: never a 409.
+  const refusals = [];
+  const replaced = await eventually(`${id} relaunch after a profile change`, async () => {
+    const { sandbox: status } = await launch(root).catch((error) => {
+      if (/: 409 /.test(error.message)) refusals.push(error.message);
+      throw error;
+    });
+    const pod = status?.ready && current();
+    return pod && pod.metadata.uid !== before.metadata.uid && pod;
+  });
+  assert.deepEqual(refusals, [], "no launch was refused while the pod was replaced");
+  assert.deepEqual(starts.filter(({ replaced: r }) => r).map(({ replaced: r }) => r.reason), ["ProfileChanged"]);
+  assert.equal(replaced.spec.containers.find(({ name }) => name === "main").resources.limits.memory, "320Mi");
+  await eventually(`${id} profile-change event`, () =>
+    JSON.parse(kubectl("-n", namespace, "get", "events", "--field-selector", "reason=SandboxDeleted", "-o", "json")).items
+      .some(({ involvedObject, message }) => involvedObject.uid === before.metadata.uid && /Reason: profile-changed\./.test(message)));
+  const after = await exec(port, "ws", root, "echo ok");
+  assert.equal(after.stdout.trim(), "ok");
+  console.log(`${id}: a profile change replaced ${before.metadata.uid} with ${replaced.metadata.uid} at the next launch.`);
 }
 
 let relay;

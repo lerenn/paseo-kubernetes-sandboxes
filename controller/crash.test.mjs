@@ -103,3 +103,13 @@ test("a dead pod is replaced once; a replacement that dies within the window is 
   crashes.prune();
   assert.equal(crashes.replaced("ws"), undefined);
 });
+
+test("a pod replaced because its profile changed is reported like a crash but never starts a crash loop", () => {
+  let clock = 0;
+  const crashes = createCrashTracker({ now: () => clock });
+  crashes.replacing("ws", "p1", { reason: "ProfileChanged" });
+  assert.deepEqual(crashes.replaced("ws"), { reason: "ProfileChanged" });
+  // The replacement dies a minute later: an ordinary first crash, replaced.
+  clock += 60_000;
+  assert.equal(crashes.died("ws", "p2", { reason: "OOMKilled", container: "main" }), "replace");
+});

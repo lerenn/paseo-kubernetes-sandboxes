@@ -51,7 +51,7 @@ export async function claimOrCold(pool, principal, profileName, workspace, paths
 // Kubernetes Event, with only what the pod's labels and annotations already show.
 export const discardReasons = [
   "reservation-gone", "inventory-expired", "inventory-invalid", "no-inventory-after-restart", "pod-not-live",
-  "checkout-mismatch", "revision-mismatch", "idle-timeout", "stranded-claim", "deleted-by-request", "pod-failed",
+  "checkout-mismatch", "revision-mismatch", "idle-timeout", "stranded-claim", "deleted-by-request", "pod-failed", "profile-changed",
 ];
 const reasonText = {
   "reservation-gone": "its checkout is no longer reserved on the Paseo daemon",
@@ -65,6 +65,7 @@ const reasonText = {
   "stranded-claim": "its claim landed after the workspace's own pod had started",
   "deleted-by-request": "Paseo asked to stop it",
   "pod-failed": "the pod failed",
+  "profile-changed": "its profile changed; the next launch starts it with the new settings",
 };
 export function describeDiscard({ reason, detail }) {
   return `${reasonText[reason] ?? reason}${detail ? ` (${detail})` : ""}`;

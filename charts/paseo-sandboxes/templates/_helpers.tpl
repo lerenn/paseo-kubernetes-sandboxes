@@ -90,11 +90,11 @@ and each backend's profile adds only what makes it different. Merge rules:
 The resolved profile is validated as before and written to the controller config in the same shape.
 */ -}}
 {{- define "sandbox.sharedKeys" -}}
-{{- list "mcpRelay" "repository" "worktree" "sharedHome" "ssh" "optionalMounts" "sidecars" "container" "podSpec" "idleMinutes" "warmPoolCount" | toJson -}}
+{{- list "mcpRelay" "repository" "worktree" "sharedHome" "ssh" "optionalMounts" "sidecars" "container" "podSpec" "idleMinutes" "warmPoolCount" "profileChange" | toJson -}}
 {{- end -}}
 {{- define "sandbox.profileKeys" -}}
 {{- dict
-  "profile" (list "label" "description" "image" "admission" "docker" "appendPrivilegedSuffix" "container" "podSpec" "warmPoolCount" "idleMinutes" "optionalMounts" "sidecars" "mcpRelayEnabled")
+  "profile" (list "label" "description" "image" "admission" "docker" "appendPrivilegedSuffix" "container" "podSpec" "warmPoolCount" "idleMinutes" "profileChange" "optionalMounts" "sidecars" "mcpRelayEnabled")
   "container" (list "resources")
   "podSpec" (list "nodeSelector" "tolerations" "affinity" "topologySpreadConstraints" "priorityClassName" "runtimeClassName" "imagePullSecrets" "securityContext")
   "podSecurityContext" (list "supplementalGroups") | toJson -}}

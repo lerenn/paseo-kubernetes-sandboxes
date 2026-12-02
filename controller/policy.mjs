@@ -120,6 +120,9 @@ function validateProfile(name, profile) {
   if (profile.appendPrivilegedSuffix !== undefined && typeof profile.appendPrivilegedSuffix !== "boolean") {
     throw new Error("appendPrivilegedSuffix must be a boolean.");
   }
+  if (profile.profileChange !== undefined && !["graceful", "immediate"].includes(profile.profileChange)) {
+    throw new Error("profileChange must be graceful or immediate.");
+  }
   if (profile.idleMinutes !== undefined && !(Number.isSafeInteger(profile.idleMinutes) && profile.idleMinutes >= 0)) {
     throw new Error("idleMinutes must be a non-negative integer (0 disables the idle timeout).");
   }
@@ -248,6 +251,22 @@ export function podProfileRevision({ optionalMounts, ...profile }) {
   return profileRevision(profile);
 }
 
+// Only what shapes a pod: a label, description, idle time, warm-pool size or profileChange edit
+// doesn't make a running sandbox stale.
+export function podSettingsRevision({ optionalMounts, label, description, idleMinutes, warmPoolCount, profileChange,
+  appendPrivilegedSuffix, ...settings }) {
+  return profileRevision(settings);
+}
+
+// Whether a pod was built from older settings of its profile. Pods from before settings revisions
+// compare their whole-profile revision.
+export function podStale(pod, profile) {
+  const annotations = pod.metadata.annotations ?? {};
+  return "paseo.dev/settings-revision" in annotations
+    ? annotations["paseo.dev/settings-revision"] !== podSettingsRevision(profile)
+    : annotations["paseo.dev/profile-revision"] !== podProfileRevision(profile);
+}
+
 export function createPolicy(config) {
   const profiles = new Map(Object.entries(config.profiles ?? {}));
   for (const [name, profile] of profiles) validateProfile(name, profile);
@@ -318,6 +337,11 @@ export function createPolicy(config) {
     // Idle time in milliseconds after which an unused sandbox of this profile is deleted; 0 means never.
     canEditMounts(principal, name) {
       return principals.get(principal)?.mountEditors.has(name) === true;
+    },
+    // How a running sandbox meets a changed profile: graceful (default) waits until no command runs in it;
+    // immediate replaces it at the next launch even then.
+    profileChange(name) {
+      return profiles.get(name)?.profileChange ?? "graceful";
     },
     idleMs(name) {
       return (profiles.get(name)?.idleMinutes ?? 120) * 60_000;

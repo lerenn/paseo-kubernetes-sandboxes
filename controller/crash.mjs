@@ -63,12 +63,18 @@ export function createCrashTracker({ windowMs = crashLoopWindowMs, retentionMs =
     died(workspace, uid, failure) {
       const previous = records.get(workspace);
       if (previous?.uid === uid) return previous.looped ? "looped" : "replace";
-      const looped = previous?.replacedAt !== undefined && now() - previous.replacedAt < windowMs;
+      // A replacement for a profile change is not a crash: its next death doesn't count as a loop.
+      const looped = previous?.replacedAt !== undefined && !previous.notCrash && now() - previous.replacedAt < windowMs;
       records.set(workspace, {
         uid, failure, at: now(), looped, told: false,
         ...(looped && { previous: previous.failure, restartedMinutes: Math.max(1, Math.round((now() - previous.replacedAt) / 60_000)) }),
       });
       return looped ? "looped" : "replace";
+    },
+    // A pod replaced for a reason other than a crash (its profile changed): reported like one, never
+    // counted by the crash-loop guard.
+    replacing(workspace, uid, failure) {
+      records.set(workspace, { uid, failure, at: now(), looped: false, told: false, notCrash: true });
     },
     // The daemon was told about the failure (the launch that found the dead pod said so).
     told(workspace) {

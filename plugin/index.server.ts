@@ -5,6 +5,8 @@ import { controllerCheck, executionOptions, prepareCheckout, prepareSettingsSave
 import { isConfigured, workspaceRoute, sandboxSettings, type Configuration } from "./shared/settings.js";
 import { call, getSandbox, getSandboxFailure, health, profiles, stopSandbox, type SandboxStatus } from "./server/controller.js";
 import { createCrashRecovery } from "./server/crash-recovery.js";
+import { serveEnsureSocket } from "./server/ensure-socket.js";
+import { clearEnsureSocket, setEnsureSocket } from "./server/launch.js";
 import { checkController } from "./server/check.js";
 import { wrapFor, type LaunchInput } from "./server/hooks.js";
 
@@ -143,6 +145,7 @@ export default function contribute(server: PluginServerContext) {
 
   async function launch(input: LaunchInput, paseo: PaseoApi,
     { gate = true, withSetup = true, timeoutMs = 25_000, replaceStale = false } = {}) {
+    recoveryApi = paseo;
     // A workspace adopted from a reserved checkout may still be moving to its base commit.
     // Nothing starts in it, sandboxed or local, until that is done. Teardown and history only
     // read or remove the workspace, so they are not held back (a failed workspace can be archived).
@@ -393,8 +396,27 @@ export default function contribute(server: PluginServerContext) {
       });
     }),
   ];
+  // A harness Paseo respawns with its saved wrap (no launch hook) finds its sandbox gone: the launcher
+  // asks over this socket, and the same launch runs as in the hook, with all its checks.
+  const ensureSocket = serveEnsureSocket(join(paseoHome, ".kubernetes-sandbox"), async ({ workspaceId, cwd }) => {
+    if (!recoveryApi) throw new Error("Kubernetes Sandbox has not launched anything since the daemon started; reopen the agent.");
+    console.error(`Kubernetes Sandbox: a respawned process in workspace ${workspaceId} found no sandbox; starting it again.`);
+    await launch({ workspaceId, cwd, env: {} }, recoveryApi, { timeoutMs: 90_000 });
+  }).then((socket) => {
+    if (socket) setEnsureSocket(socket.path, socket.owner);
+    return socket;
+  }, (error: unknown) => {
+    console.error(`Kubernetes Sandbox could not open its launch socket: ${error instanceof Error ? error.message : String(error)}`);
+    return undefined;
+  });
+
   return () => {
     planner.stop();
     for (const remove of removers) remove();
+    void ensureSocket.then((socket) => {
+      if (!socket) return;
+      clearEnsureSocket(socket.owner);
+      return socket.close();
+    });
   };
 }

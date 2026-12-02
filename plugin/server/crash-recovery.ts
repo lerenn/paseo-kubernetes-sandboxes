@@ -2,6 +2,8 @@ import type { SandboxFailure } from "./controller.js";
 
 // "OOMKilled in main (limit 6Gi)", as the controller describes it.
 export function describeFailure(failure: SandboxFailure): string {
+  // Not a failure: the operator changed the profile, and the pod was replaced to apply it.
+  if (failure.reason === "ProfileChanged") return "profile changed";
   const where = failure.container ? ` in ${failure.container}` : "";
   if (failure.likelyOOM) return `Killed${where} (exit code 137, likely out of memory; limit ${failure.limit})`;
   const detail = failure.limit ? ` (limit ${failure.limit})`
@@ -10,8 +12,9 @@ export function describeFailure(failure: SandboxFailure): string {
 }
 
 export const continueMessage = (failure: SandboxFailure) =>
-  `The sandbox pod restarted (${describeFailure(failure)}). Running processes and Docker containers were lost. ` +
-  "Continue where you left off.";
+  (failure.reason === "ProfileChanged" ? "The sandbox was restarted because its profile changed."
+    : `The sandbox pod restarted (${describeFailure(failure)}).`) +
+  " Running processes and Docker containers were lost. Continue where you left off.";
 
 // Stored on the agent: the dead pod it was already continued after, so a crash is handled once,
 // across daemon restarts.
@@ -92,8 +95,8 @@ export function createCrashRecovery(options: {
     if (agent.metadata[continuedKey] === crash) return;
     // Recorded first, so a daemon restart or a second failed turn never sends it twice.
     await control.setMetadata({ [continuedKey]: crash });
-    log(`Kubernetes Sandbox: the sandbox of workspace ${agent.workspaceId} failed (${describeFailure(failure)}); ` +
-      `reopening agent ${agent.id}.`);
+    log(`Kubernetes Sandbox: the sandbox of workspace ${agent.workspaceId} ` +
+      `${failure.reason === "ProfileChanged" ? "was replaced (profile changed)" : `failed (${describeFailure(failure)})`}; reopening agent ${agent.id}.`);
     let reopened = false;
     for (const delay of reloadDelays) {
       if (delay) await wait(delay);
@@ -154,7 +157,8 @@ export function createCrashRecovery(options: {
           restarts.delete(workspaceId);
           continue;
         }
-        result[workspaceId] = { reason: describeFailure(failure), short: failure.likelyOOM ? "likely OOM" : failure.reason, at: new Date(at).toISOString(), kept };
+        const short = failure.reason === "ProfileChanged" ? "profile changed" : failure.likelyOOM ? "likely OOM" : failure.reason;
+        result[workspaceId] = { reason: describeFailure(failure), short, at: new Date(at).toISOString(), kept };
       }
       return result;
     },

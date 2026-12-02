@@ -12,10 +12,13 @@
 //   --env NAME         forward this local environment variable (repeatable)
 //   --setup-state FILE wait for the workspace's daemon-side setup recorded in FILE before starting
 //   --setup-timeout S  give up waiting for it after S seconds
+//   --ensure-socket P  the plugin's socket: when the sandbox is gone (a respawn without a launch hook),
+//                      ask the plugin to start it again, with all its checks, and retry once
 //
 // Only Node built-ins are used. A terminal on stdin/stdout gets a real TTY in the sandbox, with window resizes.
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { connect } from "node:http2";
+import { connect as connectSocket } from "node:net";
 
 const REQUEST = { START: 0, STDIN: 1, RESIZE: 2, EOF: 3, SIGNAL: 4 };
 const RESPONSE = { STDOUT: 1, STDERR: 2, EXIT: 3 };
@@ -44,6 +47,7 @@ while (args.length) {
   else if (flag === "--env") options.env.push(value);
   else if (flag === "--setup-state") options.setupState = value;
   else if (flag === "--setup-timeout") options.setupTimeout = Number(value);
+  else if (flag === "--ensure-socket") options.ensureSocket = value;
   else fail(`unknown option ${flag}`);
 }
 const command = args;
@@ -147,17 +151,27 @@ try {
   session.destroy();
   fail("the HTTPS endpoint did not verify as a Sandbox Gateway", 77);
 }
-const stream = session.request({
-  "x-paseo-sandbox-api": String(sandboxApi),
-  ":method": "POST",
-  ...(options.privileged === undefined ? {} : { "x-paseo-sandbox-privileged": options.privileged }),
-  ...(options.profile ? { "x-paseo-sandbox-profile": options.profile } : {}),
-  ":path": `/v1/gateway/sandboxes/${encodeURIComponent(options.workspace)}/exec`,
-  authorization: `Bearer ${token}`,
-  "content-type": "application/octet-stream",
-});
-stream.on("error", (error) => connectionError("connection to the Gateway failed", error));
-stream.write(frame(REQUEST.START, json({ command, cwd: options.cwd, env, tty, ...(tty ? size() : {}) })));
+// Answers that mean no usable pod serves the workspace: a respawned harness (Paseo reuses the wrap
+// without running the launch hook) asks the plugin to start the sandbox again, then retries once.
+const restartable = (message) => /^Sandbox is not ready\.|Launch again to restart/.test(message);
+function ensureSandbox() {
+  return new Promise((resolve, reject) => {
+    const socket = connectSocket(options.ensureSocket);
+    let answer = "";
+    const timer = setTimeout(() => socket.destroy(new Error("timed out")), 120_000).unref();
+    socket.setEncoding("utf8");
+    socket.on("connect", () => socket.write(JSON.stringify({ workspaceId: options.workspace, cwd: options.cwd }) + "\n"));
+    socket.on("data", (chunk) => { answer += chunk; });
+    socket.on("error", (error) => { clearTimeout(timer); reject(error); });
+    socket.on("end", () => {
+      clearTimeout(timer);
+      let result;
+      try { result = JSON.parse(answer); } catch { return reject(new Error("the plugin gave no answer")); }
+      if (result?.ok === true) resolve();
+      else reject(new Error(result?.error || "the plugin could not start the sandbox"));
+    });
+  });
+}
 
 session.off("error", preflightError);
 session.on("error", (error) => connectionError("could not reach the Gateway", error));
@@ -166,8 +180,7 @@ let exited = false;
 let buffer = Buffer.alloc(0);
 let httpStatus = 0;
 const errorBody = [];
-
-const responseTimer = setTimeout(() => connectionError("timed out waiting for the Gateway"), 45_000).unref();
+let responseTimer;
 
 function connectionError(message, error) {
   if (exited) return;
@@ -184,6 +197,27 @@ function leave(code) {
   const done = () => process.exit(code);
   process.stdout.write("", () => process.stderr.write("", () => { session.destroy(); done(); }));
 }
+
+let stream;
+let retried = false;
+function startExec() {
+stream = session.request({
+  "x-paseo-sandbox-api": String(sandboxApi),
+  ":method": "POST",
+  ...(options.privileged === undefined ? {} : { "x-paseo-sandbox-privileged": options.privileged }),
+  ...(options.profile ? { "x-paseo-sandbox-profile": options.profile } : {}),
+  ":path": `/v1/gateway/sandboxes/${encodeURIComponent(options.workspace)}/exec`,
+  authorization: `Bearer ${token}`,
+  "content-type": "application/octet-stream",
+});
+stream.on("error", (error) => connectionError("connection to the Gateway failed", error));
+stream.write(frame(REQUEST.START, json({ command, cwd: options.cwd, env, tty, ...(tty ? size() : {}) })));
+httpStatus = 0;
+errorBody.length = 0;
+buffer = Buffer.alloc(0);
+clearTimeout(responseTimer);
+responseTimer = setTimeout(() => connectionError("timed out waiting for the Gateway"), 45_000).unref();
+
 
 stream.on("response", (headers) => {
   clearTimeout(responseTimer);
@@ -224,12 +258,35 @@ stream.on("end", () => {
   if (httpStatus !== 200) {
     let message = `the Gateway answered ${httpStatus || "nothing"}`;
     try { message = JSON.parse(Buffer.concat(errorBody).toString()).error || message; } catch {}
+    if (httpStatus === 409 && restartable(message) && options.ensureSocket && !retried) {
+      retried = true;
+      process.stderr.write(`Kubernetes Sandbox: ${message} Starting the sandbox again…\n`);
+      // The refused stream is done: a reset of it later must not end the retried command.
+      const refused = stream;
+      refused.removeAllListeners();
+      refused.on("error", () => {});
+      refused.close();
+      return void ensureSandbox().then(() => {
+        try {
+          startExec();
+        } catch (error) {
+          // The Gateway connection closed while the sandbox started (GOAWAY, idle timeout).
+          process.stderr.write(`sandbox-exec: the Gateway connection closed while the sandbox started (${error.message}); run it again\n`);
+          leave(125);
+        }
+      }, (error) => {
+        process.stderr.write(`sandbox-exec: could not start the sandbox again: ${error.message}\n`);
+        leave(125);
+      });
+    }
     process.stderr.write(`sandbox-exec: ${message}\n`);
     return leave(httpStatus === 401 || httpStatus === 403 ? 77 : 125);
   }
   process.stderr.write("sandbox-exec: the Gateway ended the stream early\n");
   leave(255);
 });
+}
+startExec();
 
 // Input: a terminal is raw (every key goes to the sandbox, including ^C); otherwise plain pipes.
 process.stdin.on("data", (chunk) => {
