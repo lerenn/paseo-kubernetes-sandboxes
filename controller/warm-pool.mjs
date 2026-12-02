@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { KubernetesError } from "./kubernetes.mjs";
-import { buildPod, label } from "./pod.mjs";
+import { buildPod, sameGitAdmin, label } from "./pod.mjs";
 import { absolutePath, pathsOverlap, podProfileRevision, profileRevision } from "./policy.mjs";
 
 // Every warm pod is built for one prepared checkout reserved on the Paseo daemon, with the same
@@ -130,8 +130,7 @@ export function createWarmPool({ kube, owner, selector, owns, storage, effective
     pod.metadata.annotations?.["paseo.dev/worktree"] === root &&
     pod.metadata.annotations?.["paseo.dev/repository"] === (gitDir ?? "") &&
     pod.metadata.annotations?.["paseo.dev/git-layout"] === (git?.layout ?? "") &&
-    (git?.layout !== "linked" ||
-      pod.metadata.annotations?.["paseo.dev/git-admin"]?.replace(/^(?:worktrees|paseo-sandbox-reserved)\//, "") === git.admin);
+    (git?.layout !== "linked" || sameGitAdmin(pod.metadata.annotations?.["paseo.dev/git-admin"], `worktrees/${git.admin}`));
 
   async function reconcile(principal, profileName) {
     const current = inventory.get(key(principal, profileName));

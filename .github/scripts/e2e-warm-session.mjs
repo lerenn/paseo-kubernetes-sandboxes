@@ -328,29 +328,34 @@ function preparedCheckout(name) {
 }
 const unpark = (name) => git(`mv .git/paseo-sandbox-reserved/${name} .git/worktrees/${name}`);
 
-// From inside the sandbox: none of the Git paths that would run code as the daemon is writable, and
-// ordinary Git work (commit, fetch, gc) still succeeds.
+// From inside the sandbox: the Git directory is read-only except objects, refs, logs and the
+// workspace's own admin directory, other worktrees' metadata never reaches the daemon's disk, and
+// ordinary Git work (commit, fetch, branch, status) still succeeds.
 async function gitChecks(id, port, root, name) {
   const writes = [
     `${gitDir}/config`, `${gitDir}/hooks/post-checkout`, `${gitDir}/info/attributes`, `${gitDir}/modules/x`,
-    `${gitDir}/worktrees/other`, `${gitDir}/paseo-sandbox-reserved/other`, `${gitDir}/worktrees/${name}/commondir`,
-    `${gitDir}/worktrees/${name}/gitdir`, `${root}/.git`,
+    `${gitDir}/commondir`, `${gitDir}/HEAD`, `${gitDir}/packed-refs`, `${gitDir}/paseo-sandbox-reserved/other`,
+    `${gitDir}/worktrees/${name}/commondir`, `${gitDir}/worktrees/${name}/gitdir`, `${root}/.git`,
   ];
+  const planted = `planted-${randomBytes(4).toString("hex")}`;
   const result = await exec(port, "ws", root, `set -u
     for path in ${writes.join(" ")}; do
       if (printf '' >> "$path") 2>/dev/null || touch "$path" 2>/dev/null; then echo "writable $path"; fi
     done
+    mv ${gitDir} ${gitDir}.moved 2>/dev/null && echo "git-dir-movable"
+    mkdir -p ${gitDir}/worktrees/${planted} 2>/dev/null
     git config core.hooksPath /tmp 2>/dev/null && echo "config-writable"
-    git config --worktree core.fsmonitor /tmp/x 2>/dev/null && echo "worktree-config-writable"
     echo change >> README && git add -f README &&
       git -c user.email=s@example.invalid -c user.name=s commit -qm sandbox && echo committed
     git fetch -q origin && echo fetched
-    git gc -q && echo gc-ok
+    git branch "sandbox-$(date +%s%N)" && echo branched
     git status --porcelain >/dev/null && echo status-ok`);
   assert.equal(result.code, 0, result.stderr);
-  assert.deepEqual(result.stdout.trim().split("\n"), ["committed", "fetched", "gc-ok", "status-ok"],
-    `${id}: the sandbox can't write Git code-execution paths and can still commit, fetch and gc`);
-  console.log(`${id}: sandbox Git metadata protected; commit, fetch and gc work`);
+  assert.deepEqual(result.stdout.trim().split("\n"), ["committed", "fetched", "branched", "status-ok"],
+    `${id}: the sandbox can't write the Git directory and can still commit, fetch and branch`);
+  // Other worktrees' admin directories are a pod-local directory: nothing planted there reaches the daemon.
+  assert.equal(git(`test -e .git/worktrees/${planted} && echo present || echo absent`), "absent");
+  console.log(`${id}: sandbox Git metadata protected; commit, fetch and branch work`);
 }
 
 async function steps(id, port, stops) {

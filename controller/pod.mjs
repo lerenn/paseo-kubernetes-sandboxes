@@ -79,12 +79,20 @@ function addMcpRelay(relay, sidecars, volumes) {
 }
 
 // Git metadata a sandbox must not write. Its main container runs as the daemon's UID and shares the
-// checkout's .git, and the daemon later runs Git there. Hooks, config (core.hooksPath, core.fsmonitor,
-// core.sshCommand, filters, credential helpers, includes), info/attributes, submodule repositories,
-// other worktrees' admin directories and the parked admin directories of prepared checkouts would all
-// let a sandbox run code as the daemon. They are mounted read-only over the read-write .git. Objects,
-// refs, logs and the sandbox's own index and HEAD stay writable, so commits and fetches work.
-export const protectedGitPaths = ["config", "hooks", "info", "modules", "worktrees", "paseo-sandbox-reserved"];
+// checkout's Git directory, and the daemon, Paseo and the user later run Git there. Hooks, config
+// (core.hooksPath, core.fsmonitor, core.sshCommand, filters, credential helpers, includes),
+// info/attributes, submodule repositories, a planted commondir file, other worktrees' admin
+// directories and the parked admin directories of prepared checkouts would all let a sandbox run code
+// as the daemon. So the Git directory is mounted read-only as a whole, and only what ordinary Git work
+// writes is mounted read-write over it: objects, refs and logs, and the workspace's own admin
+// directory. Other worktrees' admin directories are hidden behind a pod-local empty directory.
+export const writableGitPaths = ["objects", "refs", "logs"];
+export const gitWorktreesVolume = "git-worktrees";
+// Whether two git-admin annotations name the same admin directory: a warm pod records where it was
+// parked, a launch where it is now.
+export const sameGitAdmin = (a, b) =>
+  typeof a === "string" && typeof b === "string" &&
+  a.replace(/^paseo-sandbox-reserved\//, "worktrees/") === b.replace(/^paseo-sandbox-reserved\//, "worktrees/");
 export const gitAdminName = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const parkedAdmin = "paseo-sandbox-reserved";
 
@@ -123,12 +131,15 @@ export function buildPod(name, principal, profileName, profile, { root, gitDir, 
   }
   const worktreeMount = volumeMounts[0];
   const layout = trustedMounts ? undefined : parseGitLayout(git, gitDir);
-  // A read-only mount of a path below another mount of the same volume.
-  const protect = (base, suffix) => volumeMounts.push({
-    name: base.name, mountPath: `${base.mountPath}/${suffix}`, subPath: `${base.subPath}/${suffix}`, readOnly: true,
+  // A mount of a path below another mount of the same volume.
+  const below = (base, suffix, readOnly) => volumeMounts.push({
+    name: base.name, mountPath: `${base.mountPath}/${suffix}`, subPath: `${base.subPath}/${suffix}`, ...(readOnly && { readOnly }),
   });
   if (layout?.layout === "standalone") {
-    for (const entry of protectedGitPaths.slice(0, -1)) protect(worktreeMount, `.git/${entry}`);
+    // The checkout's own .git: read-only, and a mount point, so it can't be renamed away either. Its
+    // HEAD and index live there too, so Git in the sandbox is read-mostly: no commits or fetches.
+    below(worktreeMount, ".git", true);
+    for (const entry of writableGitPaths) below(worktreeMount, `.git/${entry}`, false);
   }
   if (!trustedMounts && gitDir !== undefined) {
     if (!profile.repository) throw new Error("This profile requires a repository volume for linked worktrees.");
@@ -164,9 +175,13 @@ export function buildPod(name, principal, profileName, profile, { root, gitDir, 
       // The Docker admission policy requires the source checkout mount; say why instead of a denial.
       throw new Error("The source checkout overlaps mapped storage or is a whole volume; this Docker profile cannot launch it.");
     }
-    volumeMounts.push(gitMount);
-    for (const entry of protectedGitPaths) protect(gitMount, entry);
-    // The workspace's own admin directory stays writable (HEAD, index, logs), except the files that
+    volumeMounts.push({ ...gitMount, readOnly: true });
+    for (const entry of writableGitPaths) below(gitMount, entry, false);
+    // Other worktrees' admin directories stay out of sight, behind a pod-local empty directory, which
+    // also gives the runtime somewhere to create this workspace's mount point.
+    volumes.push({ name: gitWorktreesVolume, emptyDir: {} });
+    volumeMounts.push({ name: gitWorktreesVolume, mountPath: `${gitDir}/worktrees` });
+    // The workspace's own admin directory stays writable (HEAD, index, its logs), except the files that
     // locate the common directory and the checkout. A reserved checkout's admin directory is mounted
     // from where it is parked; the mount follows it when the claim moves it into worktrees/.
     const adminPath = `${gitDir}/worktrees/${layout.admin}`;
@@ -176,7 +191,7 @@ export function buildPod(name, principal, profileName, profile, { root, gitDir, 
       volumeMounts.push({ name: "repository", mountPath: `${adminPath}/${file}`, subPath: `${adminSubPath}/${file}`, readOnly: true });
     }
     // The checkout's .git file, which would otherwise redirect the daemon's Git to any directory.
-    protect(worktreeMount, ".git");
+    below(worktreeMount, ".git", true);
   }
   if (profile.sharedHome) {
     const { claimName, mounts } = profile.sharedHome;

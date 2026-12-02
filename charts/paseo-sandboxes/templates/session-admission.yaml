@@ -57,9 +57,10 @@ spec:
       expression: >-
         !has(object.spec.initContainers) || object.spec.initContainers.all(c,
           !has(c.volumeMounts) || c.volumeMounts.all(m, m.name != 'session-storage'))
-    # A sandbox's main container runs as the daemon's UID and shares the checkout's .git, which the
-    # daemon later runs Git in. The parts that would run code as the daemon must be mounted read-only
-    # over it, as the controller builds them (controller/pod.mjs protectedGitPaths), for every profile.
+    # A sandbox's main container runs as the daemon's UID and shares the checkout's Git directory, which
+    # the daemon later runs Git in. It must be mounted read-only, with only objects, refs and logs and
+    # the workspace's own admin directory writable, as the controller builds it (controller/pod.mjs),
+    # for every profile.
     - name: annotations
       expression: "has(object.metadata.annotations) ? object.metadata.annotations : {}"
     - name: workspacePath
@@ -70,25 +71,29 @@ spec:
       expression: "'paseo.dev/git-layout' in variables.annotations ? variables.annotations['paseo.dev/git-layout'] : ''"
     - name: gitAdmin
       expression: "'paseo.dev/git-admin' in variables.annotations ? variables.annotations['paseo.dev/git-admin'] : ''"
-    - name: readOnly
-      expression: "['config', 'hooks', 'info', 'modules', 'worktrees']"
+    - name: writableGit
+      expression: "['objects', 'refs', 'logs']"
     - name: gitProtected
       expression: >-
         variables.workspacePath != '' && object.spec.containers.exists(c, c.name == 'main' && has(c.volumeMounts) &&
           c.volumeMounts.exists(w, w.mountPath == variables.workspacePath && has(w.subPath) && (
             (variables.gitLayout == 'none' && variables.repositoryPath == '' && variables.gitAdmin == '') ||
             (variables.gitLayout == 'standalone' && variables.repositoryPath == '' && variables.gitAdmin == '' &&
-              variables.readOnly.all(e, c.volumeMounts.exists(m, m.name == w.name &&
+              c.volumeMounts.exists(m, m.name == w.name && m.mountPath == variables.workspacePath + '/.git' &&
+                has(m.subPath) && m.subPath == w.subPath + '/.git' && has(m.readOnly) && m.readOnly) &&
+              variables.writableGit.all(e, c.volumeMounts.exists(m, m.name == w.name &&
                 m.mountPath == variables.workspacePath + '/.git/' + e && has(m.subPath) &&
-                m.subPath == w.subPath + '/.git/' + e && has(m.readOnly) && m.readOnly))) ||
+                m.subPath == w.subPath + '/.git/' + e && (!has(m.readOnly) || !m.readOnly)))) ||
             (variables.gitLayout == 'linked' && variables.repositoryPath != '' &&
               variables.gitAdmin.matches('^(worktrees|paseo-sandbox-reserved)/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$') &&
               c.volumeMounts.exists(m, m.name == w.name && m.mountPath == variables.workspacePath + '/.git' &&
                 has(m.subPath) && m.subPath == w.subPath + '/.git' && has(m.readOnly) && m.readOnly) &&
+              c.volumeMounts.exists(m, has(m.subPath) == false && m.mountPath == variables.repositoryPath + '/worktrees' &&
+                object.spec.volumes.exists(v, v.name == m.name && has(v.emptyDir))) &&
               c.volumeMounts.exists(g, g.mountPath == variables.repositoryPath && has(g.subPath) &&
-                (variables.readOnly + ['paseo-sandbox-reserved']).all(e, c.volumeMounts.exists(m, m.name == g.name &&
-                  m.mountPath == variables.repositoryPath + '/' + e && has(m.subPath) && m.subPath == g.subPath + '/' + e &&
-                  has(m.readOnly) && m.readOnly)) &&
+                has(g.readOnly) && g.readOnly &&
+                variables.writableGit.all(e, c.volumeMounts.exists(m, m.name == g.name &&
+                  m.mountPath == variables.repositoryPath + '/' + e && has(m.subPath) && m.subPath == g.subPath + '/' + e)) &&
                 c.volumeMounts.exists(m, m.name == g.name &&
                   m.mountPath == variables.repositoryPath + '/worktrees/' + variables.gitAdmin.split('/')[1] &&
                   has(m.subPath) && m.subPath == g.subPath + '/' + variables.gitAdmin) &&
@@ -181,7 +186,7 @@ spec:
       message: "Only Paseo sandbox pods, the Paseo controller and its session bootstrap Job may mount the session claim, each with its pinned subPath."
     - expression: >-
         request.operation == 'UPDATE' || !variables.sandbox || variables.gitProtected
-      message: "Sandbox pods must mount the Git hooks, config, info, modules and worktree metadata read-only, as the Paseo controller builds them. Upgrade the controller and the Paseo plugin."
+      message: "Sandbox pods must mount the workspace's Git directory read-only, with only objects, refs, logs and their own worktree metadata writable, as the Paseo controller builds them. Upgrade the controller and the Paseo plugin."
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

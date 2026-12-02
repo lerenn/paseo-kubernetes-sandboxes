@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gitLayout, prepareGitProtection } from "./git.js";
@@ -88,11 +88,11 @@ test("launch preparation creates the protected directories and refuses per-workt
   process.env.HOME = dir;
   try {
     rmSync(join(main, ".git", "hooks"), { recursive: true });
+    rmSync(join(main, ".git", "logs"), { recursive: true });
     const repo = await resolveRepo(wt);
     assert.deepEqual(repo.git, { layout: "linked", admin: "wt" });
-    for (const name of ["hooks", "info", "modules", "worktrees", "paseo-sandbox-reserved"]) {
-      assert.ok(existsSync(join(main, ".git", name)), name);
-    }
+    // What the pod mounts read-write, created as the daemon user before any kubelet would.
+    for (const name of ["objects", "refs", "logs", "worktrees"]) assert.ok(existsSync(join(main, ".git", name)), name);
     assert.deepEqual((await resolveRepo(main)).git, { layout: "standalone" });
     plain(main, "config", "extensions.worktreeConfig", "true");
     await assert.rejects(prepareGitProtection({ root: wt, commonDir: join(main, ".git"), layout: "linked", admin: "wt" }),
@@ -123,7 +123,7 @@ test("launch preparation refuses symlinked Git metadata and hooks linking out, a
     await assert.rejects(prepare(), /links outside the hooks directory/);
     rmSync(join(git, "hooks", "pre-push"));
     // Protected paths replaced by symlinks into the sandbox's own writable admin directory.
-    for (const name of ["info", "modules"]) {
+    for (const name of ["info", "logs"]) {
       renameSync(join(git, name), join(dir, `${name}.saved`));
       symlinkSync(join(git, "worktrees", "wt"), join(git, name));
       await assert.rejects(prepare(), /must be a real directory, not a symlink/);
@@ -149,6 +149,50 @@ test("launch preparation refuses symlinked Git metadata and hooks linking out, a
     plain(main, "config", "core.hooksPath", join(git, "hooks"));
     await prepare();
     assert.equal(warnings.length, 2);
+  } finally {
+    process.env.HOME = home;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("launch preparation refuses hardlinked protected files and includes a sandbox can write, and checks parked reservations", async () => {
+  const { dir, main, wt, plain } = fixture();
+  const home = process.env.HOME;
+  process.env.HOME = dir;
+  try {
+    const git = join(main, ".git");
+    const prepare = (extra = {}) =>
+      prepareGitProtection({ root: wt, commonDir: git, layout: "linked", admin: "wt", warn: () => undefined, ...extra });
+    await prepare();
+    // A hard link to the config from a writable place, as a pre-upgrade sandbox could have made.
+    linkSync(join(git, "config"), join(git, "objects", "config-link"));
+    await assert.rejects(prepare(), /other hard links/);
+    rmSync(join(git, "objects", "config-link"));
+    writeFileSync(join(git, "hooks", "post-checkout"), "#!/bin/sh\n");
+    linkSync(join(git, "hooks", "post-checkout"), join(wt, "hook-link"));
+    await assert.rejects(prepare(), /other hard links/);
+    rmSync(join(wt, "hook-link"));
+    await prepare();
+    // Includes that resolve into the checkout or the writable parts of the Git directory.
+    for (const target of ["objects/evil.cfg", join(wt, "evil.cfg"), "worktrees/wt/evil.cfg"]) {
+      plain(main, "config", "include.path", target);
+      await assert.rejects(prepare(), /includes .*which a sandbox can write/);
+      plain(main, "config", "--unset-all", "include.path");
+    }
+    plain(main, "config", "includeIf.onbranch:main.path", "logs/evil.cfg");
+    await assert.rejects(prepare(), /includes/);
+    plain(main, "config", "--unset-all", "includeIf.onbranch:main.path");
+    plain(main, "config", "include.path", join(dir, "outside.cfg"));
+    await prepare();
+    // A commondir planted in the main Git directory.
+    writeFileSync(join(git, "commondir"), "objects/evil\n");
+    await assert.rejects(prepare(), /commondir redirects/);
+    rmSync(join(git, "commondir"));
+    // A reserved checkout is checked where its admin directory is parked.
+    mkdirSync(join(git, "paseo-sandbox-reserved"), { recursive: true });
+    renameSync(join(git, "worktrees", "wt"), join(git, "paseo-sandbox-reserved", "wt"));
+    await assert.rejects(prepare(), /worktrees\/wt must be a real directory/);
+    await prepare({ parked: true });
   } finally {
     process.env.HOME = home;
     rmSync(dir, { recursive: true, force: true });

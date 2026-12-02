@@ -20,34 +20,60 @@ Treat each profile's storage roots as authorization boundaries. A token holder m
 
 ### Git metadata protection
 
-A sandbox's main container runs as the daemon's UID and shares the checkout's Git metadata. The daemon, the Paseo plugin and Paseo itself later run Git in the same checkouts with the daemon's credentials. Any Git file that names a program would therefore let a sandbox run code as the daemon: hooks, `core.hooksPath`, `core.fsmonitor`, `core.sshCommand`, filters, credential helpers and includes in the repository config, `info/attributes`, submodule repositories, and a `.git` pointer or `commondir` file redirected to a repository the sandbox controls.
+A sandbox's main container runs as the daemon's UID and shares the checkout's Git directory. The daemon, the Paseo plugin, Paseo itself and you later run Git in the same checkouts with the daemon's credentials. Any Git file that names a program would therefore let a sandbox run code as the daemon:
+- hooks;
+- the repository config: `core.hooksPath`, `core.fsmonitor`, `core.sshCommand`, filters, credential helpers, includes;
+- `info/attributes`;
+- submodule repositories;
+- a planted `commondir` file;
+- a `.git` pointer or another worktree's metadata redirected to a repository the sandbox controls.
 
-Every sandbox pod therefore mounts these paths read-only over the read-write `.git`, for every profile:
+So every sandbox pod, for every profile, mounts the Git directory read-only and only what ordinary Git work writes read-write:
 
-| Layout | Read-only in the main container |
+| Layout | In the main container |
 | --- | --- |
-| Linked worktree (`.git` file) | `<git dir>/config`, `hooks`, `info`, `modules`, `worktrees` and `paseo-sandbox-reserved`; the workspace's own `worktrees/<name>/commondir` and `gitdir`; the checkout's `.git` file |
-| Standalone checkout (`.git` directory) | `.git/config`, `hooks`, `info`, `modules` and `worktrees` |
-| Not a Git checkout | nothing |
+| Linked worktree (`.git` file, how Paseo creates workspaces) | The Git directory is read-only. `objects`, `refs` and `logs` are read-write. `worktrees/` is a pod-local empty directory, so other workspaces' metadata stays out of sight and nothing written there reaches the daemon. The workspace's own `worktrees/<name>` (HEAD, index, its logs) is read-write, except its `commondir` and `gitdir` files. The checkout's `.git` file is read-only. |
+| Standalone checkout (`.git` directory) | `.git` is a read-only mount, so it can't be written or renamed away. `objects`, `refs` and `logs` are read-write. Its HEAD and index live in `.git` itself, so Git in such a sandbox is read-mostly: status, log, diff and creating branches work; commits and fetches don't. |
+| Not a Git checkout | Nothing. |
 
-The workspace's own `worktrees/<name>` directory (HEAD, index, logs), objects and refs stay writable, so `git commit`, `git fetch`, `git gc` and branch work run as before. What no longer works in a sandbox: anything that writes the repository config, such as `git config`, `git remote add` or `git push -u`; use `git push origin HEAD` instead. Changes the daemon makes to `.git/config` while a sandbox runs appear in it after a relaunch.
+In a linked worktree, `git commit`, `git fetch`, `git status` and branch work run as before. What fails in a sandbox:
+- anything that writes the repository config: `git config`, `git remote add`, `git push -u`. Use `git push origin HEAD`.
+- packing refs: `git gc` and `git pack-refs`;
+- deleting a packed branch or pruning packed remote branches: `git branch -d`, `git fetch --prune`;
+- shallow fetches that change the shallow boundary.
 
-The Paseo plugin sends the layout with each launch and creates `hooks`, `info`, `modules`, `worktrees` and `paseo-sandbox-reserved` beforehand as the daemon user. It refuses to launch when:
-- the checkout's `.git` file or its worktree metadata doesn't point back at the checkout (run `git worktree repair` on the daemon);
-- the repository sets `extensions.worktreeConfig`, which would make the sandbox's `config.worktree` writable. Unset it to launch;
-- a protected path (`config`, `hooks`, `info`, `modules`, `worktrees`, `paseo-sandbox-reserved`, the workspace's admin directory with its `commondir` and `gitdir`, or the checkout's `.git` file) is a symlink, or a hook links outside `.git/hooks`. The read-only mount would follow the link, but Git on the daemon would keep following it to a place a sandbox may write. Restore real files on the daemon to launch.
+Changes the daemon makes to the Git directory while a sandbox runs are visible in it, except a rewritten `config`, which appears after a relaunch.
 
-A `core.hooksPath` inside the checkout, such as husky's `.husky`, doesn't block a launch. The sandbox keeps using those hooks in the pod, and the plugin's Git never runs them. The plugin logs a warning, because Paseo's own Git may still run them on the daemon (see Limits). An absolute `core.hooksPath` outside the checkouts, such as the repository's own `.git/hooks`, is unaffected.
+The Paseo plugin sends the layout with each launch, and checks every launch and every warm pod first. It creates `objects`, `refs`, `logs` and `worktrees` as the daemon user, so the kubelet never creates them as root. It refuses when:
+- the checkout's `.git` file, or its worktree metadata, doesn't point back at the checkout. Run `git worktree repair` on the daemon.
+- the repository sets `extensions.worktreeConfig`, which would make the sandbox's `config.worktree` writable. Unset it.
+- a protected file or directory is a symlink or has another hard link, or a hook links outside `.git/hooks`. The read-only mount covers one name, but the daemon would reach the same file through another one a sandbox may write. A sandbox from before this release could have left such links. Restore real files.
+- the config includes a file inside the checkout or the Git directory's `objects`, `refs`, `logs` or `worktrees`.
 
-Every Git command the plugin runs as the daemon goes through one hardened helper (`runSafeGit` in `plugin/server/safe-git.ts`): hooks, fsmonitor, command-running config and extra transports are pinned off, and credential, ssh and TLS settings come from the daemon's own config.
+A `core.hooksPath` inside the checkout, such as husky's `.husky`, doesn't block a launch. The sandbox keeps using those hooks in the pod, and the plugin's Git never runs them. The plugin logs a warning, because Paseo's own Git may still run them on the daemon. An absolute `core.hooksPath` outside the checkouts, such as the repository's own `.git/hooks`, is unaffected.
 
-Admission enforces the mounts. The session-claim policy of every backend denies sandbox pods without them, and the Docker guest guard pins them exactly.
+Every Git command the plugin runs as the daemon goes through one hardened helper (`runSafeGit` in `plugin/server/safe-git.ts`). It pins hooks, fsmonitor, command-running config and extra transports off. It takes credential, ssh and TLS settings from the daemon's own config.
+
+Admission enforces the mounts. Every backend's session-claim policy denies sandbox pods without them, and the Docker guest guard pins them exactly. The controller reports the layout in the sandbox status. The plugin refuses a sandbox without it, which catches a Gateway or controller from before this release.
 
 Limits:
-- Paseo's own Git calls (status, diff, worktree creation) run outside the plugin and aren't hardened yet. They still run a `core.hooksPath` inside the checkout. A sandbox can still add a submodule gitlink to its own index next to a nested repository whose config runs code. Paseo's `git status` in that workspace would then recurse into it. Until Paseo runs its Git with the same settings (see [the proposal](git-hardening-proposal.md)), treat sandboxed workspaces as able to reach the daemon through that path, and review unexpected submodules before working in a workspace on the daemon.
+- Paseo's own Git calls (status, diff, worktree creation) run outside the plugin and aren't hardened yet. Two paths stay open through them:
+  - a sandbox can add a submodule gitlink to its own index next to a nested repository whose config runs code, and Paseo's `git status` in that workspace would recurse into it;
+  - they also run a `core.hooksPath` inside the checkout.
+
+  Until Paseo runs its Git with the same settings (see [the proposal](git-hardening-proposal.md)), review unexpected submodules and hooks before working in a sandboxed workspace on the daemon.
+- In a workspace that isn't a Git checkout, a sandbox can run `git init` and write any config. Git run there later on the daemon would read it. Don't run Git on the daemon in such a workspace after sandboxing it.
 - The privileged Docker sidecar can remount anything in its pod, so these mounts don't contain a Docker sandbox. Grant Docker only to trusted workspaces, as before.
 
-**Upgrade.** Upgrade the Paseo plugin, the Gateway and the controllers together. Controllers refuse launches from older plugins, which don't report the Git layout, with a message to upgrade the plugin. Running sandboxes keep their old mounts until they are stopped and relaunched. Unclaimed warm pods are replaced automatically. Stop running sandboxes after the upgrade.
+**Upgrade.**
+1. Upgrade the Paseo plugin, the Gateway and the controllers together. Controllers refuse launches from older plugins, which don't report the layout. The plugin refuses sandboxes from older Gateways or controllers.
+2. Stop every running sandbox. Pods started before the upgrade keep a writable Git directory. Relaunching one is refused with a message to stop it. Unclaimed warm pods are replaced automatically.
+3. Audit repositories used by sandboxes before the upgrade:
+   - their `config` and `hooks/`;
+   - `commondir` files directly in the Git directory;
+   - symlinks or hard links among them.
+
+   The launch checks catch links but not content.
 
 ### Optional shared daemon home
 

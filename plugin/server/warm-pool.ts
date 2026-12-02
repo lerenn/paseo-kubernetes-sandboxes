@@ -7,6 +7,7 @@ import { call, profiles } from "./controller.js";
 import { createBaseFetcher, type BaseFetcher } from "./base-fetch.js";
 import { credentialRevision } from "./provider-files.js";
 import { syncCredentialMirror } from "./credential-mirror.js";
+import { prepareGitProtection } from "./git.js";
 import { qualifyBaseRef, type PoolKey, type Reservation, type ReservationStore } from "./prepared-worktree.js";
 
 // How warm pods pick a project and base ref:
@@ -43,6 +44,8 @@ export function createWarmPlanner(options: {
   discover?: typeof profiles;
   publish?: (connection: NamedConnection, body: unknown) => Promise<unknown>;
   syncCredentials?: () => Promise<unknown>;
+  // The launch's Git checks for a reservation before its warm pod is offered (tests substitute it).
+  protectGit?: typeof prepareGitProtection;
   credentialRevision?: typeof credentialRevision;
   credentialIntervalMs?: number;
   intervalMs?: number;
@@ -161,8 +164,20 @@ export function createWarmPlanner(options: {
         }
       }
       // Publish ready and recently claimed checkouts; the controller keeps one pod per unclaimed checkout.
-      const published = store.list().filter((r) => sameKey(r.pool, pool) &&
+      const candidates = store.list().filter((r) => sameKey(r.pool, pool) &&
         (r.phase === "ready" || r.phase === "refreshing" || (r.phase === "claimed" && !r.released && (r.claimedAt ?? 0) > Date.now() - claimedGraceMs)));
+      // A warm pod mounts its checkout's Git metadata before any launch, so it gets the launch's checks
+      // first. An unclaimed reservation's admin directory is parked.
+      const published: typeof candidates = [];
+      for (const r of candidates) {
+        if (r.phase === "claimed") { published.push(r); continue; }
+        try {
+          await (options.protectGit ?? prepareGitProtection)({ root: r.path, commonDir: r.commonDir, layout: "linked", admin: r.id, parked: true });
+          published.push(r);
+        } catch (error) {
+          console.error(`Kubernetes Sandbox did not offer a warm pod for ${r.path}: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
       try {
         // Keep sandbox credentials current before any warm pod is created from them.
         if (!synced) {

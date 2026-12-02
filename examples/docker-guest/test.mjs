@@ -362,25 +362,32 @@ for (const change of [
   change(changed);
   dryRun(changed, { denied: policyDenial });
 }
-// Git metadata a sandbox could use to run code as the daemon is mounted read-only, exactly.
+// The Git directory is read-only, with only objects, refs, logs and the workspace's admin directory
+// writable, exactly as the controller builds it.
 dryRun(pod(gitPath, profile, { layout: "linked", admin: "example", parked: true }));
 dryRun(pod(undefined, profile, { layout: "standalone" }));
-const protectedMounts = (p) => p.spec.containers[0].volumeMounts.filter((m) => m.readOnly &&
-  (/\/\.git\/[^/]+$|\/\.git$|\/worktrees\/[^/]+\/(?:commondir|gitdir)$/.test(m.mountPath)));
-assert.equal(protectedMounts(pod(gitPath)).length, 9);
-assert.equal(protectedMounts(pod(undefined, profile, { layout: "standalone" })).length, 5);
+const mainMounts = (p) => p.spec.containers[0].volumeMounts;
+const at = (p, path) => mainMounts(p).find((m) => m.mountPath === path);
+const root = profile.worktree.basePath + "/example";
 for (const [git, change] of [
-  [undefined, (p) => { delete protectedMounts(p)[0].readOnly; }],
-  [undefined, (p) => { p.spec.containers[0].volumeMounts.splice(p.spec.containers[0].volumeMounts.indexOf(protectedMounts(p)[0]), 1); }],
-  [undefined, (p) => { delete protectedMounts(p).find((m) => m.mountPath.endsWith("/commondir")).readOnly; }],
-  [undefined, (p) => { delete protectedMounts(p).find((m) => m.mountPath.endsWith("/example/.git")).readOnly; }],
-  [undefined, (p) => { protectedMounts(p).find((m) => m.mountPath.endsWith("/hooks")).subPath += "-elsewhere"; }],
-  [undefined, (p) => { p.spec.containers[0].volumeMounts.find((m) => m.mountPath.endsWith("/.git/worktrees/example")).readOnly = true; }],
+  [undefined, (p) => { delete at(p, gitPath).readOnly; }],
+  [undefined, (p) => { at(p, gitPath + "/objects").readOnly = true; }],
+  [undefined, (p) => { mainMounts(p).splice(mainMounts(p).indexOf(at(p, gitPath + "/logs")), 1); }],
+  [undefined, (p) => { at(p, gitPath + "/refs").subPath += "-elsewhere"; }],
+  [undefined, (p) => { mainMounts(p).push({ name: "repository", mountPath: gitPath + "/hooks", subPath: at(p, gitPath).subPath + "/hooks" }); }],
+  [undefined, (p) => { mainMounts(p).splice(mainMounts(p).indexOf(at(p, gitPath + "/worktrees")), 1);
+    p.spec.volumes = p.spec.volumes.filter((v) => v.name !== "git-worktrees"); }],
+  [undefined, (p) => { const m = at(p, gitPath + "/worktrees"); m.name = "repository"; m.subPath = at(p, gitPath).subPath + "/worktrees";
+    p.spec.volumes = p.spec.volumes.filter((v) => v.name !== "git-worktrees"); }],
+  [undefined, (p) => { delete at(p, gitPath + "/worktrees/example/commondir").readOnly; }],
+  [undefined, (p) => { at(p, gitPath + "/worktrees/example").readOnly = true; }],
+  [undefined, (p) => { delete at(p, root + "/.git").readOnly; }],
   [undefined, (p) => { p.metadata.annotations["paseo.dev/git-admin"] = "worktrees/other"; }],
   [undefined, (p) => { p.metadata.annotations["paseo.dev/git-admin"] = "worktrees/../x"; }],
   [undefined, (p) => { p.metadata.annotations["paseo.dev/git-layout"] = "none"; }],
   [undefined, (p) => { delete p.metadata.annotations["paseo.dev/git-layout"]; }],
-  [{ layout: "standalone" }, (p) => { delete protectedMounts(p).at(-1).readOnly; }],
+  [{ layout: "standalone" }, (p) => { delete at(p, root + "/.git").readOnly; }],
+  [{ layout: "standalone" }, (p) => { mainMounts(p).splice(mainMounts(p).indexOf(at(p, root + "/.git")), 1); }],
 ]) {
   const changed = git ? pod(undefined, profile, git) : pod(gitPath);
   change(changed);
