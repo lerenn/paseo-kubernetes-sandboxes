@@ -143,7 +143,7 @@ export async function prepareGitProtection(
     await expect(join(commonDir, name), "directory");
   }
   // Replace refs swap any object Git reads, for Paseo's own Git too: pods mount refs/replace read-only,
-  // so it must exist as a real directory, and hold none (a sandbox from before v0.8.16 could have planted some).
+  // so it must exist as a real directory, and hold none (a sandbox from before v0.8.17 could have planted some).
   const replace = join(commonDir, "refs", "replace");
   await mkdir(replace, { recursive: true, mode: 0o700 });
   await expect(replace, "directory");
