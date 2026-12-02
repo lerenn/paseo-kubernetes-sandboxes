@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { createBaseFetcher } from "./base-fetch.js";
+import { forgetTrustedGitConfig } from "./safe-git.js";
 
 const run = (cwd: string, ...args: string[]) =>
   execFileSync("git", ["-C", cwd, "-c", "user.name=t", "-c", "user.email=t@t", ...args], { stdio: "pipe" }).toString().trim();
@@ -162,20 +163,31 @@ test("never writes through a symbolic remote-tracking ref or a configured refmap
   }
 });
 
-test("uses the user's own SSH command, never prompts, and logs Git's reason", async () => {
+test("uses the daemon's own SSH command, never a repository one, and logs Git's reason", async () => {
   const f = await fixture();
+  const previous = process.env.GIT_CONFIG_GLOBAL;
   try {
-    const marker = join(f.root, "ssh-used");
-    const ssh = join(f.root, "ssh.sh");
-    await writeFile(ssh, `#!/bin/sh\necho "$@" > ${marker}\necho "Permission denied (publickey)." >&2\nexit 255\n`, { mode: 0o755 });
-    run(f.repo, "config", "core.sshCommand", ssh);
+    const script = async (name: string) => {
+      const path = join(f.root, `${name}.sh`);
+      await writeFile(path, `#!/bin/sh\ntouch ${join(f.root, name)}\necho "Permission denied (publickey)." >&2\nexit 255\n`, { mode: 0o755 });
+      return path;
+    };
+    const global = join(f.root, "global.gitconfig");
+    await writeFile(global, `[core]\n\tsshCommand = ${await script("daemon-ssh")}\n`);
+    process.env.GIT_CONFIG_GLOBAL = global;
+    forgetTrustedGitConfig();
+    run(f.repo, "config", "core.sshCommand", await script("repository-ssh"));
     run(f.repo, "remote", "set-url", "origin", "ssh://git@example.invalid/repo.git");
     const logs: string[] = [];
     await createBaseFetcher({ log: (m) => logs.push(m) }).tick([{ repo: f.repo, ref: "refs/remotes/origin/main" }]);
-    assert.equal(await exists(marker), true, "the configured core.sshCommand was used");
+    assert.equal(await exists(join(f.root, "daemon-ssh")), true, "the daemon's core.sshCommand was used");
+    assert.equal(await exists(join(f.root, "repository-ssh")), false, "a repository core.sshCommand never runs");
     assert.equal(logs.length, 1);
-    assert.match(logs[0]!, /Could not read from remote repository|Permission denied/);
+    assert.match(logs[0]!, /Could not read from remote repository/);
   } finally {
+    if (previous === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+    else process.env.GIT_CONFIG_GLOBAL = previous;
+    forgetTrustedGitConfig();
     await f.cleanup();
   }
 });

@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { runSafeGit } from "./safe-git.js";
 
 // Keeps the base refs of reserved checkouts current, so the checkout a workspace claims is
 // already on the latest base and the claim-time update is usually a no-op.
@@ -13,38 +13,8 @@ import { spawn } from "node:child_process";
 export type FetchTarget = { repo: string; ref: string };
 type RunGit = (repo: string, args: string[], timeoutMs: number) => Promise<string>;
 
-// Options given as configuration so that older Git, which ignores unknown keys, still fetches.
-const quiet = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "fetch.recurseSubmodules=false",
-  "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-c", "credential.interactive=false"];
-
-// Git runs in its own session, without a controlling terminal, so neither it nor ssh nor a
-// credential helper can prompt on the daemon's terminal; a timeout ends the whole process group.
-const runGit: RunGit = (repo, args, timeoutMs) => new Promise((resolve, reject) => {
-  const child = spawn("git", ["-C", repo, ...quiet, ...args], {
-    detached: true,
-    stdio: ["ignore", "pipe", "pipe"],
-    // Never prompt, while keeping the user's own SSH and credential configuration.
-    env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "", SSH_ASKPASS_REQUIRE: "never", GCM_INTERACTIVE: "never" },
-  });
-  let stdout = "";
-  let stderr = "";
-  child.stdout.on("data", (chunk) => { if (stdout.length < 4 * 1024 * 1024) stdout += chunk; });
-  child.stderr.on("data", (chunk) => { if (stderr.length < 64 * 1024) stderr += chunk; });
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    try { process.kill(-child.pid!, "SIGKILL"); } catch { /* already gone */ }
-  }, timeoutMs);
-  child.on("error", (error) => { clearTimeout(timer); reject(error); });
-  child.on("close", (code) => {
-    clearTimeout(timer);
-    if (code === 0) return resolve(stdout.trim());
-    // Keep Git's own reason: its fatal or error lines, else its first line.
-    const lines = stderr.split("\n").map((line) => line.trim()).filter(Boolean);
-    const reason = lines.filter((line) => /^(fatal|error):/.test(line)).join(" ") || lines[0];
-    reject(new Error(timedOut ? `git ${args[0]} timed out after ${timeoutMs / 1000} s` : reason || `git ${args[0]} exited with ${code}`));
-  });
-});
+// Hardened against configuration a sandbox may have planted in the repository (see safe-git.ts).
+const runGit: RunGit = (repo, args, timeoutMs) => runSafeGit(repo, args, { timeoutMs, maxBuffer: 4 * 1024 * 1024 });
 
 export function createBaseFetcher(options: {
   intervalMs?: number;
@@ -102,7 +72,9 @@ export function createBaseFetcher(options: {
       const before = await git(target.repo, ["rev-parse", "--verify", "--quiet", target.ref], timeoutMs).catch(() => "");
       // `--refmap=` stops the remote's configured fetch mappings (or mirror setting) from also
       // updating other refs from the fetched branch.
+      // `--upload-pack` beats a planted (multi-valued) remote.<name>.uploadpack.
       const fetch = () => git(target.repo, ["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--refmap=",
+        "--upload-pack=git-upload-pack",
         ...(noWriteFetchHead ? ["--no-write-fetch-head"] : []), parts.remote, `+refs/heads/${parts.branch}:${target.ref}`], timeoutMs);
       await fetch().catch(async (error) => {
         if (!noWriteFetchHead || !/unknown option|no-write-fetch-head/i.test(String(error))) throw error;

@@ -1,9 +1,8 @@
-import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { lstat, mkdir, readFile, readdir, realpath, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { promisify } from "node:util";
 import type { PluginWorktreeCreateInput } from "@getpaseo/plugin/server";
+import { runSafeGit } from "./safe-git.js";
 
 // Prepared checkouts for New workspace.
 //
@@ -15,7 +14,6 @@ import type { PluginWorktreeCreateInput } from "@getpaseo/plugin/server";
 // requested branch and returns P. Path, inode and index stay the same; Paseo then adopts the worktree
 // and runs native setup. Any failed check falls back to Paseo's normal checkout.
 
-const exec = promisify(execFile);
 const id = /^[0-9a-f]{32}$/;
 const parkDirectory = "paseo-sandbox-reserved";
 // Ignored output a project setup script regenerates; anything else (such as .env) may be user data.
@@ -44,13 +42,9 @@ export type Reservation = {
   released?: boolean;
 };
 
-async function git(cwd: string, ...args: string[]) {
-  const { stdout } = await exec("git", ["-C", cwd, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args], {
-    timeout: 10 * 60_000,
-    maxBuffer: 16 * 1024 * 1024,
-    env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" },
-  });
-  return stdout.trim();
+// Every Git call is hardened: these repositories are writable by sandboxes (see safe-git.ts).
+function git(cwd: string, ...args: string[]) {
+  return runSafeGit(cwd, args, { timeoutMs: 10 * 60_000 });
 }
 
 const exists = (path: string) => lstat(path).then(() => true, (error: NodeJS.ErrnoException) => {
