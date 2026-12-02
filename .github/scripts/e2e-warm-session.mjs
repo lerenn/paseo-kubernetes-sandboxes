@@ -649,8 +649,10 @@ function adoptedWorktree(name) {
       git --git-dir .git/modules/s$i worktree add -q --detach ${root}/s$i $(git -C ${root} rev-parse HEAD:s$i)
     done
     git --git-dir .git/modules/s0/modules/nest worktree add -q --detach ${root}/s0/nest $(git -C ${root}/s0 rev-parse HEAD:nest)`);
-  return [...Array.from({ length: submoduleCount - 1 }, (_, i) => ({ module: `s${i}`, admin: `s${i}` })),
-    { module: "s0/modules/nest", admin: "nest" }];
+  // Git names each admin directory after the checkout, made unique per repository: read the names back.
+  const admin = (path) => git(`sed 's/^gitdir: //' ${root}/${path}/.git`).split("/").at(-1);
+  return [...Array.from({ length: submoduleCount - 1 }, (_, i) => ({ module: `s${i}`, admin: admin(`s${i}`) })),
+    { module: "s0/modules/nest", admin: admin("s0/nest") }];
 }
 
 // Agents work inside submodules: status, commit, fetch and branch in a nested submodule, while the
