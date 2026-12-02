@@ -58,9 +58,12 @@ export default function contribute(server: PluginServerContext) {
     // on a worktree whose files are exactly that commit's (sandboxes can write refs and objects).
     const before = async () => {
       const commit = await runSafeGit(repo.root, ["rev-parse", "--verify", "HEAD^{commit}"], { timeoutMs: 10_000 });
-      await verifyBaseOnOrigin({ sourceCheckout, commit, ...(entry?.baseBranches && { branches: entry.baseBranches }) });
+      const branch = await verifyBaseOnOrigin({ sourceCheckout, commit, ...(entry?.baseBranches && { branches: entry.baseBranches }) });
       const { objects, ms } = await verifyCheckout({ worktree: repo.root, commit });
-      console.log(`Kubernetes Sandbox: verified ${objects} objects of ${commit} for workspace ${workspaceId} in ${ms} ms.`);
+      // Which guarantee applied: in a protected branch's history (level 2), or only served by origin (level 1, "*").
+      const level = typeof branch === "string" ? `level 2, in the history of origin's ${branch}` : "level 1, fetchable from origin (baseBranches \"*\")";
+      console.log(`Kubernetes Sandbox: workspace ${workspaceId} setup base ${commit} verified (${level}); ` +
+        `${objects} objects re-hashed and the checkout matched in ${ms} ms.`);
     };
     return entry && { worktree: repo.root, sourceCheckout, entry, before };
   }
