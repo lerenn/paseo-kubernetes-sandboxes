@@ -304,7 +304,7 @@ spec:
                 (has(variables.pod.securityContext) && has(variables.pod.securityContext.runAsUser) ? variables.pod.securityContext.runAsUser : 0)) == {{ int $sandboxSecurity.runAsUser }} &&
               (has(c.securityContext.runAsGroup) ? c.securityContext.runAsGroup :
                 (has(variables.pod.securityContext) && has(variables.pod.securityContext.runAsGroup) ? variables.pod.securityContext.runAsGroup : 0)) == {{ int $sessions.gid }} &&
-              size(c.volumeMounts) == (variables.repositoryPath == '' ? 2 : 3) + size(variables.sharedHomeMounts) + 1 &&
+              size(c.volumeMounts) == (variables.repositoryPath == '' ? 2 : 4) + size(variables.sharedHomeMounts) + 1 &&
               c.volumeMounts.exists(m, m.name == 'session-storage' &&
                 m.mountPath == '/var/run/paseo-sessions' &&
                 has(m.subPath) && m.subPath == 'data/slots/' + object.metadata.name &&
@@ -314,8 +314,15 @@ spec:
                 (m.mountPath in variables.sharedHomeMounts && has(m.subPath) &&
                  m.subPath == variables.sharedHomeMounts[m.mountPath][0] &&
                  (has(m.readOnly) && m.readOnly) == (variables.sharedHomeMounts[m.mountPath][1] == 'ro'))) &&
-              (variables.repositoryPath == '' || c.volumeMounts.exists(m, m.name == 'repository' &&
-                m.mountPath == variables.repositoryPath && has(m.subPath) && m.subPath == variables.repositorySubPath))) ||
+              (variables.repositoryPath == '' || (
+                c.volumeMounts.filter(m, m.name == 'repository').size() == 2 &&
+                c.volumeMounts.exists(m, m.name == 'repository' &&
+                  m.mountPath == variables.repositoryPath && has(m.subPath) && m.subPath == variables.repositorySubPath &&
+                  (!has(m.readOnly) || !m.readOnly)) &&
+                c.volumeMounts.exists(m, m.name == 'repository' &&
+                  m.mountPath == variables.repositoryPath.substring(0, size(variables.repositoryPath) - 5) &&
+                  has(m.subPath) && m.subPath == variables.repositorySubPath.substring(0, size(variables.repositorySubPath) - 5) &&
+                  has(m.readOnly) && m.readOnly)))) ||
             (c.name == {{ $shape.name | toJson }} &&
               c.image == {{ $profile.docker.image | toJson }} &&
               has(c.securityContext) && has(c.securityContext.privileged) && c.securityContext.privileged &&

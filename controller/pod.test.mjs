@@ -63,3 +63,23 @@ test("selective home mounts remain in main for Standard and Docker", () => {
   }
   assert.ok(!build("standard").spec.volumes.some(({ name }) => name === "shared-home"));
 });
+
+test("linked worktrees also mount their source checkout read-only, below the writable .git", async () => {
+  const { buildPod } = await import("./pod.mjs");
+  for (const repository of [
+    { claimName: "repos", basePath: "/home/paseo/src", subPath: "src" },
+    { claimName: "repos", basePath: "/home/paseo/src", subPath: "src", pathDepth: 4 },
+    { claimName: "repos", basePath: "/home/paseo/src" },
+  ]) {
+    const profile = { image: "i", worktree: { claimName: "wt", basePath: "/home/paseo/.paseo/worktrees" }, repository };
+    const pod = buildPod("sbx-a", "p", "standard", profile,
+      { root: "/home/paseo/.paseo/worktrees/abc/w", gitDir: "/home/paseo/src/github.com/org/repo/.git" }, { name: "o", uid: "u" });
+    const mounts = pod.spec.containers[0].volumeMounts.filter(({ name }) => name === "repository");
+    const prefix = repository.subPath ? "src/" : "";
+    assert.deepEqual(mounts, [
+      { name: "repository", mountPath: "/home/paseo/src/github.com/org/repo", subPath: `${prefix}github.com/org/repo`, readOnly: true },
+      { name: "repository", mountPath: "/home/paseo/src/github.com/org/repo/.git", subPath: `${prefix}github.com/org/repo/.git` },
+    ]);
+    assert.equal(pod.spec.volumes.filter(({ name }) => name === "repository").length, 1);
+  }
+});

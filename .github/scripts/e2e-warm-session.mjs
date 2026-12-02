@@ -88,6 +88,13 @@ function storage(namespace) {
     # Only data/ is initialized; the claim root is world-writable, as Longhorn's share manager leaves it.
     chmod 0777 /e2e/${namespace}/sessions
     chown 10001:1000 /e2e/${namespace}/sessions/data && chmod 2700 /e2e/${namespace}/sessions/data
+    # The source checkout ($PASEO_SOURCE_CHECKOUT_PATH) with a project setup script, as in paseo.json.
+    mkdir -p /e2e/data/src/repo/.paseo
+    printf '%s\n' 'set -eu' 'cat "$PASEO_SOURCE_CHECKOUT_PATH/marker"' \
+      'if touch "$PASEO_SOURCE_CHECKOUT_PATH/written" 2>/dev/null; then echo source-writable; else echo source-read-only; fi' \
+      'touch "$PASEO_SOURCE_CHECKOUT_PATH/.git/written" && echo git-writable' \
+      'cd "$PASEO_WORKTREE_PATH" && cat README' > /e2e/data/src/repo/.paseo/setup.sh
+    echo source-checkout > /e2e/data/src/repo/marker
     chown -R 1000:1000 /e2e/data`);
   // Separate claims, as in real installations: a pod cannot mount one claim as two volumes.
   for (const [name, path] of [["sessions", `/e2e/${namespace}/sessions`], ["worktrees", "/e2e/data"], ["repositories", "/e2e/data"]]) {
@@ -179,7 +186,7 @@ function call(port, method, path, body) {
 }
 
 // One command through the controller's HTTP/2 exec path, which activates the session slot.
-function exec(port, workspace, cwd, script) {
+function exec(port, workspace, cwd, script, env = {}) {
   return new Promise((resolve, reject) => {
     const session = connect(`https://127.0.0.1:${port}`, { rejectUnauthorized: false });
     session.on("error", reject);
@@ -199,7 +206,7 @@ function exec(port, workspace, cwd, script) {
       return Buffer.concat([header, payload]);
     };
     stream.write(frame(0, Buffer.from(JSON.stringify({
-      command: ["sh", "-c", script], cwd, env: { HOME: home }, tty: false,
+      command: ["sh", "-c", script], cwd, env: { HOME: home, ...env }, tty: false,
     }))));
     stream.write(frame(3));
     let buffer = Buffer.alloc(0);
@@ -299,6 +306,14 @@ async function steps(id, port, stops) {
     kubectl("-n", namespace, "exec", claimed.metadata.name, "-c", "docker", "--", "docker",
       "-H", `unix://${shape.socket.mountPath}/${shape.socketFile}`, "info", "--format", "{{.ServerVersion}}");
   }
+
+  // 3b. Paseo's setup runs `bash "$PASEO_SOURCE_CHECKOUT_PATH/.paseo/setup.sh"` in the pod: the source
+  // checkout is mounted read-only, its .git stays writable.
+  const setup = await exec(port, "ws", first.root, 'bash "$PASEO_SOURCE_CHECKOUT_PATH/.paseo/setup.sh"', {
+    PASEO_SOURCE_CHECKOUT_PATH: gitDir.slice(0, -"/.git".length), PASEO_WORKTREE_PATH: first.root,
+  });
+  assert.equal(setup.code, 0, setup.stderr);
+  assert.deepEqual(setup.stdout.trim().split("\n"), ["source-checkout", "source-read-only", "git-writable", first.id]);
 
   // 4. Replenish: the consumed reservation is reported assigned, a new one gets a new warm pod.
   const second = checkout(reservation());

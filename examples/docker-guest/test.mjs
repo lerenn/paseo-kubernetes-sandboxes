@@ -293,6 +293,19 @@ dryRun(pod(), { denied: /violates PodSecurity/ });
 kubectl(["label", "namespace", guest, "pod-security.kubernetes.io/enforce=privileged", "--overwrite"]);
 dryRun(pod());
 dryRun(pod(gitPath));
+// The source checkout holding .git is mounted read-only in main, exactly.
+const sourceMount = (p) => p.spec.containers[0].volumeMounts.find((m) => m.name === "repository" && m.readOnly);
+assert.equal(sourceMount(pod(gitPath)).mountPath, gitPath.slice(0, -5));
+for (const change of [
+  (p) => { delete sourceMount(p).readOnly; },
+  (p) => { p.spec.containers[0].volumeMounts.splice(p.spec.containers[0].volumeMounts.indexOf(sourceMount(p)), 1); },
+  (p) => { sourceMount(p).mountPath = profile.repository.basePath; },
+  (p) => { sourceMount(p).subPath = profile.repository.subPath; },
+]) {
+  const changed = pod(gitPath);
+  change(changed);
+  dryRun(changed, { denied: policyDenial });
+}
 dryRun(pod(), { user: "test-author", denied: policyDenial });
 dryRun(ordinary, { user: "test-author", denied: policyDenial });
 dryRun(ordinary, { namespace: standard });

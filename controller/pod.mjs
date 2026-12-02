@@ -102,6 +102,15 @@ export function buildPod(name, principal, profileName, profile, { root, gitDir }
       throw new Error("Expected a separate Git metadata directory ending in /.git.");
     }
     mount("repository", profile.repository, gitDir);
+    // The source checkout ($PASEO_SOURCE_CHECKOUT_PATH, the directory holding .git): setup and
+    // teardown scripts run from it. Read-only, from the same volume, mounted before the
+    // read-write .git it contains.
+    const gitMount = volumeMounts.pop();
+    const sourceSubPath = gitMount.subPath.slice(0, -"/.git".length);
+    volumeMounts.push({
+      name: "repository", mountPath: gitDir.slice(0, -"/.git".length),
+      ...(gitMount.subPath.endsWith("/.git") && sourceSubPath && { subPath: sourceSubPath }), readOnly: true,
+    }, gitMount);
   }
   if (profile.sharedHome) {
     const { claimName, mounts } = profile.sharedHome;
@@ -172,6 +181,14 @@ export function requiredProfileMounts(profile) {
       label, source: pvcSource(claimName, subPath), destination: basePath,
       access: "rw", container, mapping: true,
     })));
+  // Each linked worktree's source checkout, the directory holding its .git, is mounted read-only.
+  if (profile.repository) {
+    const { claimName, subPath, basePath } = profile.repository;
+    rows.push({
+      label: "Source checkout", source: pvcSource(claimName, subPath), destination: basePath,
+      access: "ro", container: "main", mapping: true,
+    });
+  }
   // Use the pod builder for fixed volumes, omitting workspace-dependent mounts.
   const fixedProfile = { ...profile, docker: undefined };
   const { spec } = buildPod("inventory", "inventory", "inventory", fixedProfile, { root: "/" },
