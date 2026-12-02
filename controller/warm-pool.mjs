@@ -38,6 +38,7 @@ export async function claimOrCold(pool, principal, profileName, workspace, paths
     log("Warm claim failed; starting a cold sandbox.", error.message);
     const pod = await pool.assigned(principal, workspace);
     if (!pod) {
+      error.logSkipped?.();
       const summary = `the warm claim failed (${String(error.message).slice(0, 200)})`;
       pool.reportCold?.(principal, profileName, workspace, summary);
       onCold(summary);
@@ -396,7 +397,9 @@ export function createWarmPool({ kube, owner, selector, owns, storage, effective
             }
           }
         } catch (error) {
-          logSkipped();
+          // A failed claim may still have landed (a timed-out PATCH): the caller logs the skipped
+          // candidates only if it then starts cold.
+          error.logSkipped = logSkipped;
           throw error;
         }
         // The pod built for this checkout explains the miss; without one, the checkout had no warm pod.

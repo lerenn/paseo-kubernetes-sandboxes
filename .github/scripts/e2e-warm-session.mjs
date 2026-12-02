@@ -483,7 +483,8 @@ async function steps(id, port, stops) {
   await eventually(`${id} launch ready`, async () => (await launch(first.root)).sandbox?.ready);
   const [claimed] = byReservation(first.id);
   assert.equal(claimed.metadata.uid, warm.metadata.uid, "the workspace claims the warm pod's UID");
-  assert.deepEqual(starts, [{ warm: true }], "the launch reports the warm claim");
+  // A retried PUT after a client timeout carries no start, so look for the warm claim among the reports.
+  assert.deepEqual(starts.filter((start) => start.warm), [{ warm: true }], "the launch reports the warm claim");
   const service = `${id}-sandbox-controller`;
   const sandbox = sandboxName("e2e", "ws", service);
   assert.equal(claimed.metadata.labels["paseo.dev/assignment"], sandbox);
