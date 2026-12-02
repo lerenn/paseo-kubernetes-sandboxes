@@ -123,4 +123,6 @@ test("restarts and kept crashes come from what the daemon saw, in one record for
   assert.equal(recovery.recentRestarts().ws3?.kept, true);
   assert.equal(describeFailure({ reason: "Evicted", message: "The node was low on resource: memory." }),
     "Evicted: The node was low on resource: memory.");
+  assert.equal(describeFailure({ container: "main", reason: "Error", exitCode: 137, limit: "6Gi", likelyOOM: true }),
+    "Killed in main (exit code 137, likely out of memory; limit 6Gi)");
 });

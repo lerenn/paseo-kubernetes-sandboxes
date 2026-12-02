@@ -3,6 +3,7 @@ import type { SandboxFailure } from "./controller.js";
 // "OOMKilled in main (limit 6Gi)", as the controller describes it.
 export function describeFailure(failure: SandboxFailure): string {
   const where = failure.container ? ` in ${failure.container}` : "";
+  if (failure.likelyOOM) return `Killed${where} (exit code 137, likely out of memory; limit ${failure.limit})`;
   const detail = failure.limit ? ` (limit ${failure.limit})`
     : failure.exitCode !== undefined && failure.reason !== "OOMKilled" ? ` (exit code ${failure.exitCode})` : "";
   return `${failure.reason}${where}${detail}${failure.message ? `: ${failure.message}` : ""}`;
@@ -153,7 +154,7 @@ export function createCrashRecovery(options: {
           restarts.delete(workspaceId);
           continue;
         }
-        result[workspaceId] = { reason: describeFailure(failure), short: failure.reason, at: new Date(at).toISOString(), kept };
+        result[workspaceId] = { reason: describeFailure(failure), short: failure.likelyOOM ? "likely OOM" : failure.reason, at: new Date(at).toISOString(), kept };
       }
       return result;
     },

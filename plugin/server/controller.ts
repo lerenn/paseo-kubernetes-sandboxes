@@ -42,6 +42,8 @@ const sandboxFailure = z.object({
   exitCode: z.number().int().optional(),
   finishedAt: z.string().max(40).optional(),
   limit: z.string().max(40).optional(),
+  // SIGKILLed with a memory limit, where the runtime didn't report the OOM kill itself.
+  likelyOOM: z.boolean().optional(),
   message: z.string().max(500).optional(),
   at: z.string().max(40).optional(),
   podUid: z.string().max(64).optional(),

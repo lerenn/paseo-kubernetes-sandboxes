@@ -714,7 +714,8 @@ async function crashRecovery(id, port, namespace, launch, starts, root) {
       const main = pod.status.containerStatuses?.find(({ name }) => name === "main");
       const terminated = main?.state?.terminated;
       if (!terminated) return false;
-      if (terminated.reason === "OOMKilled") return true;
+      // The runtime sometimes misses the kernel's OOM kill and reports Error with SIGKILL's exit code.
+      if (terminated.reason === "OOMKilled" || (terminated.reason === "Error" && terminated.exitCode === 137)) return true;
       throw new Error(`${label}: main stopped without an OOM kill: ${JSON.stringify({ main, phase: pod.status.phase, reason: pod.status.reason, uid: pod.metadata.uid })}`);
     };
     // More than main's 256Mi: tail buffers a line that never ends. The whole container is OOM-killed.
@@ -754,12 +755,15 @@ async function crashRecovery(id, port, namespace, launch, starts, root) {
   const retiredMs = await gone;
   console.log(`${id}: the OOM-killed pod retired ${(retiredMs / 1000).toFixed(1)} s after its kill; ` +
     `the replacement was Ready ${(readyMs / 1000).toFixed(1)} s after it.`);
-  assert.deepEqual(starts.filter(({ replaced }) => replaced).map(({ replaced }) => [replaced.container, replaced.reason, replaced.limit]),
-    [["main", "OOMKilled", "256Mi"]]);
+  const oomLike = (failure) => failure.reason === "OOMKilled" || failure.likelyOOM === true;
+  const replacedOOM = starts.filter(({ replaced }) => replaced).map(({ replaced }) => replaced);
+  assert.equal(replacedOOM.length, 1, JSON.stringify(starts));
+  assert.ok(oomLike(replacedOOM[0]) && replacedOOM[0].container === "main" && replacedOOM[0].limit === "256Mi", JSON.stringify(replacedOOM[0]));
+  const oomText = /(OOMKilled in main \(limit 256Mi\)|Killed in main \(exit code 137, likely out of memory; limit 256Mi\))/;
   await eventually(`${id} SandboxFailed event`, () => events("SandboxFailed").some(({ involvedObject, message, type }) =>
-    involvedObject.uid === dead.metadata.uid && type === "Warning" && /OOMKilled in main \(limit 256Mi\)/.test(message)));
+    involvedObject.uid === dead.metadata.uid && type === "Warning" && oomText.test(message)));
   const { lastFailure } = await call(port, "GET", "/v1/sandboxes/ws");
-  assert.equal(lastFailure.reason, "OOMKilled");
+  assert.ok(oomLike(lastFailure), JSON.stringify(lastFailure));
   assert.equal(lastFailure.podUid, dead.metadata.uid);
   // The replacement serves commands in the same workspace, with its session slot bound.
   const resumed = await exec(port, "ws", root, `test "$(pwd)" = "${root}" && echo ok`);
@@ -773,7 +777,7 @@ async function crashRecovery(id, port, namespace, launch, starts, root) {
       await launch(root);
       return false;
     } catch (error) {
-      return /409 The sandbox crashed again \(OOMKilled in main \(limit 256Mi\)\)/.test(error.message);
+      return /409 The sandbox crashed again/.test(error.message) && oomText.test(error.message);
     }
   }, 60_000);
   assert.equal(current().metadata.uid, again.metadata.uid, "the crash-looping pod is kept for inspection");

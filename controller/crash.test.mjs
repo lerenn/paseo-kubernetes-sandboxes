@@ -19,6 +19,10 @@ test("a pod is dead when it failed, was evicted, or any container stopped; alive
   ] });
   assert.deepEqual(podFailure(oom), { container: "main", reason: "OOMKilled", exitCode: 137, finishedAt: "2026-12-02T15:00:00Z", limit: "6Gi" });
   assert.equal(describeFailure(podFailure(oom)), "OOMKilled in main (limit 6Gi)");
+  // An OOM kill the runtime missed: SIGKILL's exit code in a container with a memory limit.
+  const missed = pod({ phase: "Running", containerStatuses: [{ name: "main", state: { terminated: { reason: "Error", exitCode: 137 } } }] });
+  assert.equal(podFailure(missed).likelyOOM, true);
+  assert.equal(describeFailure(podFailure(missed)), "Killed in main (exit code 137, likely out of memory; limit 6Gi)");
   // A sidecar that exited, while main still runs.
   const sidecar = pod({ phase: "Running", containerStatuses: [
     { name: "main", state: { running: {} } }, { name: "docker", state: { terminated: { reason: "Error", exitCode: 1 } } },

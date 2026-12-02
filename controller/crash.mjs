@@ -32,10 +32,14 @@ export function podFailure(pod) {
     ...(termination?.finishedAt && { finishedAt: termination.finishedAt }),
     ...(!termination && pod.status?.message && { message: String(pod.status.message).slice(0, 200) }),
   };
-  if (failure.reason === "OOMKilled" && container) {
-    const spec = pod.spec?.containers?.find(({ name }) => name === container.name);
-    const limit = spec?.resources?.limits?.memory;
-    if (limit) failure.limit = limit;
+  const limit = container && pod.spec?.containers?.find(({ name }) => name === container.name)?.resources?.limits?.memory;
+  if (failure.reason === "OOMKilled" && limit) failure.limit = limit;
+  // The runtime does not always see the kernel's OOM kill (kind's nested containerd, some cgroup setups):
+  // the container then ends as Error with SIGKILL's exit code. In a pod nobody is deleting, with a memory
+  // limit, that is almost always the OOM killer.
+  if (failure.reason === "Error" && failure.exitCode === 137 && limit) {
+    failure.likelyOOM = true;
+    failure.limit = limit;
   }
   return failure;
 }
@@ -43,6 +47,7 @@ export function podFailure(pod) {
 // "OOMKilled in main (limit 6Gi)", "Error in docker (exit code 1)", "Evicted: The node was low on memory."
 export function describeFailure(failure) {
   const where = failure.container ? ` in ${failure.container}` : "";
+  if (failure.likelyOOM) return `Killed${where} (exit code 137, likely out of memory; limit ${failure.limit})`;
   const detail = failure.limit ? ` (limit ${failure.limit})`
     : failure.exitCode !== undefined && failure.reason !== "OOMKilled" ? ` (exit code ${failure.exitCode})` : "";
   return `${failure.reason}${where}${detail}${failure.message ? `: ${failure.message}` : ""}`;
