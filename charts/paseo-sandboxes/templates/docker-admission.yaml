@@ -27,7 +27,7 @@
 {{- $controller := include "sandbox.controllerName" $ }}
 {{- $tls := include "sandbox.backendTLSNames" $ | fromJson }}
 {{- $controllerImage := include "sandbox.image" $ }}
-{{- $relay := $profile.mcpRelay }}
+{{- $relay := required "Every sandbox pod carries the MCP relay; the Docker guest guard needs its settings." $profile.mcpRelay }}
 {{- $sessions := $profile.sessionPersistence }}
 {{- $sandboxSecurity := mergeOverwrite (deepCopy (default dict (default dict $profile.podSpec).securityContext)) (default dict (default dict $profile.container).securityContext) }}
 {{- $relayShape := $.Files.Get "files/mcp-relay.json" | fromJson }}
@@ -238,15 +238,13 @@ spec:
           variables.workspaceMount &&
           (variables.repositoryPath == '' || variables.repositoryMount) &&
           size(variables.pod.volumes) == (variables.repositoryPath == '' ? 3 : 4) +
-            (size(variables.sharedHomeMounts) == 0 ? 0 : 1){{ if $relay }} + 1{{ end }} + 1 &&
+            (size(variables.sharedHomeMounts) == 0 ? 0 : 1) + 1 + 1 &&
           variables.pod.volumes.all(v,
-            {{- if $relay }}
             (v.name == {{ $relayShape.name | toJson }} && has(v.secret) &&
               v.secret.secretName == {{ $relay.caSecretName | toJson }} &&
               has(v.secret.items) && size(v.secret.items) == 1 &&
               v.secret.items[0].key == 'ca.crt' && v.secret.items[0].path == 'ca.crt' &&
               (!has(v.secret.optional) || !v.secret.optional)) ||
-            {{- end }}
             (v.name == 'session-storage' && has(v.persistentVolumeClaim) &&
               v.persistentVolumeClaim.claimName == {{ $sessions.claimName | toJson }} &&
               (!has(v.persistentVolumeClaim.readOnly) || !v.persistentVolumeClaim.readOnly)) ||
@@ -257,9 +255,8 @@ spec:
             (v.name == {{ $shape.socket.name | toJson }} && has(v.emptyDir) && (!has(v.emptyDir.medium) || v.emptyDir.medium == '')) ||
             (v.name == {{ (first $shape.stateMounts).name | toJson }} && has(v.emptyDir) && (!has(v.emptyDir.medium) || v.emptyDir.medium == '') &&
               {{ if $profile.docker.sizeLimit }}has(v.emptyDir.sizeLimit) && quantity(v.emptyDir.sizeLimit).compareTo(quantity({{ $profile.docker.sizeLimit | toString | toJson }})) == 0{{ else }}!has(v.emptyDir.sizeLimit){{ end }})) &&
-          size(variables.pod.containers) == {{ if $relay }}3{{ else }}2{{ end }} &&
+          size(variables.pod.containers) == 3 &&
           variables.pod.containers.all(c,
-            {{- if $relay }}
             (c.name == {{ $relayShape.name | toJson }} &&
               c.image == {{ $controllerImage | toJson }} &&
               has(c.command) && c.command == {{ $relayShape.command | toJson }} &&
@@ -276,6 +273,10 @@ spec:
               has(c.securityContext.capabilities) && c.securityContext.capabilities.drop == ['ALL'] &&
               (!has(c.securityContext.capabilities.add) || size(c.securityContext.capabilities.add) == 0) &&
               has(c.securityContext.seccompProfile) && c.securityContext.seccompProfile.type == 'RuntimeDefault' &&
+              !has(c.securityContext.seLinuxOptions) && !has(c.securityContext.appArmorProfile) &&
+              !has(c.securityContext.windowsOptions) && !has(c.securityContext.runAsGroup) &&
+              (!has(c.securityContext.procMount) || c.securityContext.procMount == 'Default') &&
+              !has(c.restartPolicy) && !has(c.resizePolicy) &&
               has(c.volumeMounts) && size(c.volumeMounts) == 1 &&
               c.volumeMounts.all(m, m.name == {{ $relayShape.name | toJson }} &&
                 m.mountPath == {{ $relayShape.caPath | toJson }} && has(m.readOnly) && m.readOnly &&
@@ -286,7 +287,6 @@ spec:
               c.readinessProbe.periodSeconds == {{ $relayShape.probePeriodSeconds }} &&
               c.readinessProbe.timeoutSeconds == {{ $relayShape.probeTimeoutSeconds }}) ||
             (c.name != {{ $relayShape.name | toJson }} &&
-            {{- end }}
             has(c.volumeMounts) &&
             c.volumeMounts.all(m, (!has(m.mountPropagation) || m.mountPropagation == 'None') &&
               !has(m.subPathExpr) && !has(m.recursiveReadOnly)) &&
@@ -348,7 +348,7 @@ spec:
                 has(m.subPath) && m.subPath == {{ .subPath | toJson }} &&
                 (!has(m.readOnly) || !m.readOnly)) &&
               {{- end }}
-              !has(c.securityContext.seccompProfile)))){{ if $relay }}){{ end }}
+              !has(c.securityContext.seccompProfile)))))
         ) ||
         (
           {{- include "sandbox.sessionBootstrapPodCEL" (dict "root" $ "user" $jobUser) | nindent 10 }}

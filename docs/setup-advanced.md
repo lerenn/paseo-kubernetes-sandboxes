@@ -8,11 +8,11 @@ The daemon and the sandbox pods need concurrent access to the same files. Use a 
 
 For a PVC mounted on the daemon at `/srv/paseo/worktrees`, a worktree at `/srv/paseo/worktrees/feature` is mounted in the pod at that same absolute path from the PVC subdirectory `feature`. Use a mapping's `subPath` when the daemon's base directory corresponds to a subdirectory of the claim. Paths must sit below the configured base directory.
 
-Linked Git worktrees also need a `repository` mapping. The controller mounts the common Git directory at its original absolute path so the worktree's `.git` pointer resolves. It also mounts the source checkout that holds that `.git` (Paseo's `$PASEO_SOURCE_CHECKOUT_PATH`) read-only at its own path, in the main container, because project setup and teardown scripts often run from it. For example, `paseo.json` may run `bash "$PASEO_SOURCE_CHECKOUT_PATH/.paseo/setup-worktree.sh"`. The checkout's working tree is readable from the sandbox, including untracked and ignored files such as `.env` files, local credentials or files that tools like asdev write under the checkout (for example `secrets/netrc`). Keep secrets the sandbox must not read out of the daemon's main checkout. Everything nested below the checkout is readable too, so the controller skips this mount when the checkout would contain worktrees, the shared home or other mapped storage (for example worktrees kept under `<repo>/.worktrees`), or would be the whole repository volume (`.git` directly at the repository base with no volume subPath). In those layouts, setup scripts cannot use `$PASEO_SOURCE_CHECKOUT_PATH` in the sandbox, and the Docker admission policy denies the pod. Keep worktrees and repositories in separate trees. After upgrading, the controller replaces unclaimed warm pods built by an older version; assigned pods keep their mounts until they are stopped and relaunched. The checkout's `.git`, and with it the full history, stays writable as before. A script that needs to write into the source checkout's working tree fails with a read-only file system error, so do such work on the daemon beforehand. The repository mapping may use the same PVC with a different base or subdirectory. Use an image containing a POSIX shell, `env`, Git, and the tools your agents require. Provide image pull secrets, resources, sidecars and pod placement through the profile where needed. Use the public alias `standard` so Paseo can preselect it when authorized. Standard containers run with privilege escalation disabled, all capabilities dropped and the runtime default seccomp profile. Sandbox pods do not mount a ServiceAccount token.
+Linked Git worktrees also need a `repository` mapping. The controller mounts the common Git directory at its original absolute path so the worktree's `.git` pointer resolves. It also mounts the source checkout that holds that `.git` (Paseo's `$PASEO_SOURCE_CHECKOUT_PATH`) read-only at its own path, in the main container, because project setup and teardown scripts often run from it. For example, `paseo.json` may run `bash "$PASEO_SOURCE_CHECKOUT_PATH/.paseo/setup-worktree.sh"`. The checkout's working tree is readable from the sandbox, including untracked and ignored files such as `.env` files, local credentials or files that tools like asdev write under the checkout (for example `secrets/netrc`). Keep secrets the sandbox must not read out of the daemon's main checkout. Everything nested below the checkout is readable too, so the controller skips this mount when the checkout would contain worktrees, the shared home or other mapped storage (for example worktrees kept under `<repo>/.worktrees`), or would be the whole repository volume (`.git` directly at the repository base with no volume subPath). In those layouts, setup scripts cannot use `$PASEO_SOURCE_CHECKOUT_PATH` in the sandbox, and the Docker admission policy denies the pod. Keep worktrees and repositories in separate trees. After upgrading, the controller replaces unclaimed warm pods built by an older version; assigned pods keep their mounts until they are stopped and relaunched. The checkout's `.git`, and with it the full history, stays writable as before. A script that needs to write into the source checkout's working tree fails with a read-only file system error, so do such work on the daemon beforehand. The repository mapping may use the same PVC with a different base or subdirectory. Use an image containing a POSIX shell, `env`, Git, and the tools your agents require. Provide image pull secrets, resources, sidecars and pod placement through the [shared sandbox block or the profile](#sandbox-wide-settings-and-profiles) where needed. Use the public alias `standard` so Paseo can preselect it when authorized. Standard containers run with privilege escalation disabled, all capabilities dropped and the runtime default seccomp profile. Sandbox pods do not mount a ServiceAccount token.
 
 Set CPU, memory and ephemeral-storage requests and limits in `container.resources` for the main container, `sidecars[].resources` for ordinary sidecars, `docker.resources` for the managed Docker sidecar, and `podSpec.initContainers[].resources` for init containers. The Profiles table lists these administrator-configured values per container starting with controller and plugin v0.5.6. **Unset** means the field is omitted from the container configuration. Kubernetes admission can supply defaults. **Unavailable from controller** means the controller did not return resource metadata.
 
-Set `controller.profile.warmPoolCount` (0–64) to keep that many warm pods for the backend profile. Each warm pod mounts one checkout prepared for **New workspace**; see [Warm pods and prepared checkouts](#warm-pods). Omit it or set it to `0` to start every sandbox cold.
+Set `warmPoolCount` (0–64) in the root `sandbox` block, or in a backend's profile to override it, to keep that many warm pods for each backend profile. Each warm pod mounts one checkout prepared for **New workspace**; see [Warm pods and prepared checkouts](#warm-pods). Omit it or set it to `0` to start every sandbox cold.
 
 Ephemeral storage covers local pod storage usage such as writable layers, logs and disk-backed `emptyDir` volumes. Persistent worktrees and repositories use shared RWX PVCs. `docker.sizeLimit` caps the separate Docker state `emptyDir` volume and is configured separately from container ephemeral-storage requests and limits.
 
@@ -215,6 +215,60 @@ For a source build, use `charts/paseo-sandboxes` as the chart and set the per-re
 
 For GitOps or direct Helm rendering, run `scripts/helm-installation values.yaml <component>` to emit the per-release values and use that component's namespace as the release destination. Raw Helm and GitOps take the actual namespace from the release destination. The helper places Gateway settings under `gateway` and backend settings under `controller`. For a direct Gateway install, set or override `gateway.backends` with the same controller origins, IDs and trust settings. A shared controller's `image` maps to `controller.image` for the workspace. Its `deploymentImage` maps to the per-release root `image` for the controller Deployment and its MCP relay. Use `namespace.create` and `namespace.labels` on the release that owns each namespace.
 
+### Sandbox-wide settings and profiles
+
+Settings every sandbox shares go once in the root `sandbox` block of the shared installation values. `scripts/helm-installation` passes it to every backend as `controller.sandbox`. Each `controllers.<id>.profile` then holds only what makes that backend different:
+
+```yaml
+sandbox:
+  mcpRelay: {upstreamURL: https://paseo-mcp.example.internal/mcp/agents, caSecretName: paseo-mcp-ca}
+  worktree: {claimName: paseo-worktrees, basePath: /srv/paseo/worktrees}
+  repository: {claimName: paseo-repositories, basePath: /srv/paseo/repos}
+  container:
+    securityContext: {runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000}
+controllers:
+  standard:
+    image: ghcr.io/your-org/paseo-sandbox:stable
+    profile: {id: standard, label: Pod, description: A plain workspace pod}
+  docker:
+    image: ghcr.io/your-org/paseo-sandbox-with-docker-cli:stable
+    profile:
+      id: docker
+      label: Docker
+      description: A workspace pod with its own Docker daemon
+      docker: {enabled: true, image: docker:28.5.2-dind, socketGroup: 1000}
+      podSpec: {securityContext: {supplementalGroups: [1000]}}
+```
+
+`sandbox` accepts `mcpRelay`, `worktree`, `repository`, `sharedHome`, `optionalMounts`, `sidecars`, `container`, `podSpec`, `idleMinutes` and `warmPoolCount`. Session storage stays per backend in `controllers.<id>.sessionStorage`, because each backend namespace has its own claim.
+
+A profile may set only:
+- `id`, `label`, `description` (one line of up to 200 characters, shown under the profile in **Execution**), `image` and `admission`;
+- `docker` and `appendPrivilegedSuffix`;
+- `container.resources`;
+- `podSpec.nodeSelector`, `tolerations`, `affinity`, `topologySpreadConstraints`, `priorityClassName`, `runtimeClassName`, `imagePullSecrets` and `securityContext.supplementalGroups`;
+- `warmPoolCount` and `idleMinutes`;
+- extra `optionalMounts`, and extra `sidecars` without `volumeMounts`, `volumeDevices` or `securityContext`. The chart runs a profile's sidecars as non-root, so they can't reach workspace files. Define a sidecar that needs mounts or a security context in the shared block.
+
+Any other key fails the render with a message that names it. Mounts, the MCP relay, session persistence and security contexts therefore come from the shared block alone, and no profile can weaken them.
+
+A Docker backend with [guest admission](#optional-docker-profile-for-trusted-workspaces) accepts no sidecars, optional mounts or extra main-container mounts, and only the `serviceAccountName` (`default`), `imagePullSecrets`, `securityContext`, `nodeSelector`, `affinity`, `tolerations` and `topologySpreadConstraints` pod fields. The shared block applies to it too, so keep sidecars, optional mounts and other pod fields such as `runtimeClassName` or `priorityClassName` out of `sandbox` and set them in the profiles of the backends that use them.
+
+The chart merges the two into one profile:
+1. Maps merge key by key, and the profile's value wins where it may set one.
+2. Lists replace the shared list whole, for example a profile's `imagePullSecrets` or `tolerations`.
+3. Scalars replace the shared value, including `0` (`warmPoolCount: 0` turns warm pods off for that backend). A `null` is an error: a profile can't unset a shared setting.
+4. `optionalMounts` (by mount name) and `sidecars` (by container name) are unioned. A name defined in both is an error, so a profile can add mounts and sidecars but never replace shared ones.
+
+The merged profile goes through the same validation as before, and the controller config, the admission policies and the pods are exactly what the same settings in the former layout produced. CI renders an installation in both layouts and requires identical manifests, so moving to the shared layout changes no pod and replaces no warm pod.
+
+**Migrate.** The former layout, with every setting repeated in each profile, still works in this release:
+1. Move `worktree`, `repository`, `sharedHome`, `container.securityContext`, `idleMinutes` and the other shared settings from every profile into the root `sandbox` block, and the root `mcpRelay` into `sandbox.mcpRelay`.
+2. Keep per-backend differences in each profile.
+3. Render each backend before and after and compare. The output should be identical.
+
+While a file has no root `sandbox` block, `scripts/helm-installation` warns on stderr that the legacy layout is accepted in this release only. It also warns when backends differ in a setting that becomes sandbox-wide (`worktree`, `repository`, `sharedHome`, `container` apart from `resources`, and `podSpec` apart from the fields a profile may set), such as a shared home one backend lacks. `helm install` and `helm upgrade` repeat these warnings in the release notes. `helm template` and GitOps tools don't show release notes, so check the helper's stderr there.
+
 #### Migrate existing Helm values
 
 Preserve the owner of each Namespace before upgrading. For existing releases that use an externally managed Namespace, set `namespace.create: false` explicitly in raw Helm or GitOps values. The helper supplies the former `false` default when a legacy `releases` entry omits it. If the release already owns its Namespace, keep `namespace.create: true` and retain its labels. Render using the existing release name and namespace, and compare the Namespace manifests before upgrading.
@@ -227,7 +281,7 @@ Legacy `gateway.profiles` routes still render when each backend serves one contr
 
 If a legacy backend has multiple controller profiles, the chart requires a split. Inventory routes, grants and saved assignments, then drain sandboxes before moving their routes to separate backend releases. Preserve the existing release, backend key and URL for the profile that stays there. Provision separate releases and explicitly migrate each moved route and its grants. Compare the rendered Gateway and controller configurations with the inventory before cutover. When switching from legacy keys to the new ones, upgrade with a complete values file and `--reset-values` so Helm does not merge old routing or admission settings back in.
 
-For image pulls, set `imagePullSecrets` for chart deployments and `controller.profile.podSpec.imagePullSecrets` for workspaces. Each entry references an existing registry Secret by `name` in the namespace where the Pod runs. Use your secret manager to provision credentials and distribute only the Secret names in values.
+For image pulls, set `imagePullSecrets` for chart deployments and `sandbox.podSpec.imagePullSecrets` for workspaces (or a profile's `podSpec.imagePullSecrets`, which replaces the shared list). Each entry references an existing registry Secret by `name` in the namespace where the Pod runs. Use your secret manager to provision credentials and distribute only the Secret names in values.
 
 The Gateway uses a dedicated internal client certificate. Controllers verify its CA and configured DNS SAN before accepting the asserted backend principal, and the Gateway verifies the CA and hostname of each controller. Cert-manager issues 24-hour serving and client certificates, renews them with eight hours remaining and rotates their keys. The Gateway reads new client material on each connection, and the servers reload mounted TLS material for new connections. The bootstrapped root is renewed with the same trust key. For a root key rollover, use operator-managed overlapping CA bundles and renew leaves under the replacement issuer before removing the old CA.
 
@@ -245,43 +299,31 @@ Create `gateway-auth-header.txt` with mode 0600 and the line `Authorization: Bea
 
 ### Paseo MCP tools in sandboxes
 
-On each Standard or Docker backend that should reach its Paseo daemon, configure a private
-HTTPS route to the password-protected daemon's agent MCP endpoint. The HTTPS hostname must match the certificate
-and the frontend must forward `/mcp/agents`, the query string and the Authorization header
-to Paseo. If the frontend preserves its public-facing Host header, allow that hostname in
-Paseo's HTTP host configuration. Limit network access to the intended daemon and private frontend.
-Use this configuration only where the sandbox workloads are trusted to hold the daemon's
-existing shared MCP capability and caller semantics.
+Every sandbox, on every backend and for every profile, reaches Paseo's MCP tools through a relay sidecar. This covers the Paseo MCP tools and plugin tools such as `github_*`. The relay is required: a backend without it doesn't render, and the controller refuses to start.
 
-For each backend release, create an existing Secret in its namespace with
-the upstream trust bundle in `ca.crt`, then configure these Helm values.
+Configure a private HTTPS route to the password-protected daemon's agent MCP endpoint. The HTTPS hostname must match the certificate, and the frontend must forward `/mcp/agents`, the query string and the Authorization header to Paseo. If the frontend preserves its public-facing Host header, allow that hostname in Paseo's HTTP host configuration. Limit network access to the intended daemon and private frontend. Sandbox workloads hold the daemon's existing shared MCP capability and caller semantics, so use trusted workloads only.
+
+In each backend namespace, create a Secret with the upstream trust bundle in `ca.crt`. Then set the relay once, in the root `sandbox` block of the shared installation values. It applies to every backend:
 
 ```yaml
-controller:
+sandbox:
   mcpRelay:
     upstreamURL: https://paseo-mcp.example.internal/mcp/agents
     caSecretName: paseo-mcp-ca
 ```
 
-Configuring both settings enables the relay on all profiles on that backend. Set
-`controller.profile.mcpRelayEnabled: false` to opt out of a specific profile.
-Leaving both settings empty preserves the existing profiles and pod shape on upgrade.
+With direct Helm values, set the same block under `controller.sandbox.mcpRelay`. A profile can't set or disable it. The chart can't derive the upstream itself, because the daemon's private route isn't part of the Gateway values.
 
-The relay uses the controller image and listens at `127.0.0.1:6767` inside each
-workspace and warm pod. It accepts only
-`/mcp/agents` and streams MCP requests and responses. Paseo still authenticates requests
-and uses the caller ID supplied by its existing provider configuration. The relay
-requires no new token or provider configuration. A pod becomes Ready when a probe
-through the relay reaches the verified upstream and gets Paseo's expected HTTP 401
-for an unauthenticated request.
+The relay uses the controller image and listens at `127.0.0.1:6767` inside each workspace and warm pod. It accepts only `/mcp/agents` and streams MCP requests and responses. Paseo still authenticates requests and uses the caller ID supplied by its existing provider configuration, so the relay needs no new token or provider configuration. A pod becomes Ready when a probe through the relay reaches the verified upstream and gets Paseo's expected HTTP 401 for an unauthenticated request.
 
-Pause launches, verify the private route and trust bundle, and stop affected sandboxes
-before enabling or changing the relay. In a Docker guest, render the new Deny policy
-with the digest-pinned controller, workspace and Docker images, then follow the
-[guard migration procedure](#optional-docker-profile-for-trusted-workspaces) for the updated pod shape before
-resuming launches. Test Ready status and a Paseo tool call in a fresh Claude and Codex
-agent. To roll back the feature, pause launches, stop affected sandboxes, remove the
-relay values, and reconcile the matching Docker policy and backend before relaunching.
+**Upgrade.** v0.8.7 and earlier allowed a backend without a relay and a per-profile opt-out:
+
+1. Add `sandbox.mcpRelay` and create the CA Secret in every backend namespace, including Docker backends that had no relay. For one release, the former root `mcpRelay` and `controller.mcpRelay` still work with a warning, and they must match `sandbox.mcpRelay` when both are set.
+2. Remove `mcpRelayEnabled` from every profile. `true` is still accepted for this release with a warning. `false` fails the render.
+3. In a Docker guest, render the new Deny policy with the digest-pinned controller, workspace and Docker images. Then follow the [guard migration procedure](#optional-docker-profile-for-trusted-workspaces) for the new pod shape before resuming launches. A host-side guard must admit the relay sidecar on every sandbox pod.
+4. Stop the sandboxes created before the upgrade, so that they get the relay.
+
+Test Ready status and a Paseo tool call in a fresh Claude and Codex agent on every backend.
 
 ### Optional profile mounts
 
@@ -505,7 +547,7 @@ Paseo 0.18 has no API for adopting a reserved worktree. Parking the metadata is 
 Warm pods are replaced whenever a provider file in the daemon home changes, and each launch sends the plugin's current provider revision. The controller claims only a warm pod built for that revision and otherwise starts the workspace cold. To track additional daemon-side files, set `PASEO_SANDBOX_PROVIDER_FILES` on the daemon to a JSON array of their canonical paths.
 
 Grant Git credential access per profile with explicit read-only
-`controller.profile.sharedHome.mounts` entries for only the helper
+`sandbox.sharedHome.mounts` entries for only the helper
 configuration and credential files required by that profile. The installation
 supplies the files and configures its Git transport. Set
 `PASEO_SANDBOX_GIT_CREDENTIAL_FILES` on the daemon to a JSON object keyed by

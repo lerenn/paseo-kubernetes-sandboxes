@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createPolicy, sandboxName, volumeSubPath } from "./policy.mjs";
+import { createPolicy, requireMcpRelay, sandboxName, volumeSubPath } from "./policy.mjs";
 import { buildPod, requiredProfileMounts } from "./pod.mjs";
 
 const profile = { image: "sandbox:test", worktree: { claimName: "shared", basePath: "/worktrees", subPath: "paseo" } };
@@ -198,4 +198,21 @@ test("shared home never mounts the daemon's own credential files or a writable c
   ]) {
     assert.throws(() => withHome(mounts), /daemon's own credential files/, JSON.stringify(mounts));
   }
+});
+
+test("profile descriptions are validated one-line text and listed for Execution", () => {
+  const principals = { daemon: { gatewayIdentity: "gateway.internal.test", profiles: ["default"] } };
+  const described = createPolicy({ profiles: { default: { ...profile, label: "Pod", description: "  A plain workspace pod " } }, principals });
+  assert.equal(described.profilesFor("daemon")[0].description, "A plain workspace pod");
+  assert.equal("description" in createPolicy({ profiles: { default: profile }, principals }).profilesFor("daemon")[0], false);
+  for (const description of ["", "   ", "x".repeat(201), "two\nlines", 7]) {
+    assert.throws(() => createPolicy({ profiles: { default: { ...profile, description } }, principals }), /description must be one line/);
+  }
+});
+
+test("the controller requires the MCP relay on every profile", () => {
+  const relay = { upstreamURL: "https://mcp.internal.test/mcp/agents", caSecretName: "mcp-ca", image: "controller:test" };
+  assert.doesNotThrow(() => requireMcpRelay({ standard: { ...profile, mcpRelay: relay }, docker: { ...profile, mcpRelay: relay } }));
+  assert.throws(() => requireMcpRelay({ standard: { ...profile, mcpRelay: relay }, docker: profile }),
+    /Profiles docker have no MCP relay\. Set controller\.sandbox\.mcpRelay/);
 });

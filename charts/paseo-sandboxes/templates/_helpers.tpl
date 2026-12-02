@@ -46,6 +46,9 @@
   {{- fail "The execution profile must be an object." -}}
 {{- end -}}
 {{- $profile = deepCopy $profile -}}
+{{- if not (kindIs "invalid" $controller.sandbox) -}}
+  {{- $profile = include "sandbox.mergeProfile" (dict "id" $id "sandbox" $controller.sandbox "profile" $profile) | fromJson -}}
+{{- end -}}
 {{- $image := $controller.image -}}
 {{- if hasKey $profile "image" -}}
   {{- /* An existing profile pin must take precedence over chart image defaults. */ -}}
@@ -76,27 +79,187 @@
 {{- dict $id $profile | toJson -}}
 {{- end -}}
 
+{{- /*
+Sandbox-wide settings live in controller.sandbox (sandbox at the root of shared installation values),
+and each backend's profile adds only what makes it different. Merge rules:
+- Maps merge key by key, and the profile's value wins where it may set one.
+- Lists and scalars from the profile replace the shared value whole. A null is an error.
+- optionalMounts (by mount name) and sidecars (by container name) are unioned, and a name in both is an error.
+- A profile may set only the keys below. Mounts, the MCP relay, session persistence and security
+  contexts come from the shared block alone, so no profile can weaken them.
+The resolved profile is validated as before and written to the controller config in the same shape.
+*/ -}}
+{{- define "sandbox.sharedKeys" -}}
+{{- list "mcpRelay" "repository" "worktree" "sharedHome" "optionalMounts" "sidecars" "container" "podSpec" "idleMinutes" "warmPoolCount" | toJson -}}
+{{- end -}}
+{{- define "sandbox.profileKeys" -}}
+{{- dict
+  "profile" (list "label" "description" "image" "admission" "docker" "appendPrivilegedSuffix" "container" "podSpec" "warmPoolCount" "idleMinutes" "optionalMounts" "sidecars" "mcpRelayEnabled")
+  "container" (list "resources")
+  "podSpec" (list "nodeSelector" "tolerations" "affinity" "topologySpreadConstraints" "priorityClassName" "runtimeClassName" "imagePullSecrets" "securityContext")
+  "podSecurityContext" (list "supplementalGroups") | toJson -}}
+{{- end -}}
+
+{{- define "sandbox.rejectNull" -}}
+{{- $path := index . 0 -}}
+{{- $value := index . 1 -}}
+{{- if kindIs "invalid" $value -}}
+  {{- fail (printf "%s is null. Remove the key instead; a profile can't unset a sandbox-wide setting." $path) -}}
+{{- end -}}
+{{- if kindIs "map" $value -}}
+  {{- range $key, $item := $value -}}
+    {{- include "sandbox.rejectNull" (list (printf "%s.%s" $path $key) $item) -}}
+  {{- end -}}
+{{- end -}}
+{{- if kindIs "slice" $value -}}
+  {{- range $index, $item := $value -}}
+    {{- include "sandbox.rejectNull" (list (printf "%s[%d]" $path $index) $item) -}}
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "sandbox.deepMerge" -}}
+{{- $merged := deepCopy (index . 0) -}}
+{{- range $key, $value := index . 1 -}}
+  {{- if and (kindIs "map" $value) (kindIs "map" (get $merged $key)) -}}
+    {{- $_ := set $merged $key (include "sandbox.deepMerge" (list (get $merged $key) $value) | fromJson) -}}
+  {{- else -}}
+    {{- $_ := set $merged $key $value -}}
+  {{- end -}}
+{{- end -}}
+{{- $merged | toJson -}}
+{{- end -}}
+
+{{- define "sandbox.mergeProfile" -}}
+{{- $id := .id -}}
+{{- $sandbox := .sandbox -}}
+{{- $profile := .profile -}}
+{{- $where := "Set it under controller.sandbox (sandbox at the root of shared installation values) so every backend shares it." -}}
+{{- if not (kindIs "map" $sandbox) -}}
+  {{- fail "controller.sandbox must be an object." -}}
+{{- end -}}
+{{- include "sandbox.rejectNull" (list "controller.sandbox" $sandbox) -}}
+{{- include "sandbox.rejectNull" (list (printf "Profile %s" $id) $profile) -}}
+{{- $shared := include "sandbox.sharedKeys" . | fromJsonArray -}}
+{{- range $key, $_ := $sandbox -}}
+  {{- if not (has $key $shared) -}}
+    {{- fail (printf "controller.sandbox.%s is not a sandbox-wide setting. Sandbox-wide settings: %s. Set per-backend settings in controller.profile." $key (join ", " $shared)) -}}
+  {{- end -}}
+{{- end -}}
+{{- $allowed := include "sandbox.profileKeys" . | fromJson -}}
+{{- range $key, $value := $profile -}}
+  {{- /* Removed and backend-level keys fail later with their own migration message. */ -}}
+  {{- if not (or (has $key $allowed.profile) (has $key (list "trustedSharedProjects" "sessionPersistence"))) -}}
+    {{- fail (printf "Profile %s sets %s, which is sandbox-wide. %s" $id $key $where) -}}
+  {{- end -}}
+{{- end -}}
+{{- range $key := list "container" "podSpec" -}}
+  {{- if hasKey $profile $key -}}
+    {{- if not (kindIs "map" (get $profile $key)) -}}
+      {{- fail (printf "Profile %s %s must be an object." $id $key) -}}
+    {{- end -}}
+    {{- range $field, $_ := get $profile $key -}}
+      {{- if not (has $field (get $allowed $key)) -}}
+        {{- fail (printf "Profile %s sets %s.%s, which is sandbox-wide. A profile may set %s.%s only. %s" $id $key $field $key (join (printf ", %s." $key) (get $allowed $key)) $where) -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- $podSecurity := (default dict $profile.podSpec).securityContext -}}
+{{- if not (kindIs "invalid" $podSecurity) -}}
+  {{- if not (kindIs "map" $podSecurity) -}}
+    {{- fail (printf "Profile %s podSpec.securityContext must be an object." $id) -}}
+  {{- end -}}
+  {{- range $field, $_ := $podSecurity -}}
+    {{- if not (has $field $allowed.podSecurityContext) -}}
+      {{- fail (printf "Profile %s sets podSpec.securityContext.%s, which is sandbox-wide. A profile may set podSpec.securityContext.supplementalGroups only. %s" $id $field $where) -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- $merged := include "sandbox.deepMerge" (list (omit $sandbox "mcpRelay" "optionalMounts" "sidecars") (omit $profile "optionalMounts" "sidecars")) | fromJson -}}
+{{- if or (hasKey $sandbox "optionalMounts") (hasKey $profile "optionalMounts") -}}
+  {{- $mounts := default dict $sandbox.optionalMounts -}}
+  {{- $extra := default dict $profile.optionalMounts -}}
+  {{- if not (and (kindIs "map" $mounts) (kindIs "map" $extra)) -}}
+    {{- fail "optionalMounts must be a map of mount names." -}}
+  {{- end -}}
+  {{- range $name, $mount := $extra -}}
+    {{- if hasKey $mounts $name -}}
+      {{- fail (printf "Profile %s defines optional mount %s, which controller.sandbox already defines. A profile may add mounts but not replace shared ones." $id $name) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $_ := set $merged "optionalMounts" (merge (deepCopy $extra) (deepCopy $mounts)) -}}
+{{- end -}}
+{{- if or (hasKey $sandbox "sidecars") (hasKey $profile "sidecars") -}}
+  {{- $sidecars := default list $sandbox.sidecars -}}
+  {{- $extra := default list $profile.sidecars -}}
+  {{- if not (and (kindIs "slice" $sidecars) (kindIs "slice" $extra)) -}}
+    {{- fail "sidecars must be a list of containers." -}}
+  {{- end -}}
+  {{- range $container := concat $sidecars $extra -}}
+    {{- if not (and (kindIs "map" $container) (kindIs "string" $container.name)) -}}
+      {{- fail "Each sidecar must be a container object with a name." -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $own := list -}}
+  {{- range $container := $extra -}}
+    {{- range $sidecars -}}
+      {{- if eq .name $container.name -}}
+        {{- fail (printf "Profile %s defines sidecar %s, which controller.sandbox already defines. A profile may add sidecars but not replace shared ones." $id $container.name) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- /* A profile sidecar gets no volumes and runs as non-root, so it can't reach workspace files. */ -}}
+    {{- range $field := list "volumeMounts" "volumeDevices" "securityContext" -}}
+      {{- if hasKey $container $field -}}
+        {{- fail (printf "Profile %s sidecar %s sets %s. Profile sidecars run as non-root with no volumes; define sidecars that need mounts or a security context under controller.sandbox." $id $container.name $field) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- $own = append $own (merge (dict "securityContext" (dict "runAsNonRoot" true)) $container) -}}
+  {{- end -}}
+  {{- $_ := set $merged "sidecars" (concat $sidecars $own) -}}
+{{- end -}}
+{{- $merged | toJson -}}
+{{- end -}}
+
+{{- /* The MCP relay settings: controller.sandbox.mcpRelay, or the legacy controller.mcpRelay. */ -}}
+{{- define "sandbox.mcpRelaySettings" -}}
+{{- $controller := default dict .Values.controller -}}
+{{- $sandbox := default dict $controller.sandbox -}}
+{{- $relay := $sandbox.mcpRelay -}}
+{{- if not (kindIs "invalid" $controller.mcpRelay) -}}
+  {{- if and (not (kindIs "invalid" $relay)) (not (deepEqual $relay $controller.mcpRelay)) -}}
+    {{- fail "controller.mcpRelay differs from controller.sandbox.mcpRelay. Keep only controller.sandbox.mcpRelay." -}}
+  {{- end -}}
+  {{- $relay = $controller.mcpRelay -}}
+{{- end -}}
+{{- default dict $relay | toJson -}}
+{{- end -}}
+
 {{- define "sandbox.workspaceProfiles" -}}
 {{- $profiles := include "sandbox.rawWorkspaceProfiles" . | fromJson -}}
-{{- $relay := default dict (default dict .Values.controller).mcpRelay -}}
-{{- if or $relay.upstreamURL $relay.caSecretName -}}
-  {{- if not (and (kindIs "string" $relay.upstreamURL) (regexMatch `^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/mcp/agents$` $relay.upstreamURL) (kindIs "string" $relay.caSecretName) (regexMatch "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$" $relay.caSecretName)) -}}
-    {{- fail "Set controller.mcpRelay.upstreamURL to the private HTTPS /mcp/agents endpoint and controller.mcpRelay.caSecretName to its CA Secret." -}}
-  {{- end -}}
+{{- /* Every sandbox pod carries the MCP relay, so agents always reach Paseo's MCP tools. */ -}}
+{{- $relay := include "sandbox.mcpRelaySettings" . | fromJson -}}
+{{- if not (and (kindIs "string" $relay.upstreamURL) (regexMatch `^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/mcp/agents$` $relay.upstreamURL) (kindIs "string" $relay.caSecretName) (regexMatch "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$" $relay.caSecretName)) -}}
+  {{- fail "Every sandbox needs the MCP relay to reach Paseo's tools. Set controller.sandbox.mcpRelay.upstreamURL to the daemon's private HTTPS /mcp/agents endpoint and controller.sandbox.mcpRelay.caSecretName to its CA Secret (sandbox.mcpRelay at the root of shared installation values). See docs/setup-advanced.md#paseo-mcp-tools-in-sandboxes." -}}
 {{- end -}}
 {{- $resolved := dict -}}
 {{- range $name, $profile := $profiles -}}
   {{- $profile = deepCopy $profile -}}
   {{- if hasKey $profile "mcpRelay" -}}
-    {{- fail "Configure the MCP relay centrally with controller.mcpRelay." -}}
+    {{- fail "Configure the MCP relay once, in controller.sandbox.mcpRelay." -}}
   {{- end -}}
-  {{- if and (hasKey $profile "mcpRelayEnabled") (not (kindIs "bool" $profile.mcpRelayEnabled)) -}}
-    {{- fail "Profile mcpRelayEnabled must be a boolean." -}}
+  {{- /* mcpRelayEnabled is accepted for one release, as true only; the relay can't be turned off. */ -}}
+  {{- if and (hasKey $profile "mcpRelayEnabled") (not (and (kindIs "bool" $profile.mcpRelayEnabled) $profile.mcpRelayEnabled)) -}}
+    {{- fail (printf "Profile %s sets mcpRelayEnabled: %v, but every sandbox now has the MCP relay. Remove mcpRelayEnabled." $name $profile.mcpRelayEnabled) -}}
   {{- end -}}
-  {{- if and $relay.upstreamURL (ne (toString $profile.mcpRelayEnabled) "false") -}}
-    {{- $_ := set $profile "mcpRelay" (dict "upstreamURL" $relay.upstreamURL "caSecretName" $relay.caSecretName "image" (include "sandbox.image" $)) -}}
-  {{- end -}}
+  {{- $_ := set $profile "mcpRelay" (dict "upstreamURL" $relay.upstreamURL "caSecretName" $relay.caSecretName "image" (include "sandbox.image" $)) -}}
   {{- $_ := unset $profile "mcpRelayEnabled" -}}
+  {{- if hasKey $profile "description" -}}
+    {{- $description := $profile.description -}}
+    {{- if not (and (kindIs "string" $description) (trim $description) (regexMatch "^.{1,200}$" $description) (not (regexMatch `[\x00-\x1f\x7f-\x{9f}]` $description))) -}}
+      {{- fail (printf "Profile %s description must be one line of 1 to 200 characters." $name) -}}
+    {{- end -}}
+  {{- end -}}
   {{- if hasKey $profile "trustedSharedProjects" -}}
     {{- fail (printf "Profile %s: trustedSharedProjects was removed. Each warm pod now mounts exactly one prepared checkout, so delete trustedSharedProjects and keep warmPoolCount (see docs/setup-advanced.md#warm-pods)." $name) -}}
   {{- end -}}

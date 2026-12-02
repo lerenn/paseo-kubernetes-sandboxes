@@ -171,7 +171,7 @@ reject 'accepts claimName' "$helper" "$values" standard template standard "$char
 
 # Provider presets mount the plugin's redacted credential mirror, never the daemon's own files.
 "$helper" "$values" standard template standard "$chart" \
-  --set-json 'controller.profile.sharedHome={"claimName":"paseo-home","providers":{"claude":true,"codex":true}}' \
+  --set-json 'controller.sandbox.sharedHome={"claimName":"paseo-home","providers":{"claude":true,"codex":true}}' \
   > "$dir/providers.yaml"
 yq -r 'select(.kind == "ConfigMap" and .data."config.json") | .data."config.json"' "$dir/providers.yaml" | jq -e '
   [.profiles[].sharedHome.mounts[]] as $mounts |

@@ -60,7 +60,7 @@ select_values() {
         ($backend | pick(["imageRepository", "imagePullSecrets", "internalTLS", "namespace", "persistentVolumeClaims"])) +
         ($backend | pick(["deploymentImage"]) | with_entries(.key = "image")) +
         {"controller": ($backend | pick(["image", "profile", "principals", "resources", "tlsSecretName",
-          "gatewayClientCASecretName", "allowDirectMigration", "retainLegacyServingTLS", "mcpRelay", "sessionStorage"]))}
+          "gatewayClientCASecretName", "allowDirectMigration", "retainLegacyServingTLS", "sessionStorage"]))}
       )
     ) | .installation.role = strenv(PASEO_HELM_ROLE)
   ' -- "$values" || {
@@ -70,6 +70,69 @@ select_values() {
 }
 
 selected=$(select_values)
+# Sandbox-wide settings come from the root sandbox block of shared values and apply to every backend;
+# controllers.<id>.profile holds only what differs. See docs/setup-advanced.md#sandbox-wide-settings-and-profiles.
+if [[ "$role" == backend ]]; then
+  json() { yq -o=json -I=0 "$1"' | sort_keys(..)' -- "$values"; }
+  root_sandbox=$(json '.sandbox // null')
+  if [[ "$(COMPONENT=$component yq '.controllers[strenv(COMPONENT)] | has("sandbox")' -- "$values")" == true ]]; then
+    echo "controllers.$component.sandbox is not supported. Set sandbox-wide settings once in the root sandbox block, and per-backend differences in controllers.$component.profile." >&2
+    exit 1
+  fi
+  # One MCP relay for every backend. The legacy root mcpRelay and controllers.<id>.mcpRelay may repeat it.
+  relay=null
+  for source in sandbox.mcpRelay mcpRelay "controllers.$component.mcpRelay"; do
+    value=$(COMPONENT=$component json "$(sed -E 's/^controllers\.[^.]+\./.controllers[strenv(COMPONENT)]./; t; s/^/./' <<< "$source") // null")
+    if [[ "$value" == null ]]; then continue; fi
+    if [[ "$relay" != null && "$value" != "$relay" ]]; then
+      echo "$source differs from the other MCP relay setting. Every sandbox uses one MCP relay; keep only sandbox.mcpRelay at the root." >&2
+      exit 1
+    fi
+    relay=$value
+    if [[ "$source" != sandbox.mcpRelay ]]; then
+      echo "WARNING: $source is deprecated. Move it to sandbox.mcpRelay at the root." >&2
+    fi
+  done
+  if [[ "$root_sandbox" != null ]]; then
+    selected=$(SANDBOX="$root_sandbox" RELAY="$relay" yq '
+      .controller.sandbox = (strenv(SANDBOX) | from_json) |
+      .controller.sandbox.mcpRelay = (strenv(RELAY) | from_json) |
+      del(.controller.sandbox | select(.mcpRelay == null) | .mcpRelay) |
+      del(.controller.mcpRelay)' - <<< "$selected")
+  else
+    echo "WARNING: $values has no root sandbox block. The legacy layout, with sandbox-wide settings in each profile, is accepted in this release only." >&2
+    if [[ "$relay" != null ]]; then
+      selected=$(RELAY="$relay" yq '.controller.mcpRelay = (strenv(RELAY) | from_json)' - <<< "$selected")
+    fi
+    # Drift: a sandbox-wide setting that differs between backends, as when one backend lacked the relay.
+    # Only what a profile can't override in the shared layout counts.
+    warnings=()
+    ids=$(yq -r '.controllers | keys | .[]' -- "$values")
+    for key in repository worktree sharedHome container podSpec; do
+      detail=
+      distinct=
+      for id in $ids; do
+        value=$(ID=$id KEY=$key yq -o=json -I=0 '
+          (.controllers[strenv(ID)].profile // {}) | eval("." + strenv(KEY)) // null |
+          (select(strenv(KEY) == "container" and tag == "!!map") |= del(.resources)) |
+          (select(strenv(KEY) == "podSpec" and tag == "!!map") |= del(.nodeSelector, .tolerations, .affinity,
+            .topologySpreadConstraints, .priorityClassName, .runtimeClassName, .imagePullSecrets,
+            .securityContext.supplementalGroups)) |
+          del(.. | select(tag == "!!map" and length == 0)) | sort_keys(..) |
+          (select(tag == "!!map" and length == 0) |= null)' -- "$values")
+        detail+="$id=$value; "
+        distinct+="$value"$'\n'
+      done
+      if (( $(printf '%s' "$distinct" | sort -u | wc -l) > 1 )); then
+        warnings+=("Backends differ in the sandbox-wide setting profile.$key (${detail%; }). Move it to the root sandbox block so every backend shares one value.")
+      fi
+    done
+    for warning in ${warnings[@]+"${warnings[@]}"}; do
+      echo "WARNING: $warning" >&2
+      selected=$(WARNING="$warning" yq '.installation.warnings += [strenv(WARNING)]' - <<< "$selected")
+    done
+  fi
+fi
 if (( $# == 0 )); then
   printf '%s\n' "$selected"
   exit

@@ -19,6 +19,11 @@ spec:
       expression: "'paseo-docker-sandbox-controller'"
     - name: sharedHomeClaim
       expression: "'paseo-home'"
+    - name: mcpRelayCA
+      # Every sandbox pod carries the MCP relay sidecar; set the CA Secret and upstream of your relay.
+      expression: "'paseo-mcp-ca'"
+    - name: mcpRelayUpstream
+      expression: "'https://mcp.internal.example/mcp/agents'"
     - name: sessionClaim
       # The backend's required session PVC. Only its data/ directory is ever mounted.
       expression: "'paseo-workspace-sessions'"
@@ -126,9 +131,13 @@ spec:
           variables.pod.restartPolicy == 'Never' &&
           variables.workspaceMount &&
           (variables.repositoryPath == '' || variables.repositoryMount) &&
-          size(variables.pod.volumes) == (variables.repositoryPath == '' ? 4 : 5) +
+          size(variables.pod.volumes) == (variables.repositoryPath == '' ? 5 : 6) +
             (size(variables.sharedHomeMounts) == 0 ? 0 : 1) &&
           variables.pod.volumes.all(v,
+            (v.name == 'mcp-relay' && has(v.secret) && v.secret.secretName == variables.mcpRelayCA &&
+              has(v.secret.items) && size(v.secret.items) == 1 &&
+              v.secret.items[0].key == 'ca.crt' && v.secret.items[0].path == 'ca.crt' &&
+              (!has(v.secret.optional) || !v.secret.optional)) ||
             (v.name == 'worktree' && has(v.persistentVolumeClaim) && v.persistentVolumeClaim.claimName == 'docker-worktrees') ||
             (v.name == 'repository' && variables.repositoryMount && has(v.persistentVolumeClaim) && v.persistentVolumeClaim.claimName == 'docker-repositories') ||
             (v.name == 'shared-home' && size(variables.sharedHomeMounts) > 0 &&
@@ -139,11 +148,39 @@ spec:
             (v.name == 'docker-socket' && has(v.emptyDir) && (!has(v.emptyDir.medium) || v.emptyDir.medium == '')) ||
             (v.name == 'docker-state' && has(v.emptyDir) && (!has(v.emptyDir.medium) || v.emptyDir.medium == '') &&
               has(v.emptyDir.sizeLimit) && quantity(v.emptyDir.sizeLimit).compareTo(quantity('10Gi')) == 0)) &&
-          size(variables.pod.containers) == 2 &&
+          size(variables.pod.containers) == 3 &&
           variables.pod.containers.all(c,
+            (c.name == 'mcp-relay' &&
+              c.image == 'registry.example.invalid/paseo-controller@sha256:1111111111111111111111111111111111111111111111111111111111111111' &&
+              has(c.command) && c.command == ['/usr/local/bin/node', '/controller/mcp-relay.mjs'] &&
+              !has(c.args) && !has(c.envFrom) && !has(c.lifecycle) && !has(c.workingDir) &&
+              !has(c.ports) && !has(c.startupProbe) && !has(c.livenessProbe) &&
+              (!has(c.stdin) || !c.stdin) && (!has(c.stdinOnce) || !c.stdinOnce) && (!has(c.tty) || !c.tty) &&
+              has(c.env) && size(c.env) == 1 && c.env[0].name == 'MCP_RELAY_UPSTREAM' &&
+              has(c.env[0].value) && c.env[0].value == variables.mcpRelayUpstream && !has(c.env[0].valueFrom) &&
+              has(c.securityContext) && has(c.securityContext.runAsNonRoot) && c.securityContext.runAsNonRoot &&
+              has(c.securityContext.runAsUser) && c.securityContext.runAsUser == 1000 &&
+              has(c.securityContext.readOnlyRootFilesystem) && c.securityContext.readOnlyRootFilesystem &&
+              has(c.securityContext.privileged) && !c.securityContext.privileged &&
+              has(c.securityContext.allowPrivilegeEscalation) && !c.securityContext.allowPrivilegeEscalation &&
+              has(c.securityContext.capabilities) && c.securityContext.capabilities.drop == ['ALL'] &&
+              (!has(c.securityContext.capabilities.add) || size(c.securityContext.capabilities.add) == 0) &&
+              has(c.securityContext.seccompProfile) && c.securityContext.seccompProfile.type == 'RuntimeDefault' &&
+              !has(c.securityContext.seLinuxOptions) && !has(c.securityContext.appArmorProfile) &&
+              !has(c.securityContext.windowsOptions) && !has(c.securityContext.runAsGroup) &&
+              (!has(c.securityContext.procMount) || c.securityContext.procMount == 'Default') &&
+              !has(c.restartPolicy) && !has(c.resizePolicy) &&
+              has(c.volumeMounts) && size(c.volumeMounts) == 1 &&
+              c.volumeMounts.all(m, m.name == 'mcp-relay' && m.mountPath == '/mcp-trust' && has(m.readOnly) && m.readOnly &&
+                !has(m.subPath) && !has(m.subPathExpr) && !has(m.recursiveReadOnly) &&
+                (!has(m.mountPropagation) || m.mountPropagation == 'None')) &&
+              has(c.readinessProbe) && has(c.readinessProbe.exec) &&
+              c.readinessProbe.exec.command == ['/usr/local/bin/node', '/controller/mcp-relay.mjs', '--probe'] &&
+              c.readinessProbe.periodSeconds == 5 && c.readinessProbe.timeoutSeconds == 4) ||
+            (c.name != 'mcp-relay' &&
             has(c.volumeMounts) &&
             c.volumeMounts.all(m, (!has(m.mountPropagation) || m.mountPropagation == 'None') &&
-              !has(m.subPathExpr)) &&
+              !has(m.subPathExpr) && !has(m.recursiveReadOnly)) &&
             c.volumeMounts.exists(m, m.name == 'worktree' && m.mountPath == variables.workspacePath &&
               has(m.subPath) && m.subPath == variables.workspacePath.substring(size('/shared/'))) &&
             c.volumeMounts.exists(m, m.name == 'docker-socket' && m.mountPath == '/run/paseo-docker' && !has(m.subPath)) &&
@@ -187,7 +224,7 @@ spec:
               c.args == ['dockerd', '--host=unix:///run/paseo-docker/docker.sock', '--group=0'] &&
               size(c.volumeMounts) == 4 &&
               c.volumeMounts.exists(m, m.name == 'docker-state' && m.mountPath == '/var/lib/docker' && has(m.subPath) && m.subPath == 'docker') &&
-              c.volumeMounts.exists(m, m.name == 'docker-state' && m.mountPath == '/var/lib/containerd' && has(m.subPath) && m.subPath == 'containerd'))))
+              c.volumeMounts.exists(m, m.name == 'docker-state' && m.mountPath == '/var/lib/containerd' && has(m.subPath) && m.subPath == 'containerd')))))
         ) ||
         (
           request.userInfo.username == 'system:serviceaccount:kube-system:job-controller' &&
