@@ -101,8 +101,9 @@ export function sandboxGitConfig(scopes) {
     ...scopes.flatMap((scope) => {
       const [host, ...owner] = scope.split("/");
       const path = owner.length ? `${owner.join("/")}/` : "";
-      return [`[url "git@${host}:${path}"]`, `\tinsteadOf = https://${host}/${path}`, `\tinsteadOf = ssh://git@${host}/${path}`,
-        `\tinsteadOf = git@${host}:${path}`];
+      const forms = [`https://${host}/${path}`, `ssh://git@${host}/${path}`, `git@${host}:${path}`];
+      // Push URLs are rewritten by pushInsteadOf first, so an image rule there would send pushes to https.
+      return [`[url "git@${host}:${path}"]`, ...forms.map((form) => `\tinsteadOf = ${form}`), ...forms.map((form) => `\tpushInsteadOf = ${form}`)];
     }),
     "[include]",
     "\tpath = /etc/gitconfig",

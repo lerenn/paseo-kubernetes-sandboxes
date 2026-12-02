@@ -156,7 +156,7 @@ Each file is mounted read-only, by itself, at `~/.ssh/<name>` in the main contai
 - then includes the image's own `/etc/gitconfig`, whose other settings (`safe.directory`, credential helpers, other rewrites) still apply;
 - runs ssh with `StrictHostKeyChecking=yes` and `BatchMode=yes`.
 
-Git rewrites a URL once, with the longest matching `insteadOf` prefix, and on a tie with the rule it read first. Because the generated rules come first and also map the SSH forms, an image rule in the other direction, such as `url."https://github.com/".insteadOf = git@github.com:`, doesn't send configured scopes back to https. Outside them it still applies. Before v0.8.15, such an image rule won for `git@` and `ssh://` URLs, so submodules with SSH URLs went to https.
+Git rewrites a URL once, with the longest matching `insteadOf` prefix, and on a tie with the rule it read first. Because the generated rules come first and also map the SSH forms, an image rule in the other direction, such as `url."https://github.com/".insteadOf = git@github.com:`, doesn't send configured scopes back to https. Outside them it still applies, and pushes are mapped the same way (`pushInsteadOf`). Matching is literal: owner names are case-sensitive, and URLs with a user name, a port, or another scheme (`https://user@github.com/…`, `ssh://git@github.com:22/…`, `git://`) aren't rewritten, so they use https or the image's own rules. Before v0.8.15, such an image rule won for `git@` and `ssh://` URLs, so submodules with SSH URLs went to https.
 
 A `core.sshCommand` or `url.*.insteadOf` in a mounted `~/.gitconfig` takes precedence over it. Every https fetch from a configured host, including public dependencies, then uses the key.
 

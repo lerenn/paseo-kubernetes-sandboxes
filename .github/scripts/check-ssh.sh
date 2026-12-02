@@ -45,6 +45,7 @@ fails_with "sandbox.ssh.path must be a relative path" --set controller.sandbox.s
 fails_with "sandbox.ssh.hosts must list 1 to 16 hosts or host/owner prefixes" --set-json 'controller.sandbox.ssh.hosts=[]'
 fails_with "is not a host or host/owner prefix" --set-json 'controller.sandbox.ssh.hosts=["git@github.com"]'
 fails_with "is not a host or host/owner prefix" --set-json 'controller.sandbox.ssh.hosts=["github.com/../x"]'
+fails_with "is not a host or host/owner prefix" --set-json "controller.sandbox.ssh.hosts=[\"$(printf 'a%.0s' {1..63}).$(printf 'b%.0s' {1..63}).$(printf 'c%.0s' {1..63}).$(printf 'd%.0s' {1..63})\"]"
 fails_with "sandbox.ssh.enabled must be true or false" --set-string controller.sandbox.ssh.enabled=yes
 fails_with "sandbox.ssh.keys is not a setting" --set controller.sandbox.ssh.keys=x
 fails_with "Profile standard sets ssh, which is sandbox-wide" --set controller.profile.ssh.enabled=false

@@ -266,7 +266,7 @@ whose claim holds the daemon's home; otherwise NOTES and the installation helper
   {{- fail "sandbox.ssh.hosts must list 1 to 16 hosts or host/owner prefixes." -}}
 {{- end -}}
 {{- range $hosts -}}
-  {{- if not (and (kindIs "string" .) (le (len .) 300) (regexMatch `^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*(/[A-Za-z0-9_][A-Za-z0-9._-]{0,99})*$` .)) -}}
+  {{- if not (and (kindIs "string" .) (le (len .) 300) (le (len (first (splitList "/" .))) 253) (regexMatch `^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*(/[A-Za-z0-9_][A-Za-z0-9._-]{0,99})*$` .)) -}}
     {{- fail (printf "sandbox.ssh.hosts: %v is not a host or host/owner prefix." .) -}}
   {{- end -}}
 {{- end -}}
@@ -288,6 +288,9 @@ whose claim holds the daemon's home; otherwise NOTES and the installation helper
 	insteadOf = https://{{ $host }}/{{ $path }}
 	insteadOf = ssh://git@{{ $host }}/{{ $path }}
 	insteadOf = git@{{ $host }}:{{ $path }}
+	pushInsteadOf = https://{{ $host }}/{{ $path }}
+	pushInsteadOf = ssh://git@{{ $host }}/{{ $path }}
+	pushInsteadOf = git@{{ $host }}:{{ $path }}
 {{ end -}}
 [include]
 	path = /etc/gitconfig
