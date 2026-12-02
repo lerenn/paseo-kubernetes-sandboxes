@@ -20,7 +20,8 @@ const runGit: RunGit = (repo, args, timeoutMs, allowProtocols) =>
   runSafeGit(repo, args, { timeoutMs, maxBuffer: 4 * 1024 * 1024, allowProtocols });
 
 // A remote URL that names a path on the daemon rather than a network location.
-const localUrl = (url: string) => url.startsWith("/") || url.startsWith("file://") || /^\.{1,2}\//.test(url);
+// Anything that is neither `scheme://…` nor scp-like `host:path`.
+const localUrl = (url: string) => url.startsWith("file://") || (!/^[a-z][a-z0-9+.-]*:\/\//i.test(url) && !/^[^/]+:/.test(url));
 
 export function createBaseFetcher(options: {
   intervalMs?: number;

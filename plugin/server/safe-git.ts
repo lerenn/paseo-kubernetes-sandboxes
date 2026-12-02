@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
 // Git run by the daemon in repositories a sandbox can write.
@@ -27,6 +27,8 @@ const executing = [
   /^credential\..*helper$/,
   /^remote\..+\.(uploadpack|receivepack|vcs|proxy)$/,
   /^(sequence\.editor|diff\.external|gpg\..*program|gpg\.ssh\.defaultkeycommand|uploadpack\.packobjectshook)$/,
+  // LFS endpoints: an LFS smudge must not contact (or read files from) a location the repository chooses.
+  /^lfs\.(url|pushurl|.+\.access|.+\.url)$/, /^remote\..+\.(lfsurl|lfspushurl)$/,
 ];
 // Programs a repository's own tooling installs locally; trusted on first use.
 const toolPrograms = [
@@ -79,6 +81,8 @@ function baseEnv(): NodeJS.ProcessEnv {
     GCM_INTERACTIVE: "never", GIT_PROTOCOL_FROM_USER: "0", GIT_OPTIONAL_LOCKS: "0",
     // Wins over every core.gitProxy value, which is multi-valued (first match wins).
     GIT_PROXY_COMMAND: "",
+    // No on-demand fetch from a partial-clone promisor remote the repository names.
+    GIT_NO_LAZY_FETCH: "1",
   };
   delete env.GIT_SSL_NO_VERIFY;
   return env;
@@ -91,7 +95,10 @@ const fixed = [
   "-c", "protocol.git.allow=never", "-c", "protocol.ext.allow=never", "-c", "protocol.fd.allow=never",
   "-c", "fetch.recurseSubmodules=false", "-c", "submodule.recurse=false", "-c", "safe.bareRepository=explicit",
   "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-c", "http.sslVerify=true",
+  "-c", "fetch.bundleURI=", "-c", "transfer.bundleURI=false",
 ];
+
+const systemCaPath = ["/etc/ssl/certs", "/etc/pki/tls/certs"].find((path) => existsSync(path));
 
 // Programs recorded the first time the plugin saw a repository, by common Git directory.
 let trustFile: string | undefined;
@@ -118,7 +125,7 @@ async function trustedPrograms(commonDir: string, local: Entry[]) {
 }
 
 // Command-line overrides for this repository, from one read of its effective configuration.
-async function overrides(cwd: string, location: string[], allowProtocols: readonly string[]) {
+async function overrides(cwd: string, location: string[], allowProtocols: readonly string[], expectedCommonDir?: string) {
   const listing = await run(cwd, [...fixed, ...location, "config", "--list", "--show-scope", "--includes", "-z"], { timeoutMs: 10_000 });
   // With -z, each entry is "<scope>\0<key>\n<value>\0" (no newline and value for a bare boolean).
   const tokens = listing.split("\0");
@@ -131,8 +138,16 @@ async function overrides(cwd: string, location: string[], allowProtocols: readon
   }
   const local = entries.filter(({ scope }) => scope === "local" || scope === "worktree");
   const trusted = entries.filter(({ scope }) => scope === "global" || scope === "system");
-  const commonDir = await run(cwd, [...fixed, ...location, "rev-parse", "--path-format=absolute", "--git-common-dir"], { timeoutMs: 10_000 }).catch(() => cwd);
-  const known = await trustedPrograms(commonDir, local);
+  // Programs are trusted only for a repository the caller identified itself: Git's own answer comes
+  // from metadata files (commondir, .git) a sandbox can rewrite to point at a repository it planted.
+  let known: Record<string, string[]> = {};
+  if (expectedCommonDir) {
+    const commonDir = await run(cwd, [...fixed, ...location, "rev-parse", "--path-format=absolute", "--git-common-dir"], { timeoutMs: 10_000 });
+    if (await realpath(commonDir).catch(() => commonDir) !== expectedCommonDir) {
+      throw new Error(`The Git metadata of ${cwd} points at another repository; not running Git there.`);
+    }
+    known = await trustedPrograms(expectedCommonDir, local);
+  }
   const out: string[] = [];
   const pinned = new Set<string>();
   for (const { key, lower, value } of local) {
@@ -174,7 +189,7 @@ async function overrides(cwd: string, location: string[], allowProtocols: readon
   for (const name of allowProtocols) out.push("-c", `protocol.${name}.allow=always`);
   // TLS trust from the daemon's own configuration, else the system bundle; environment beats any file.
   const caInfo = trusted.filter(({ lower }) => lower === "http.sslcainfo").at(-1)?.value ?? systemBundle;
-  const caPath = trusted.filter(({ lower }) => lower === "http.sslcapath").at(-1)?.value;
+  const caPath = trusted.filter(({ lower }) => lower === "http.sslcapath").at(-1)?.value ?? systemCaPath;
   const env: NodeJS.ProcessEnv = {
     ...(caInfo && { GIT_SSL_CAINFO: caInfo }), ...(caPath && { GIT_SSL_CAPATH: caPath }),
   };
@@ -186,7 +201,17 @@ async function overrides(cwd: string, location: string[], allowProtocols: readon
 export type SafeGitOptions = Options & {
   // Transports allowed beyond https and ssh (file:// only where the caller fixed the URL itself).
   allowProtocols?: readonly string[];
+  // The repository's common Git directory as the daemon knows it. Required to trust the
+  // repository's own filter, diff, merge and LFS programs; the call fails if Git resolves another.
+  commonDir?: string;
 };
+
+// Paths whose common Git directory the daemon established itself (a project's checkout and the
+// reservations prepared from it), so calls there are verified and may trust its tool programs.
+const known = new Map<string, string>();
+export function knowRepository(path: string, commonDir: string) {
+  known.set(path, commonDir);
+}
 
 export async function runSafeGit(cwd: string, args: string[], options: SafeGitOptions = {}) {
   // Leading --git-dir/--work-tree options select the repository; the configuration read uses them too.
@@ -194,7 +219,7 @@ export async function runSafeGit(cwd: string, args: string[], options: SafeGitOp
   while (["--git-dir", "--work-tree"].includes(args[split] ?? "")) split += 2;
   const location = args.slice(0, split);
   const allowProtocols = options.allowProtocols ?? [];
-  const { args: pins, env } = await overrides(cwd, location, allowProtocols);
+  const { args: pins, env } = await overrides(cwd, location, allowProtocols, options.commonDir ?? known.get(cwd));
   return run(cwd, [...fixed, ...pins, ...location, ...args.slice(split)], { ...options, env: { ...env, ...options.env } });
 }
 

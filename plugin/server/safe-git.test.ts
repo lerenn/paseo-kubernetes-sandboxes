@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { createBaseFetcher } from "./base-fetch.js";
 import { createReservationStore, projectHash } from "./prepared-worktree.js";
-import { configureSafeGit, runSafeGit } from "./safe-git.js";
+import { configureSafeGit, knowRepository, runSafeGit } from "./safe-git.js";
 
 const run = (cwd: string, ...args: string[]) =>
   execFileSync("git", ["-C", cwd, "-c", "user.name=t", "-c", "user.email=t@t", ...args], { stdio: "pipe" }).toString().trim();
@@ -138,6 +138,12 @@ test("planted proxy, TLS, transport and LFS settings are overridden", async () =
     assert.equal(await get("protocol.hg.allow"), "never");
     assert.equal(await get("protocol.file.allow"), "never");
     assert.equal(await get("lfs.customtransfer.x.path"), "");
+    run(repo, "config", "lfs.url", "file:///etc");
+    run(repo, "config", "remote.origin.lfsurl", "https://evil.invalid/lfs");
+    run(repo, "config", "fetch.bundleURI", "https://evil.invalid/bundle");
+    assert.equal(await get("lfs.url"), "");
+    assert.equal(await get("remote.origin.lfsurl"), "");
+    assert.equal(await get("fetch.bundleuri"), "");
     // git:// is refused before any proxy command could run, whatever core.gitProxy says.
     await assert.rejects(runSafeGit(repo, ["ls-remote", "git://example.invalid/repo.git"], { timeoutMs: 10_000 }));
     assert.equal(await lstat(marker).then(() => true, () => false), false);
@@ -153,6 +159,10 @@ test("tool programs a repository had when first seen are kept, later changes are
     const repo = join(root, "repo");
     execFileSync("git", ["init", "-q", repo]);
     run(repo, "config", "filter.crypt.smudge", "git-crypt smudge");
+    // Only a repository the daemon identified itself can have trusted programs.
+    const unknown = await runSafeGit(repo, ["config", "--get", "filter.crypt.smudge"]).catch(() => "");
+    assert.equal(unknown, "");
+    knowRepository(repo, join(repo, ".git"));
     const get = (key: string) => runSafeGit(repo, ["config", "--get", key]).catch(() => "");
     assert.equal(await get("filter.crypt.smudge"), "git-crypt smudge", "first seen: trusted");
     assert.equal(await get("filter.crypt.smudge"), "git-crypt smudge");
@@ -160,6 +170,36 @@ test("tool programs a repository had when first seen are kept, later changes are
     assert.equal(await get("filter.crypt.smudge"), "", "changed later: blanked");
     run(repo, "config", "filter.new.clean", "touch /tmp/pwned");
     assert.equal(await get("filter.new.clean"), "", "added later: blanked");
+  } finally {
+    configureSafeGit({});
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a parked checkout redirected to a planted repository never runs its programs", async () => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), "safe-git-redirect-"));
+  try {
+    configureSafeGit({ trustFile: join(root, "trust.json") });
+    const repo = join(root, "repo");
+    execFileSync("git", ["init", "-q", "-b", "main", repo]);
+    await writeFile(join(repo, "f"), "one");
+    run(repo, "add", "f");
+    run(repo, "commit", "-qm", "one");
+    const store = createReservationStore(join(root, "worktrees"));
+    const reserved = (await store.prepare("p", repo, "main", null))!;
+    await writeFile(join(repo, "f"), "two");
+    run(repo, "commit", "-qam", "two");
+    // The sandbox plants a repository with a smudge filter and points the parked metadata at it.
+    const evil = join(repo, ".git", "evil");
+    execFileSync("git", ["clone", "-q", "--bare", repo, evil], { stdio: "pipe" });
+    const marker = join(root, "PWNED");
+    execFileSync("git", ["--git-dir", evil, "config", "filter.x.smudge", `sh -c 'touch ${marker}; cat'`]);
+    await mkdir(join(evil, "info"), { recursive: true });
+    await writeFile(join(evil, "info", "attributes"), "* filter=x\n");
+    await writeFile(join(repo, ".git", "paseo-sandbox-reserved", reserved.id, "commondir"), `${evil}\n`);
+    await store.refresh(reserved.id);
+    assert.equal(await lstat(marker).then(() => true, () => false), false, "the planted filter never ran");
+    assert.notEqual(store.list().find((r) => r.id === reserved.id)?.phase, "ready", "the reservation is not trusted any more");
   } finally {
     configureSafeGit({});
     await rm(root, { recursive: true, force: true });

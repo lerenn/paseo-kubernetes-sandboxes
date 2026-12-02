@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { lstat, mkdir, readFile, readdir, realpath, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import type { PluginWorktreeCreateInput } from "@getpaseo/plugin/server";
-import { runSafeGit } from "./safe-git.js";
+import { knowRepository, runSafeGit } from "./safe-git.js";
 
 // Prepared checkouts for New workspace.
 //
@@ -388,6 +388,10 @@ export function createReservationStore(worktreesBase: string) {
           const r = JSON.parse(await readFile(join(recordsDirectory, name), "utf8")) as Reservation;
           if (r.id !== name.slice(0, -5) || r.path !== join(worktreesBase, projectHash(dirname(r.commonDir)), r.id)) continue;
           reservations.set(r.id, r);
+          if (r.commonDir === join(r.repo, ".git")) {
+            knowRepository(r.repo, r.commonDir);
+            knowRepository(r.path, r.commonDir);
+          }
           if (r.phase === "preparing") await retire(r);
           // A refresh interrupted by a crash: keep the checkout if it is on either commit, untouched.
           if (r.phase === "refreshing") {
@@ -423,7 +427,9 @@ export function createReservationStore(worktreesBase: string) {
     async prepare(projectId: string, repo: string, ref: string, pool: PoolKey | null) {
       if (await realpath(repo) !== repo || await git(repo, "rev-parse", "--show-toplevel") !== repo) return;
       const commonDir = await realpath(await git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"));
-      if (basename(commonDir) !== ".git") return;
+      // Only a plain checkout whose .git directory is its own common directory.
+      if (commonDir !== join(repo, ".git")) return;
+      knowRepository(repo, commonDir);
       await sweepOrphans(commonDir, repo);
       const qualified = await qualifyBaseRef(repo, ref);
       if (!qualified) return;
@@ -437,6 +443,7 @@ export function createReservationStore(worktreesBase: string) {
         path: join(projectDirectory, reservationId), phase: "preparing", created: Date.now(),
       };
       reservations.set(r.id, r);
+      knowRepository(r.path, commonDir);
       try {
         await save(r);
         await git(repo, "worktree", "add", "--detach", "--quiet", r.path, commit);
