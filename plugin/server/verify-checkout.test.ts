@@ -76,7 +76,7 @@ test("a tampered tree, a planted commit-graph, a changed, extra or missing file,
   }
 });
 
-test("the base must be a commit origin publishes", async () => {
+test("the base must be a commit origin publishes", async (t) => {
   const { dir, main, wt, commit, git } = fixture();
   try {
     const origin = join(dir, "origin.git");
@@ -91,8 +91,23 @@ test("the base must be a commit origin publishes", async () => {
     git(wt, "commit", "-qam", "unpublished");
     await assert.rejects(pinToOrigin({ sourceCheckout: main, commit: git(wt, "rev-parse", "HEAD"), allowProtocols: ["file"] }),
       /could not be fetched from origin/);
-    // Local paths aren't allowed outside tests.
-    await assert.rejects(pinToOrigin({ sourceCheckout: main, commit }), /could not be fetched from origin/);
+    const globalConfig = join(dir, "global.gitconfig");
+    writeFileSync(globalConfig, `[protocol "file"]\n    allow = always\n[url "${origin}"]\n    insteadOf = https://example.invalid/origin.git\n`);
+    const savedGlobal = process.env.GIT_CONFIG_GLOBAL;
+    const savedAllow = process.env.GIT_ALLOW_PROTOCOL;
+    t.after(() => {
+      if (savedGlobal === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+      else process.env.GIT_CONFIG_GLOBAL = savedGlobal;
+      if (savedAllow === undefined) delete process.env.GIT_ALLOW_PROTOCOL;
+      else process.env.GIT_ALLOW_PROTOCOL = savedAllow;
+    });
+    process.env.GIT_CONFIG_GLOBAL = globalConfig;
+    process.env.GIT_ALLOW_PROTOCOL = "file";
+    const fileDenied = /transport 'file' not allowed/;
+    await assert.rejects(pinToOrigin({ sourceCheckout: main, commit }), fileDenied);
+    git(main, "remote", "set-url", "origin", "https://example.invalid/origin.git");
+    await assert.rejects(pinToOrigin({ sourceCheckout: main, commit }), fileDenied);
+    await pinToOrigin({ sourceCheckout: main, commit, allowProtocols: ["file"] });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

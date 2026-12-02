@@ -303,7 +303,12 @@ export async function runSafeGit(cwd: string, args: string[], options: SafeGitOp
   const location = args.slice(0, split);
   const allowProtocols = options.allowProtocols ?? [];
   const { args: pins, env } = await overrides(cwd, location, allowProtocols, options.commonDir ?? known.get(cwd));
-  return run(cwd, [...fixed, ...pins, ...location, ...args.slice(split)], { ...options, env: { ...env, ...options.env } });
+  // Git checks this list after URL rewrites and ahead of per-protocol settings at every config scope.
+  const transports = ["https", "ssh", ...allowProtocols].join(":");
+  return run(cwd, [...fixed, ...pins, ...location, ...args.slice(split)], {
+    ...options,
+    env: { ...env, ...options.env, GIT_ALLOW_PROTOCOL: transports },
+  });
 }
 
 // The repository's local configuration, read the same hardened way (used to refuse unsafe fetches).
