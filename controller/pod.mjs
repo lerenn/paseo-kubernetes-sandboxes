@@ -2,7 +2,7 @@ import { sessionFinalizer, sessionMappings, sessionSlotSubPath, sessionMount, se
 import { readFileSync } from "node:fs";
 import { mountMappings } from "./profile-mounts.mjs";
 import { relayShape } from "./mcp-relay.mjs";
-import { podProfileRevision, sharedHomeVolume, volumeSubPath } from "./policy.mjs";
+import { pathsOverlap, podProfileRevision, sharedHomeVolume, volumeSubPath } from "./policy.mjs";
 
 const dockerShape = JSON.parse(readFileSync(new URL(
   "../charts/paseo-sandboxes/files/docker-sidecar.json", import.meta.url), "utf8"));
@@ -105,12 +105,25 @@ export function buildPod(name, principal, profileName, profile, { root, gitDir }
     // The source checkout ($PASEO_SOURCE_CHECKOUT_PATH, the directory holding .git): setup and
     // teardown scripts run from it. Read-only, from the same volume, mounted before the
     // read-write .git it contains.
+    // Skipped when it would expose more than one checkout: the whole repository volume, or a
+    // tree that also holds worktrees, the shared home or other mapped storage.
     const gitMount = volumeMounts.pop();
+    const sourcePath = gitDir.slice(0, -"/.git".length);
     const sourceSubPath = gitMount.subPath.slice(0, -"/.git".length);
-    volumeMounts.push({
-      name: "repository", mountPath: gitDir.slice(0, -"/.git".length),
-      ...(gitMount.subPath.endsWith("/.git") && sourceSubPath && { subPath: sourceSubPath }), readOnly: true,
-    }, gitMount);
+    const claim = profile.repository.claimName;
+    const sharesStorage = ({ claimName, subPath, basePath, mountPath }) =>
+      (basePath ?? mountPath) && pathsOverlap(sourcePath, basePath ?? mountPath) ||
+      (claimName === claim && (!subPath || pathsOverlap(sourceSubPath, subPath)));
+    const others = [
+      profile.worktree,
+      ...(profile.sharedHome?.mounts ?? []).map((entry) => ({ ...entry, claimName: profile.sharedHome.claimName })),
+      ...optionalMounts,
+    ];
+    if (gitMount.subPath.endsWith("/.git") && sourceSubPath && !pathsOverlap(sourcePath, root) &&
+        !others.some(sharesStorage)) {
+      volumeMounts.push({ name: "repository", mountPath: sourcePath, subPath: sourceSubPath, readOnly: true });
+    }
+    volumeMounts.push(gitMount);
   }
   if (profile.sharedHome) {
     const { claimName, mounts } = profile.sharedHome;
@@ -185,7 +198,7 @@ export function requiredProfileMounts(profile) {
   if (profile.repository) {
     const { claimName, subPath, basePath } = profile.repository;
     rows.push({
-      label: "Source checkout", source: pvcSource(claimName, subPath), destination: basePath,
+      label: "Source checkout", source: pvcSource(claimName, subPath ? `${subPath}/…` : "…"), destination: `${basePath}/…`,
       access: "ro", container: "main", mapping: true,
     });
   }

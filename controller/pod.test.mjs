@@ -83,3 +83,28 @@ test("linked worktrees also mount their source checkout read-only, below the wri
     assert.equal(pod.spec.volumes.filter(({ name }) => name === "repository").length, 1);
   }
 });
+
+test("the source checkout is not mounted when it would expose a whole volume or other checkouts", () => {
+  const sourceMounts = (profile, root, gitDir) => buildPod("sbx-a", "p", "standard", { image: "i", ...profile },
+    { root, gitDir }, { name: "o", uid: "u" }).spec.containers[0].volumeMounts
+    .filter(({ name, readOnly }) => name === "repository" && readOnly);
+  // .git directly at the repository base with no volume subPath: the whole PVC.
+  assert.deepEqual(sourceMounts({
+    worktree: { claimName: "wt", basePath: "/w" }, repository: { claimName: "repos", basePath: "/home/paseo/src/repo" },
+  }, "/w/a/b", "/home/paseo/src/repo/.git"), []);
+  // Worktrees kept inside the repository.
+  assert.deepEqual(sourceMounts({
+    worktree: { claimName: "repos", basePath: "/home/paseo/src/repo/.worktrees", subPath: "repo/.worktrees" },
+    repository: { claimName: "repos", basePath: "/home/paseo/src", subPath: "" },
+  }, "/home/paseo/src/repo/.worktrees/w", "/home/paseo/src/repo/.git"), []);
+  // The same claim backs both, with the worktree tree below the source checkout on the PVC.
+  assert.deepEqual(sourceMounts({
+    worktree: { claimName: "data", basePath: "/w", subPath: "src/repo/trees" },
+    repository: { claimName: "data", basePath: "/home/paseo/src", subPath: "src" },
+  }, "/w/a", "/home/paseo/src/repo/.git"), []);
+  // Separate storage: mounted.
+  assert.equal(sourceMounts({
+    worktree: { claimName: "data", basePath: "/w", subPath: "worktrees" },
+    repository: { claimName: "data", basePath: "/home/paseo/src", subPath: "src" },
+  }, "/w/a", "/home/paseo/src/repo/.git").length, 1);
+});

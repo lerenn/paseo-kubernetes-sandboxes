@@ -48,6 +48,10 @@ export function strandedClaims(pods) {
   });
 }
 
+// Bumped when buildPod's output changes for the same profile, so unclaimed warm pods built by an
+// older controller are replaced instead of claimed. Assigned pods are never affected.
+const podShape = "source-checkout-1";
+
 export function podReady(pod) {
   return !pod.metadata.deletionTimestamp &&
     pod.status?.conditions?.some(({ type, status }) => type === "Ready" && status === "True");
@@ -116,7 +120,7 @@ export function createWarmPool({ kube, owner, selector, owns, storage, effective
     // for it, so credentials that changed after the last publish never reach a claimed pod.
     const base = credentialRevision === undefined ? current.revision
       : profileRevision([podProfileRevision(current.profile), credentialRevision]);
-    return profileRevision([base, effectiveMounts(principal, profileName)]);
+    return profileRevision([base, effectiveMounts(principal, profileName), podShape]);
   }
 
   const matches = (pod, { root, gitDir }) =>
