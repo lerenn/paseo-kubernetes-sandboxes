@@ -92,40 +92,70 @@ spec:
           c.volumeMounts.all(m, m.name != 'sandbox-git' && !(m.name == 'shared-home' && variables.sshPath != '' && has(m.subPath) && m.subPath.startsWith(variables.sshPath + '/'))))) &&
         (!has(object.spec.initContainers) || object.spec.initContainers.all(c, !has(c.volumeMounts) ||
           c.volumeMounts.all(m, m.name != 'sandbox-git' && !(m.name == 'shared-home' && variables.sshPath != '' && has(m.subPath) && m.subPath.startsWith(variables.sshPath + '/')))))
+    # Submodule repositories (controller/pod.mjs parseSubmodules), as module:admin pairs.
+    - name: submodules
+      expression: >-
+        ('paseo.dev/git-submodules' in variables.annotations) && variables.annotations['paseo.dev/git-submodules'] != '' ?
+          variables.annotations['paseo.dev/git-submodules'].split(',') : []
+    # Main's mounts, its worktree mount and its Git directory mount, each found once, so the rules below
+    # stay linear in the number of mounts (a workspace with many submodules has hundreds).
+    - name: mainMounts
+      expression: >-
+        object.spec.containers.exists(c, c.name == 'main' && has(c.volumeMounts)) ?
+          object.spec.containers.filter(c, c.name == 'main')[0].volumeMounts : []
+    - name: emptyDirs
+      expression: "object.spec.volumes.filter(v, has(v.emptyDir)).map(v, v.name)"
+    - name: wMounts
+      expression: "variables.mainMounts.filter(m, m.mountPath == variables.workspacePath && has(m.subPath))"
+    - name: gMounts
+      expression: "variables.mainMounts.filter(m, variables.repositoryPath != '' && m.mountPath == variables.repositoryPath && has(m.subPath))"
+    - name: wSub
+      expression: "size(variables.wMounts) == 1 ? variables.wMounts[0].subPath : ''"
+    - name: wName
+      expression: "size(variables.wMounts) == 1 ? variables.wMounts[0].name : ''"
+    - name: gSub
+      expression: "size(variables.gMounts) == 1 ? variables.gMounts[0].subPath : ''"
+    - name: gName
+      expression: "size(variables.gMounts) == 1 ? variables.gMounts[0].name : ''"
+    - name: adminPath
+      expression: >-
+        variables.gitLayout == 'linked' && variables.gitAdmin.contains('/') ?
+          variables.repositoryPath + '/worktrees/' + variables.gitAdmin.split('/')[1] : ''
     - name: gitProtected
       expression: >-
-        variables.workspacePath != '' && object.spec.containers.exists(c, c.name == 'main' && has(c.volumeMounts) &&
-          c.volumeMounts.exists(w, w.mountPath == variables.workspacePath && has(w.subPath) && (
-            (variables.gitLayout == 'none' && variables.repositoryPath == '' && variables.gitAdmin == '') ||
-            (variables.gitLayout == 'standalone' && variables.repositoryPath == '' && variables.gitAdmin == '' &&
-              c.volumeMounts.exists(m, m.name == w.name && m.mountPath == variables.workspacePath + '/.git' &&
-                has(m.subPath) && m.subPath == w.subPath + '/.git' && has(m.readOnly) && m.readOnly) &&
-              variables.writableGit.all(e, c.volumeMounts.exists(m, m.name == w.name &&
-                m.mountPath == variables.workspacePath + '/.git/' + e && has(m.subPath) &&
-                m.subPath == w.subPath + '/.git/' + e && (!has(m.readOnly) || !m.readOnly))) &&
-              c.volumeMounts.exists(m, m.mountPath == variables.workspacePath + '/.git/logs' && !has(m.subPath) &&
-                object.spec.volumes.exists(v, v.name == m.name && has(v.emptyDir)))) ||
-            (variables.gitLayout == 'linked' && variables.repositoryPath != '' &&
-              variables.gitAdmin.matches('^(worktrees|paseo-sandbox-reserved)/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$') &&
-              c.volumeMounts.exists(m, m.name == w.name && m.mountPath == variables.workspacePath + '/.git' &&
-                has(m.subPath) && m.subPath == w.subPath + '/.git' && has(m.readOnly) && m.readOnly) &&
-              c.volumeMounts.exists(m, m.mountPath == variables.repositoryPath + '/worktrees' && !has(m.subPath) &&
-                object.spec.volumes.exists(v, v.name == m.name && has(v.emptyDir))) &&
-              c.volumeMounts.exists(m, m.mountPath == variables.repositoryPath + '/logs' && !has(m.subPath) &&
-                object.spec.volumes.exists(v, v.name == m.name && has(v.emptyDir))) &&
-              c.volumeMounts.exists(m, m.mountPath == variables.repositoryPath + '/worktrees/' + variables.gitAdmin.split('/')[1] + '/logs' && !has(m.subPath) &&
-                object.spec.volumes.exists(v, v.name == m.name && has(v.emptyDir))) &&
-              c.volumeMounts.exists(g, g.mountPath == variables.repositoryPath && has(g.subPath) &&
-                has(g.readOnly) && g.readOnly &&
-                variables.writableGit.all(e, c.volumeMounts.exists(m, m.name == g.name &&
-                  m.mountPath == variables.repositoryPath + '/' + e && has(m.subPath) && m.subPath == g.subPath + '/' + e)) &&
-                c.volumeMounts.exists(m, m.name == g.name &&
-                  m.mountPath == variables.repositoryPath + '/worktrees/' + variables.gitAdmin.split('/')[1] &&
-                  has(m.subPath) && m.subPath == g.subPath + '/' + variables.gitAdmin) &&
-                ['commondir', 'gitdir'].all(e, c.volumeMounts.exists(m, m.name == g.name &&
-                  m.mountPath == variables.repositoryPath + '/worktrees/' + variables.gitAdmin.split('/')[1] + '/' + e &&
-                  has(m.subPath) && m.subPath == g.subPath + '/' + variables.gitAdmin + '/' + e &&
-                  has(m.readOnly) && m.readOnly)))))))
+        variables.workspacePath != '' && size(variables.wMounts) == 1 && (
+          (variables.gitLayout == 'none' && variables.repositoryPath == '' && variables.gitAdmin == '') ||
+          (variables.gitLayout == 'standalone' && variables.repositoryPath == '' && variables.gitAdmin == '' &&
+            variables.mainMounts.exists(m, m.name == variables.wName && m.mountPath == variables.workspacePath + '/.git' &&
+              has(m.subPath) && m.subPath == variables.wSub + '/.git' && has(m.readOnly) && m.readOnly) &&
+            variables.writableGit.all(e, variables.mainMounts.exists(m, m.name == variables.wName &&
+              m.mountPath == variables.workspacePath + '/.git/' + e && has(m.subPath) &&
+              m.subPath == variables.wSub + '/.git/' + e && (!has(m.readOnly) || !m.readOnly))) &&
+            variables.mainMounts.exists(m, m.mountPath == variables.workspacePath + '/.git/logs' && !has(m.subPath) &&
+              m.name in variables.emptyDirs)) ||
+          (variables.gitLayout == 'linked' && variables.repositoryPath != '' && size(variables.gMounts) == 1 &&
+            variables.gitAdmin.matches('^(worktrees|paseo-sandbox-reserved)/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$') &&
+            has(variables.gMounts[0].readOnly) && variables.gMounts[0].readOnly &&
+            variables.mainMounts.exists(m, m.name == variables.wName && m.mountPath == variables.workspacePath + '/.git' &&
+              has(m.subPath) && m.subPath == variables.wSub + '/.git' && has(m.readOnly) && m.readOnly) &&
+            [variables.repositoryPath + '/worktrees', variables.repositoryPath + '/logs', variables.adminPath + '/logs'].all(path,
+              variables.mainMounts.exists(m, m.mountPath == path && !has(m.subPath) && m.name in variables.emptyDirs)) &&
+            variables.writableGit.all(e, variables.mainMounts.exists(m, m.name == variables.gName &&
+              m.mountPath == variables.repositoryPath + '/' + e && has(m.subPath) && m.subPath == variables.gSub + '/' + e)) &&
+            variables.mainMounts.exists(m, m.name == variables.gName && m.mountPath == variables.adminPath &&
+              has(m.subPath) && m.subPath == variables.gSub + '/' + variables.gitAdmin) &&
+            ['commondir', 'gitdir'].all(e, variables.mainMounts.exists(m, m.name == variables.gName &&
+              m.mountPath == variables.adminPath + '/' + e &&
+              has(m.subPath) && m.subPath == variables.gSub + '/' + variables.gitAdmin + '/' + e &&
+              has(m.readOnly) && m.readOnly)) &&
+          size(variables.submodules) <= 128 &&
+          size(variables.mainMounts.filter(m, m.mountPath.startsWith((variables.repositoryPath + '/modules/')))) == 7 * size(variables.submodules) &&
+          ['/objects', '/refs', '/commondir', '/gitdir'].all(e, size(variables.mainMounts.filter(m, m.mountPath.startsWith((variables.repositoryPath + '/modules/')) &&
+            m.mountPath.endsWith(e))) == size(variables.submodules)) &&
+          variables.mainMounts.all(m, !m.mountPath.startsWith((variables.repositoryPath + '/modules/')) || (m.mountPath.substring(size((variables.repositoryPath + '/modules/'))).matches('^[A-Za-z0-9_][A-Za-z0-9._/-]*/(objects|refs|logs|worktrees/[A-Za-z0-9][A-Za-z0-9._-]{0,127}(/(commondir|gitdir|logs))?)$') &&
+            (m.mountPath.endsWith('/logs') ? (m.name == 'git-submodule-logs' && m.name in variables.emptyDirs) :
+              (m.name == variables.gName && has(m.subPath) && m.subPath == (variables.gSub + '/modules/') + m.mountPath.substring(size((variables.repositoryPath + '/modules/'))) &&
+                (has(m.readOnly) && m.readOnly) == (m.mountPath.endsWith('/commondir') || m.mountPath.endsWith('/gitdir'))))))))
     - name: sandbox
       expression: >-
         request.userInfo.username == {{ printf "system:serviceaccount:%s:%s" .Release.Namespace $controller | toJson }} &&

@@ -132,6 +132,11 @@ spec:
     # Every Git mount of main, exactly as controller/pod.mjs builds it: [volume, mountPath, subPath, ro|rw].
     # The Git directory is read-only; objects, refs, logs and the workspace's own admin directory are
     # writable; other worktrees' admin directories are hidden behind a pod-local empty directory.
+    # Submodule repositories (controller/pod.mjs parseSubmodules), as module:admin pairs.
+    - name: submodules
+      expression: >-
+        ('paseo.dev/git-submodules' in object.metadata.annotations) && object.metadata.annotations['paseo.dev/git-submodules'] != '' ?
+          object.metadata.annotations['paseo.dev/git-submodules'].split(',') : []
     - name: gitMounts
       expression: >-
         variables.gitLayout == 'linked' ?
@@ -281,9 +286,10 @@ spec:
           variables.gitLayoutValid &&
           size(variables.pod.volumes) == (variables.repositoryPath == '' ? (variables.gitLayout == 'standalone' ? 4 : 3) : 7) +
             (size(variables.sharedHomeMounts) == 0 ? 0 : 1) + 1 + 1 +
-            (variables.pod.volumes.exists(v, v.name == 'sandbox-git') ? 1 : 0) &&
+            (variables.pod.volumes.exists(v, v.name == 'sandbox-git') ? 1 : 0) + (size(variables.submodules) > 0 ? 1 : 0) &&
           variables.pod.volumes.all(v,
             (((v.name in ['git-worktrees', 'git-admin-logs'] && variables.gitLayout == 'linked') ||
+              (v.name == 'git-submodule-logs' && variables.gitLayout == 'linked' && size(variables.submodules) > 0) ||
               (v.name == 'git-logs' && variables.gitLayout in ['linked', 'standalone'])) && has(v.emptyDir) &&
               (!has(v.emptyDir.medium) || v.emptyDir.medium == '') && !has(v.emptyDir.sizeLimit)) ||
             (v.name == {{ $relayShape.name | toJson }} && has(v.secret) &&
@@ -356,7 +362,15 @@ spec:
                 (has(variables.pod.securityContext) && has(variables.pod.securityContext.runAsGroup) ? variables.pod.securityContext.runAsGroup : 0)) == {{ int $sessions.gid }} &&
               size(c.volumeMounts) == (variables.repositoryPath == '' ? 2 : 3) + size(variables.sharedHomeMounts) + 1 +
                 c.volumeMounts.filter(m, (m.name == 'shared-home' && variables.sshPath != '' && has(m.subPath) && m.subPath.startsWith(variables.sshPath + '/')) || m.name == 'sandbox-git').size() +
-                size(variables.gitMounts) &&
+                size(variables.gitMounts) + 7 * size(variables.submodules) &&
+              size(variables.submodules) <= 128 &&
+          size(c.volumeMounts.filter(m, m.mountPath.startsWith((string(variables.repositoryPath) + '/modules/')))) == 7 * size(variables.submodules) &&
+          ['/objects', '/refs', '/commondir', '/gitdir'].all(e, size(c.volumeMounts.filter(m, m.mountPath.startsWith((string(variables.repositoryPath) + '/modules/')) &&
+            m.mountPath.endsWith(e))) == size(variables.submodules)) &&
+          c.volumeMounts.all(m, !m.mountPath.startsWith((string(variables.repositoryPath) + '/modules/')) || (m.mountPath.substring(size((string(variables.repositoryPath) + '/modules/'))).matches('^[A-Za-z0-9_][A-Za-z0-9._/-]*/(objects|refs|logs|worktrees/[A-Za-z0-9][A-Za-z0-9._-]{0,127}(/(commondir|gitdir|logs))?)$') &&
+            (m.mountPath.endsWith('/logs') ? (m.name == 'git-submodule-logs' && variables.pod.volumes.exists(v, v.name == m.name && has(v.emptyDir))) :
+              (m.name == 'repository' && has(m.subPath) && m.subPath == (string(variables.repositorySubPath) + '/modules/') + m.mountPath.substring(size((string(variables.repositoryPath) + '/modules/'))) &&
+                (has(m.readOnly) && m.readOnly) == (m.mountPath.endsWith('/commondir') || m.mountPath.endsWith('/gitdir')))))) &&
               variables.gitMounts.all(p, c.volumeMounts.exists(m, m.name == p[0] && m.mountPath == p[1] &&
                 (p[2] == '' ? !has(m.subPath) : (has(m.subPath) && m.subPath == p[2])) &&
                 (has(m.readOnly) && m.readOnly) == (p[3] == 'ro'))) &&
@@ -374,7 +388,7 @@ spec:
                  m.subPath == variables.sharedHomeMounts[m.mountPath][0] &&
                  (has(m.readOnly) && m.readOnly) == (variables.sharedHomeMounts[m.mountPath][1] == 'ro')))) &&
               (variables.repositoryPath == '' || (
-                c.volumeMounts.filter(m, m.name == 'repository').size() == 7 &&
+                c.volumeMounts.filter(m, m.name == 'repository').size() == 7 + 5 * size(variables.submodules) &&
                 c.volumeMounts.exists(m, m.name == 'repository' &&
                   m.mountPath == variables.repositoryPath.substring(0, size(variables.repositoryPath) - 5) &&
                   has(m.subPath) && m.subPath == variables.repositorySubPath.substring(0, size(variables.repositorySubPath) - 5) &&
