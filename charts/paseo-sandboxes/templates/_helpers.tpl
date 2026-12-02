@@ -263,11 +263,11 @@ whose claim holds the daemon's home; otherwise NOTES and the installation helper
 {{- $hosts := list "github.com" -}}
 {{- if hasKey $values "hosts" -}}{{- $hosts = $values.hosts -}}{{- end -}}
 {{- if not (and (kindIs "slice" $hosts) (ge (len $hosts) 1) (le (len $hosts) 16)) -}}
-  {{- fail "sandbox.ssh.hosts must list 1 to 16 host names." -}}
+  {{- fail "sandbox.ssh.hosts must list 1 to 16 hosts or host/owner prefixes." -}}
 {{- end -}}
 {{- range $hosts -}}
-  {{- if not (and (kindIs "string" .) (regexMatch `^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$` .)) -}}
-    {{- fail (printf "sandbox.ssh.hosts: %v is not a host name." .) -}}
+  {{- if not (and (kindIs "string" .) (le (len .) 300) (regexMatch `^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*(/[A-Za-z0-9_][A-Za-z0-9._-]{0,99})*$` .)) -}}
+    {{- fail (printf "sandbox.ssh.hosts: %v is not a host or host/owner prefix." .) -}}
   {{- end -}}
 {{- end -}}
 {{- dict "enabled" $enabled "path" $path "hosts" $hosts "active" (and $enabled (not (kindIs "invalid" .sharedHome)) (not (empty .sharedHome))) | toJson -}}
@@ -279,12 +279,18 @@ whose claim holds the daemon's home; otherwise NOTES and the installation helper
 
 {{- /* The generated system Git config; controller/ssh.mjs sandboxGitConfig produces the same text. */ -}}
 {{- define "sandbox.gitConfig" -}}
+{{- range . -}}
+{{- $parts := splitList "/" . -}}
+{{- $host := first $parts -}}
+{{- $path := "" -}}
+{{- if gt (len $parts) 1 }}{{ $path = printf "%s/" (rest $parts | join "/") }}{{ end -}}
+[url "git@{{ $host }}:{{ $path }}"]
+	insteadOf = https://{{ $host }}/{{ $path }}
+	insteadOf = ssh://git@{{ $host }}/{{ $path }}
+	insteadOf = git@{{ $host }}:{{ $path }}
+{{ end -}}
 [include]
 	path = /etc/gitconfig
-{{- range . }}
-[url "git@{{ . }}:"]
-	insteadOf = https://{{ . }}/
-{{- end }}
 [core]
 	sshCommand = ssh -o StrictHostKeyChecking=yes -o BatchMode=yes
 {{ end -}}

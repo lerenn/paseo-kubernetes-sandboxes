@@ -73,7 +73,7 @@ export async function discoverSshFiles(
     throw new Error(`${directory} holds more than ${maxFiles} SSH files to mount. Point sandbox.ssh.path at a directory with only the keys sandboxes need.`);
   }
   // With strict host key checking, Git over SSH fails for a host missing from known_hosts. Name the host only.
-  for (const host of hosts) {
+  for (const host of new Set(hosts.map((scope) => scope.split("/")[0]!))) {
     if (!offered.includes("known_hosts") || !await knownHost(join(directory, "known_hosts"), host)) {
       once(warn, `Kubernetes Sandbox: ${host} is not in ${join(directory, "known_hosts")}, so Git over SSH to it fails in sandboxes.`);
     }
