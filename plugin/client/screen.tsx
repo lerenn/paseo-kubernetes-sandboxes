@@ -3,7 +3,8 @@ import type { z } from "zod";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { ExternalLink, Icon, Loading, ScrollView, SettingsSwitch } from "@getpaseo/plugin/client/ui";
 import { useRpc, useSettings, type PluginScreenProps } from "@getpaseo/plugin/client";
-import { controllerCheck, prepareSettingsSave, sandboxStop, workspacesList, type SandboxProfile } from "../shared/contracts.js";
+import { controllerCheck, prepareSettingsSave, sandboxStop, workspaceSetupRetry, workspacesList, type SandboxProfile } from "../shared/contracts.js";
+import { WorktreeSetupCard, setupLabels } from "./worktree-setup.js";
 import {
   isConfigured, needsGatewayMigration, namedConnectionSchema, sandboxSettings, settingsSchema, standardConnectionId,
   type Configuration, type NamedConnection,
@@ -139,6 +140,7 @@ export function SandboxScreen({ theme, layout }: PluginScreenProps) {
   const check = useRpc(controllerCheck);
   const list = useRpc(workspacesList);
   const stop = useRpc(sandboxStop);
+  const retrySetup = useRpc(workspaceSetupRetry);
   const prepareSave = useRpc(prepareSettingsSave);
   const [tab, setTab] = useState<TabId>(TABS[0].id);
   const [editor, setEditor] = useState<{ connection: NamedConnection; existing: boolean } | null>(null);
@@ -270,6 +272,9 @@ export function SandboxScreen({ theme, layout }: PluginScreenProps) {
               value={config.requireSandboxProfile} disabled={busy || migrating || settings.status !== "ready"}
               onValueChange={(required) => void action(() => save({ ...config, requireSandboxProfile: required }))} />
           </Card>}
+          {tab === "connection" && <WorktreeSetupCard theme={theme} entries={config.worktreeSetup}
+            disabled={busy || settings.status !== "ready"}
+            onSave={(worktreeSetup) => action(() => save({ ...config, worktreeSetup }))} />}
           {migrating && <Text accessibilityRole="alert" style={text}>
             Saved workspace assignments are waiting for Gateway migration. Ask your administrator to confirm that the Gateway is ready and old sandboxes have stopped, then open Gateway to migrate.
           </Text>}
@@ -387,6 +392,18 @@ export function SandboxScreen({ theme, layout }: PluginScreenProps) {
                       <View role="cell" style={workspaceTable.status}>
                         <Badge theme={theme} label={route ? statusLabels[row.sandbox] : config.requireSandboxProfile ? "Profile required" : "Runs on daemon"}
                           tone={row.sandbox === "running" ? "success" : "muted"} />
+                        {row.setup && <View style={{ gap: 6, marginTop: 6 }}>
+                          <Badge theme={theme} label={setupLabels[row.setup.state]}
+                            tone={row.setup.state === "done" ? "success" : row.setup.state === "failed" ? "warning" : "muted"} />
+                          {row.setup.state === "failed" && <>
+                            {row.setup.message && <Text selectable style={[text, { fontFamily: "monospace", fontSize: 12 }]}>{row.setup.message}</Text>}
+                            <Button theme={theme} label="Retry setup" accessibilityLabel={rowActionLabel("Retry setup")} disabled={busy}
+                              onPress={() => void action(async () => {
+                                await retrySetup({ workspaceId: row.id });
+                                setRows((await list({})).workspaces);
+                              }, row.id)} />
+                          </>}
+                        </View>}
                       </View>
                       <View role="cell" style={workspaceTable.actions}>
                         <View style={workspaceTable.buttons}>

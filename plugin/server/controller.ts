@@ -26,6 +26,8 @@ const sandboxStatus = z.object({
   deleting: z.boolean(),
   // The Git metadata layout the pod protects (v0.8.10 and later).
   gitLayout: z.enum(["none", "standalone", "linked"]).optional(),
+  // Submodules (module paths under .git/modules) whose Git metadata the pod mounts writable (v0.8.14 and later).
+  gitSubmodules: z.array(z.string().max(1024)).max(128).optional(),
   // Set when the sandbox has been stopping for over 10 minutes without a confirmed writer stop.
   stuckTerminatingSeconds: z.number().int().nonnegative().optional(),
 }).nullable();
@@ -117,7 +119,7 @@ export async function ensureSandbox(
   workspaceId: string,
   paths: { root: string; gitDir: string | null; git: GitLayout; ssh?: string[] },
   { timeoutMs = 25_000, intervalMs = 1000, credentialRevision }: { timeoutMs?: number; intervalMs?: number; credentialRevision?: string } = {},
-): Promise<SandboxStart | undefined> {
+): Promise<(SandboxStart | Record<never, never>) & { gitSubmodules?: string[] } | undefined> {
   let start: SandboxStart | undefined;
   const deadline = Date.now() + timeoutMs;
   const body = {
@@ -147,7 +149,8 @@ export async function ensureSandbox(
         throw new Error("The sandbox doesn't protect this workspace's Git metadata. Upgrade the Gateway and the " +
           "controllers to v0.8.10 or later, and stop any sandbox started before that.");
       }
-      return start;
+      // With the submodules the pod mounts writable, when the controller reports them.
+      return start || sandbox.gitSubmodules ? { ...start, ...(sandbox.gitSubmodules && { gitSubmodules: sandbox.gitSubmodules }) } : undefined;
     }
     if (Date.now() + intervalMs > deadline) throw new Error("The sandbox is still starting. Try again in a moment.");
     await new Promise((r) => setTimeout(r, intervalMs));

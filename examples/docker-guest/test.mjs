@@ -399,6 +399,34 @@ for (const [git, change] of [
   if (process.env.DEBUG_CASE) console.error("case", String(change));
   dryRun(changed, { denied: policyDenial });
 }
+// Submodule repositories: objects, refs and this workspace's admin directory writable, reflogs pod-local,
+// the rest read-only; exactly seven mounts each.
+const submodules = [{ module: "sub", admin: "example" }, { module: "sub/modules/nest", admin: "example" }];
+const withSubmodules = () => pod(gitPath, profile, { layout: "linked", admin: "example", submodules });
+dryRun(withSubmodules());
+// At the 128-submodule cap (nested), admission stays within the CEL cost budget.
+const manyCount = Number(process.env.SUBMODULES ?? 128);
+const many = Array.from({ length: manyCount }, (_, i) => ({ module: i < manyCount / 2 ? `m${i}` : `m${i - Math.floor(manyCount / 2)}/modules/n${i}`, admin: "example" }));
+let started = Date.now();
+dryRun(pod(gitPath, profile, { layout: "linked", admin: "example", submodules: many }));
+console.log(`128 submodules admitted in ${Date.now() - started} ms`);
+const subMount = (p, suffix) => p.spec.containers[0].volumeMounts.find((m) => m.mountPath === `${gitPath}/modules/${suffix}`);
+for (const change of [
+  (p) => { subMount(p, "sub/objects").readOnly = true; },
+  (p) => { delete subMount(p, "sub/worktrees/example/commondir").readOnly; },
+  (p) => { subMount(p, "sub/refs").subPath += "-elsewhere"; },
+  (p) => { p.spec.containers[0].volumeMounts.splice(p.spec.containers[0].volumeMounts.indexOf(subMount(p, "sub/logs")), 1); },
+  (p) => { p.spec.containers[0].volumeMounts.push({ name: "repository", mountPath: `${gitPath}/modules/sub/config`,
+    subPath: `${subMount(p, "sub/objects").subPath.slice(0, -"/objects".length)}/config` }); },
+  (p) => { const m = subMount(p, "sub/logs"); m.name = "repository"; m.subPath = subMount(p, "sub/objects").subPath.replace(/objects$/, "logs"); },
+  (p) => { p.metadata.annotations["paseo.dev/git-submodules"] = "sub:example"; },
+  (p) => { subMount(p, "sub/logs").mountPath = `${gitPath}/modules/sub/../sub/logs`; },
+]) {
+  const changed = withSubmodules();
+  change(changed);
+  if (process.env.DEBUG_CASE) console.error("case", String(change));
+  dryRun(changed, { denied: policyDenial });
+}
 dryRun(pod(), { user: "test-author", denied: policyDenial });
 dryRun(ordinary, { user: "test-author", denied: policyDenial });
 dryRun(ordinary, { namespace: standard });

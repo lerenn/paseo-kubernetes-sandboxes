@@ -592,6 +592,18 @@ export function createReservationStore(worktreesBase: string, options: {
       }
     },
 
+    // Resolves once the workspace containing `cwd` is no longer moving to its base (at once for cold
+    // workspaces and synchronous moves), without a cap; rejects with the move's failure. Daemon-side
+    // worktree setup waits for it, since it must run on the final checkout.
+    async whenMoved(cwd: string) {
+      await loading;
+      const paths = await pathsOf(cwd);
+      const r = [...reservations.values()].find((entry) => entry.phase === "claimed" && entry.pending && contains(entry, paths));
+      if (!r) return;
+      if (!r.pendingError) await (updates.get(r.id) ?? startUpdate(r));
+      if (r.pendingError) throw new Error(`This workspace could not be moved to its base commit (${r.pendingError}).`);
+    },
+
     // True while the workspace containing `cwd` is a claimed checkout still being moved to its base.
     async pendingFor(cwd: string) {
       const paths = await pathsOf(cwd);

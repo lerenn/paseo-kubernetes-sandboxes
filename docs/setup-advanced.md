@@ -81,6 +81,48 @@ Limits:
 
    The launch checks catch links but not content.
 
+### Submodules and worktree setup
+
+**Submodules.** In a linked worktree, each initialized submodule (recursively, up to 128) gets the same treatment as the workspace itself. Its repository under `.git/modules/<path>` is read-only, except `objects` and `refs`, which are read-write. Its reflogs are pod-local. Its admin directory for this workspace (`worktrees/<name>`) is read-write, except `commondir`, `gitdir` and its pod-local `logs`. So `git commit`, `git fetch` and branch work run inside a submodule as in the superproject. Each submodule's `config`, `hooks` and other admin directories stay read-only, with the same limits as [above](#git-metadata-protection).
+
+The plugin finds submodules from `.gitmodules` and checks each one before every launch:
+- its checkout must be a real directory inside the workspace;
+- its `.git` file must point under `.git/modules`;
+- its admin directory must point back at it.
+
+A submodule that fails a check is refused, like the workspace itself. Over 128 submodules, launches are refused.
+
+A pod mounts the submodules that existed when it started. One initialized later stays read-only in that pod: agents are told, and stopping the sandbox (Kubernetes Sandbox → Workspaces) and relaunching makes it writable. A standalone checkout's submodules stay read-only, and agents in it are told that Git is read-mostly.
+
+Measured in kind, with 50 submodules (one nested): a cold pod starts in 3.1 to 4.2 s, against about 2.1 s without submodules.
+
+**Worktree setup.** A sandbox can't create submodule worktrees: `.git/modules` is read-only there. Paseo's workspace setup scripts run inside the sandbox too. For repositories that need it, the daemon can run a setup command once in each new workspace, before anything runs there. Configure it in Kubernetes Sandbox → Gateway → Worktree setup, per repository:
+
+| Field | Meaning |
+| --- | --- |
+| Repository | `host/owner/repo`, matched on the source checkout's `origin`, or the source checkout's absolute path |
+| Command | The argv, as a JSON list, run without a shell, such as `["asdev", "worktree", "adopt"]` |
+| Profiles | Optional `<connection>/<profile>` list; every sandbox profile when empty |
+| Timeout | Seconds, 10 to 7200 (default 600) |
+
+The command runs on the daemon, as the daemon user with its Git and credentials. Its working directory is the new worktree, with `PASEO_WORKTREE_PATH` and `PASEO_SOURCE_CHECKOUT_PATH` set. It runs repository code outside any sandbox, so the setting only comes from the plugin's settings on this host, never from a Gateway, a profile or a file in the repository.
+
+How it runs:
+- It starts as soon as the workspace is created and its checkout reached its base, and runs once per workspace.
+- It runs only while no sandbox process has run in the worktree, so the worktree holds committed content only. A warm pod that only mounts it doesn't count.
+- When it succeeds, the plugin starts the workspace's sandbox with the submodules it created. A pod started earlier without them is replaced, before anything runs in it.
+- Launches wait for it. The hook waits as long as Paseo allows. Then the launcher waits, printing `workspace setup in progress (N s)`, up to the timeout for terminals, commands and Claude. For other agent providers, which give up on a slow start by themselves, it waits 25 s and then says to send the message again when the workspace shows Ready.
+- The workspace row shows Setting up…, Ready or Setup failed.
+- A failure stays failed, with the end of the command's error output (values that look like credentials are masked). Launches in that workspace fail until you fix the cause and press Retry setup in Kubernetes Sandbox → Workspaces. It is never retried automatically.
+- A setup still running when the daemon restarts is marked failed. Once anything ran in the worktree, setup never runs there again, even on retry; run it yourself on the daemon, or create a new workspace.
+- The record is removed when the workspace is archived.
+
+**What setup trusts.** A new workspace's files are committed content, but sandboxes of the same repository can write its `objects` and `refs`, including branches and remote-tracking branches. A sandbox could point the branch a new workspace is created from at a commit it wrote, and setup would then run that commit's scripts and config on the daemon. So configure setup only for repositories whose sandboxes you trust as much as the daemon user. Prefer a command installed on the daemon (`asdev`, an absolute path) over a script from the repository. Check the base commit of a new workspace if a sandbox of that repository may have been compromised.
+
+The command must be idempotent: a retry runs it again on a worktree it may have partly set up. For example, `asdev worktree adopt` must do nothing when the worktree is already adopted.
+
+Paseo's launch hooks have a fixed 30 s timeout, so a first agent may have to be sent again. [A proposal for Paseo](paseo-deferred-launch-hook.md) would let a launch wait for preparation.
+
 ### SSH keys in sandboxes
 
 **Security trade-off.** With this on, which is the default, any agent in any sandbox can read the daemon's private SSH key and use it from inside the pod. It can also copy the key out. Use a dedicated deploy or machine key with the narrowest repository access that works, rather than a personal key. Keep only that key where sandboxes look, or turn the feature off.
@@ -703,7 +745,7 @@ Each warm pod the launch skipped is a `"warm pod skipped"` line with its reason.
 | `inventory-invalid` | The daemon published a pool the controller rejected; the detail has the validation error. | Fix what the error names, often `warmPoolCount` or volume paths. |
 | `no-inventory-after-restart` | The controller restarted and the daemon has not published since (pods are kept for 30 seconds). | Nothing if the daemon is running. |
 | `pod-not-live` | The pod failed or was evicted (the detail has its phase and reason), or it is being deleted (`deleting`). | Check node pressure and the pod's events. |
-| `checkout-mismatch` | The pod was built for another checkout. The detail names the field: `worktree`, `repository`, `git-layout`, `git-admin` or `ssh-files` (the profile's SSH files differ from the launch's). | Nothing; a launch outside the recent targets is a normal cold start. |
+| `checkout-mismatch` | The pod was built for another checkout. The detail names the field: `worktree`, `repository`, `git-layout`, `git-admin`, `ssh-files` (the profile's SSH files differ from the launch's) or `git-submodules` (the checkout's initialized submodules changed since the pod was built, as after a worktree setup). | Nothing; a launch outside the recent targets is a normal cold start. |
 | `revision-mismatch` | The pod was built from older settings. The detail names what changed: `profile`, `credentials/provider files`, `optional mounts` or `pod shape`, or says `built by an older controller` for pods built before controllers recorded the components. | Nothing; the pod is replaced on the next publish. |
 | `idle-timeout` | A workspace pod ran nothing for the profile's idle time. | Raise the profile's idle time if needed. |
 | `stranded-claim` | A warm pod's claim landed after the workspace's own cold pod started. | Nothing. |

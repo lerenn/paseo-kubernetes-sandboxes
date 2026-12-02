@@ -173,6 +173,8 @@ jobs:
           grep -q '^docker: warm claim kept UID' "$RUNNER_TEMP/e2e.log"
           grep -q '^standard: agent reached the MCP endpoint through the relay$' "$RUNNER_TEMP/e2e.log"
           grep -q '^docker: agent reached the MCP endpoint through the relay$' "$RUNNER_TEMP/e2e.log"
+          grep -q "^standard: submodules work in the sandbox" "$RUNNER_TEMP/e2e.log"
+          grep -q "^docker: submodules work in the sandbox" "$RUNNER_TEMP/e2e.log"
           for check in standard docker "standard cold" "docker cold"; do
             grep -q "^$check: sandbox Git metadata protected; commit, fetch and branch work$" "$RUNNER_TEMP/e2e.log"
             grep -q "^$check: Git over SSH works with the read-only key; unknown hosts are refused$" "$RUNNER_TEMP/e2e.log"

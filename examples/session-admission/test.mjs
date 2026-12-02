@@ -128,6 +128,30 @@ for (const [make, change] of [
   if (process.env.DEBUG_CASE) console.error("case", String(change));
   dryRun(pod, users.controller, { denied: gitDenied });
 }
+// Submodule repositories get the main repository's treatment, seven mounts each.
+{
+  const submodules = [{ module: "sub", admin: "example" }, { module: "sub/modules/nest", admin: "example" }];
+  const withSubmodules = () => sandbox({ layout: "linked", admin: "example", submodules }, gitDir);
+  dryRun(withSubmodules(), users.controller);
+  const manyCount = Number(process.env.SUBMODULES ?? 128);
+  const many = Array.from({ length: manyCount }, (_, i) => ({ module: i < manyCount / 2 ? `m${i}` : `m${i - Math.floor(manyCount / 2)}/modules/n${i}`, admin: "example" }));
+  const started = Date.now();
+  dryRun(sandbox({ layout: "linked", admin: "example", submodules: many }, gitDir), users.controller);
+  console.log(`128 submodules admitted by the session-claim policy in ${Date.now() - started} ms`);
+  const subMount = (p, suffix) => p.spec.containers[0].volumeMounts.find((m) => m.mountPath === `${gitDir}/modules/${suffix}`);
+  for (const change of [
+    (p) => { subMount(p, "sub/refs").readOnly = true; },
+    (p) => { delete subMount(p, "sub/modules/nest/worktrees/example/gitdir").readOnly; },
+    (p) => { p.spec.containers[0].volumeMounts.splice(p.spec.containers[0].volumeMounts.indexOf(subMount(p, "sub/worktrees/example")), 1); },
+    (p) => { p.spec.containers[0].volumeMounts.push({ name: "repository", mountPath: `${gitDir}/modules/sub/hooks`,
+      subPath: subMount(p, "sub/objects").subPath.replace(/objects$/, "hooks") }); },
+    (p) => { subMount(p, "sub/logs").mountPath = `${gitDir}/modules/sub/../sub/logs`; },
+  ]) {
+    const pod = withSubmodules();
+    change(pod);
+    dryRun(pod, users.controller, { denied: gitDenied });
+  }
+}
 // This backend has no shared home, so SSH is off: the generated Git config volume is denied.
 {
   const withGitConfig = sandbox();

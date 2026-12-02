@@ -218,3 +218,55 @@ test("a cold start is logged with the controller's reason; a warm claim is not",
   assert.equal(logs.length, 1);
   assert.match(logs[0]!, /started cold: the warm pod was built before its credentials\/provider files changed\.$/);
 });
+
+test("a launch waits for workspace setup in its launcher, fails with it, and teardown never waits", async () => {
+  const pending = async () => ({ stateFile: "/state/w1.json", timeoutSeconds: 25 });
+  const wrap = await wrapFor({ ...deps, setup: pending }, launch);
+  assert.deepEqual(wrap?.slice(wrap.indexOf("--cwd"), wrap.indexOf("--env")),
+    ["--cwd", "/wt/a/sub", "--setup-state", "/state/w1.json", "--setup-timeout", "25"]);
+  assert.ok(!(await wrapFor({ ...deps, setup: async () => undefined }, launch))?.includes("--setup-state"));
+  await assert.rejects(wrapFor({ ...deps, setup: async () => { throw new Error("Workspace setup failed (exit 3)."); } }, launch),
+    /Workspace setup failed \(exit 3\)/);
+  const teardown = await wrapFor({ ...deps, setup: pending, status: async () => ({ ready: true, profile: "standard" }) as never },
+    { ...launch, reuseOnly: true });
+  assert.ok(teardown && !teardown.includes("--setup-state"));
+});
+
+test("agents are told when Git is read-mostly or a submodule was set up after their sandbox started", async () => {
+  const linked = async () => ({ root: "/wt/a", gitDir: "/repos/a/.git",
+    git: { layout: "linked" as const, admin: "a", submodules: [
+      { module: "s0", admin: "a", checkout: "/wt/a/s0" }, { module: "s1", admin: "a", checkout: "/wt/a/s1" }] } });
+  const ready = (gitSubmodules?: string[]) => async () => (gitSubmodules ? { gitSubmodules } : undefined);
+  const notesFor = async (overrides: Partial<HookDeps>) => {
+    const notes: string[] = [];
+    await wrapFor({ ...deps, ...overrides }, { ...launch, notes });
+    return notes;
+  };
+  assert.deepEqual(await notesFor({ repo: linked, ensure: ready(["s0", "s1"]) }), []);
+  // An older controller doesn't report them: say nothing rather than guess.
+  assert.deepEqual(await notesFor({ repo: linked, ensure: ready() }), []);
+  const [late] = await notesFor({ repo: linked, ensure: ready(["s0"]) });
+  assert.match(late!, /submodule s1 is read-only in this sandbox.*stop this workspace's sandbox.*relaunch/);
+  const [standalone] = await notesFor({ repo: async () => ({ root: "/wt/a", gitDir: null, git: { layout: "standalone" as const } }) });
+  assert.match(standalone!, /standalone checkout.*read-mostly/);
+});
+
+test("while setup runs the hook starts no pod, and right after setup a pod without its submodules is replaced", async () => {
+  let ensured = 0;
+  await wrapFor({ ...deps, ensure: async () => { ensured++; }, setup: async () => ({ stateFile: "/s", timeoutSeconds: 600 }) }, launch);
+  assert.equal(ensured, 0, "the pod starts after setup, with the submodules it created");
+
+  const repo = async () => ({ root: "/wt/a", gitDir: "/repos/a/.git",
+    git: { layout: "linked" as const, admin: "a", submodules: [{ module: "s0", admin: "a", checkout: "/wt/a/s0" }] } });
+  const pods: string[][] = [[], ["s0"]];
+  const calls: string[] = [];
+  const ensure = async () => {
+    calls.push("ensure");
+    return { warm: true as const, gitSubmodules: pods.shift()! };
+  };
+  const stop = async () => { calls.push("stop"); return {}; };
+  const notes: string[] = [];
+  await wrapFor({ ...deps, repo, ensure, stop, replaceStale: true }, { ...launch, notes });
+  assert.deepEqual(calls, ["ensure", "stop", "ensure"]);
+  assert.deepEqual(notes, []);
+});

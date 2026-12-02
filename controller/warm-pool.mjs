@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { KubernetesError } from "./kubernetes.mjs";
-import { buildPod, sameGitAdmin, label } from "./pod.mjs";
+import { buildPod, label, parseSubmodules, sameGitAdmin, submoduleAnnotation } from "./pod.mjs";
 import { parseSshFiles, sshMounts } from "./ssh.mjs";
 import { absolutePath, pathsOverlap, podProfileRevision, profileRevision } from "./policy.mjs";
 
@@ -125,7 +125,7 @@ export function parseReservations(input, warmPoolCount) {
   const seen = new Set();
   let unclaimed = 0;
   const reservations = input.map((entry) => {
-    const { id, root, gitDir, claimed } = entry ?? {};
+    const { id, root, gitDir, claimed, submodules } = entry ?? {};
     if (!reservationId.test(id ?? "") || seen.has(id) || !absolutePath(root) || typeof claimed !== "boolean" ||
         (gitDir !== undefined && (!absolutePath(gitDir) || !gitDir.endsWith("/.git") || pathsOverlap(root, gitDir)))) {
       throw new Error("Invalid warm pool reservation.");
@@ -133,7 +133,8 @@ export function parseReservations(input, warmPoolCount) {
     seen.add(id);
     if (!claimed) unclaimed++;
     // A reserved checkout's admin directory is parked under its id until the claim moves it into worktrees/.
-    const git = gitDir ? { layout: "linked", admin: id, parked: true } : { layout: "none" };
+    const git = gitDir ? { layout: "linked", admin: id, parked: true, ...(submodules?.length && { submodules: parseSubmodules(submodules) }) }
+      : { layout: "none" };
     return { id, root, ...(gitDir && { gitDir }), git, claimed };
   });
   if (unclaimed > warmPoolCount) throw new Error("More unclaimed reservations than the profile's warmPoolCount.");
@@ -236,6 +237,7 @@ export function createWarmPool({ kube, owner, selector, owns, storage, effective
       annotations["paseo.dev/git-layout"] !== (git?.layout ?? "") && "git-layout",
       git?.layout === "linked" && !sameGitAdmin(annotations["paseo.dev/git-admin"], `worktrees/${git.admin}`) && "git-admin",
       annotations["paseo.dev/ssh-files"] !== sshFiles && "ssh-files",
+      annotations["paseo.dev/git-submodules"] !== submoduleAnnotation(parseSubmodules(git?.submodules)) && "git-submodules",
     ].filter(Boolean);
   };
 
@@ -380,8 +382,8 @@ export function createWarmPool({ kube, owner, selector, owns, storage, effective
           for await (const pod of list(principal, `${label.pool}=${profileName},!${label.assignment}`)) {
             if (!owns(pod, principal)) continue;
             const sshFiles = sshMounts(current.profile, paths.ssh).join(",");
-            // Built for this checkout, whatever its SSH files.
-            const forThisCheckout = checkoutMismatch(pod, paths, sshFiles).every((field) => field === "ssh-files");
+            // Built for this checkout, whatever its SSH files and submodule mounts.
+            const forThisCheckout = checkoutMismatch(pod, paths, sshFiles).every((field) => field === "ssh-files" || field === "git-submodules");
             const problem = !current.reservations.some(({ id }) => id === pod.metadata.labels?.[label.reservation])
               ? { reason: "reservation-gone" } : mismatch(pod, current, paths, revision, wanted, sshFiles);
             if (problem) {
@@ -405,7 +407,8 @@ export function createWarmPool({ kube, owner, selector, owns, storage, effective
         // The pod built for this checkout explains the miss; without one, the checkout had no warm pod.
         if (!own) return cold(skipped.length ? "no warm pod was built for this checkout" : "no warm pod was available for this profile");
         return cold(own.reason === "claimed-concurrently" ? "another launch claimed the warm pod"
-          : own.reason === "checkout-mismatch" ? "the warm pod was built with other SSH files"
+          : own.reason === "checkout-mismatch" ? `the warm pod was built with other ${own.detail.split(", ").map((field) =>
+            field === "ssh-files" ? "SSH files" : "submodule mounts").join(" and ")}`
           : own.reason === "revision-mismatch" ? `the warm pod was ${own.detail === olderController ? olderController : `built before its ${own.detail}`}`
           : describeDiscard(own));
       });
