@@ -425,6 +425,25 @@ export function createGateway({ config, state, tls, load = readFileSync }) {
   return server;
 }
 
+export function shutdownGateway(server, sessions, graceMs) {
+  server.beginDrain();
+  return new Promise((resolve) => {
+    let finished = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(deadline);
+      resolve();
+    };
+    const deadline = setTimeout(() => {
+      for (const session of sessions) session.destroy();
+      server.closeAllConnections?.();
+      finish();
+    }, graceMs).unref();
+    server.close(finish);
+  });
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const config = JSON.parse(readFileSync(process.env.GATEWAY_CONFIG, "utf8"));
   const state = process.env.GATEWAY_STATE;
@@ -451,12 +470,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const shutdown = () => {
     if (stopping) return;
     stopping = true;
-    server.beginDrain();
-    const deadline = setTimeout(() => {
-      for (const session of sessions) session.destroy();
-      server.closeAllConnections?.();
-    }, graceMs).unref();
-    server.close(() => { clearTimeout(deadline); process.exitCode = 0; });
+    shutdownGateway(server, sessions, graceMs).then(() => { process.exitCode = 0; });
   };
   process.once("SIGTERM", shutdown);
   process.once("SIGINT", shutdown);

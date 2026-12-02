@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
-import { createGateway } from "./gateway.mjs";
+import { createGateway, shutdownGateway } from "./gateway.mjs";
 import { createPolicy } from "./policy.mjs";
 
 const token = (character) => character.repeat(43);
@@ -166,6 +166,7 @@ async function fixture(t, { commandFixture = false, launchFailure, controllerApi
   }
   return {
     call, accesses, config, address: () => url, ca, start, stop, gateway: () => gateway,
+    drain: (graceMs) => shutdownGateway(gateway, sessions, graceMs),
     useClient(material) {
       files.set("/credentials/tls.key", material.key);
       files.set("/credentials/tls.crt", material.cert);
@@ -173,6 +174,7 @@ async function fixture(t, { commandFixture = false, launchFailure, controllerApi
     rogue, renewed, legitimate, files, serverCert: tls.cert, state,
     cancelled: () => new Promise((resolve) => { onCancel = resolve; }),
   };
+}
 
 test("gateway drain reports unready and refuses new requests", { timeout: 10000 }, async (t) => {
   const { call, gateway } = await fixture(t);
@@ -181,7 +183,44 @@ test("gateway drain reports unready and refuses new requests", { timeout: 10000 
   assert.deepEqual(await call("GET", "/healthz", "X"), [503, { ok: false, type: "gateway" }]);
   assert.deepEqual(await call("GET", "/v1/profiles", "A"), [503, { error: "Gateway is draining." }]);
 });
-}
+
+test("SIGTERM drain lets an active exec stream finish and rejects a fresh stream", { timeout: 10000 }, async (t) => {
+  const { call, address, ca, drain } = await fixture(t);
+  await call("PUT", path, "A", { profile: "standard" });
+  const session = connect(address(), { ca });
+  t.after(() => session.destroy());
+  const launch = () => session.request({ ":method": "POST", ":path": path + "/exec", ...auth(token("A")),
+    "x-paseo-sandbox-profile": "standard" });
+  const active = launch();
+  active.write("start");
+  await once(active, "response");
+  const draining = drain(1000);
+  const fresh = launch();
+  fresh.end();
+  assert.equal((await once(fresh, "response"))[0][":status"], 503);
+  fresh.resume();
+  active.end("finished after SIGTERM");
+  const chunks = [];
+  for await (const chunk of active) chunks.push(chunk);
+  assert.equal(Buffer.concat(chunks).toString(), "startfinished after SIGTERM");
+  session.close();
+  await draining;
+});
+
+test("Gateway drain deadline force closes an unfinished HTTP/2 stream", { timeout: 10000 }, async (t) => {
+  const { call, address, ca, drain } = await fixture(t);
+  await call("PUT", path, "A", { profile: "standard" });
+  const session = connect(address(), { ca });
+  t.after(() => session.destroy());
+  const active = session.request({ ":method": "POST", ":path": path + "/exec", ...auth(token("A")),
+    "x-paseo-sandbox-profile": "standard" });
+  active.write("start");
+  await once(active, "response");
+  const closed = once(active, "close");
+  await drain(25);
+  await closed;
+  assert.equal(session.destroyed, true);
+});
 
 test("gateway filters discovery and routes colliding backend profile IDs with durable ownership", { timeout: 10000 }, async (t) => {
   const { call, accesses, config, start, stop } = await fixture(t);
