@@ -73,3 +73,14 @@ test("former holder cannot release the successor's lease", async () => {
   assert.equal(await a.release(), false);
   assert.equal(await b.assertCurrent(), true);
 });
+
+test("an expired Lease cannot be taken from a still-running holder unless takeover is authorized", async () => {
+  const f = fixture();
+  const a = createLeaseLeadership({ ...f, name: "sandbox-controller", identity: "a", durationMs: 3_000 });
+  const b = createLeaseLeadership({ ...f, name: "sandbox-controller", identity: "b", durationMs: 3_000,
+    canTakeoverExpired: async (holder) => holder !== "a" });
+  await a.contend();
+  f.advance(3_001);
+  assert.deepEqual(await b.contend(), { held: false, epoch: 0 });
+  assert.deepEqual(await a.contend(), { held: true, epoch: 1 });
+});

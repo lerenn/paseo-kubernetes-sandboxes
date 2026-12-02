@@ -1,6 +1,6 @@
 // Kubernetes Lease helper. This is intentionally a primitive: callers must still
 // fence every side effect and gate readiness/streams before enabling replicas.
-export function createLeaseLeadership({ kube, name, identity, now = Date.now, durationMs = 15_000 }) {
+export function createLeaseLeadership({ kube, name, identity, now = Date.now, durationMs = 15_000, canTakeoverExpired = async () => true }) {
   if (!kube || !name || !identity || !Number.isFinite(durationMs) || durationMs < 3_000) {
     throw new Error("Lease leadership requires kube, name, identity, and a duration of at least 3 seconds.");
   }
@@ -31,6 +31,11 @@ export function createLeaseLeadership({ kube, name, identity, now = Date.now, du
     }
     const ours = current.spec?.holderIdentity === identity;
     if (!ours && !expired(current, at)) {
+      held = false;
+      lease = current;
+      return result();
+    }
+    if (!ours && !(await canTakeoverExpired(current.spec?.holderIdentity, current))) {
       held = false;
       lease = current;
       return result();
