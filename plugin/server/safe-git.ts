@@ -99,6 +99,14 @@ function baseEnv(): NodeJS.ProcessEnv {
     GIT_NO_REPLACE_OBJECTS: "1",
   };
   delete env.GIT_SSL_NO_VERIFY;
+  // Variables that pick another repository, object store, index or ref namespace than the one each
+  // call names: inherited from the daemon's environment, they would redirect the plugin's Git.
+  for (const name of ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_SHALLOW_FILE", "GIT_GRAFT_FILE", "GIT_REPLACE_REF_BASE",
+    "GIT_QUARANTINE_PATH", "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM", "GIT_PREFIX", "GIT_EXEC_PATH",
+    "GIT_TEMPLATE_DIR", "GIT_EXTERNAL_DIFF", "GIT_DIFF_OPTS", "GIT_PAGER", "GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "GIT_TRACE"]) {
+    delete env[name];
+  }
   return env;
 }
 
@@ -295,7 +303,12 @@ export async function runSafeGit(cwd: string, args: string[], options: SafeGitOp
   const location = args.slice(0, split);
   const allowProtocols = options.allowProtocols ?? [];
   const { args: pins, env } = await overrides(cwd, location, allowProtocols, options.commonDir ?? known.get(cwd));
-  return run(cwd, [...fixed, ...pins, ...location, ...args.slice(split)], { ...options, env: { ...env, ...options.env } });
+  // Git checks this list after URL rewrites and ahead of per-protocol settings at every config scope.
+  const transports = ["https", "ssh", ...allowProtocols].join(":");
+  return run(cwd, [...fixed, ...pins, ...location, ...args.slice(split)], {
+    ...options,
+    env: { ...env, ...options.env, GIT_ALLOW_PROTOCOL: transports },
+  });
 }
 
 // The repository's local configuration, read the same hardened way (used to refuse unsafe fetches).
