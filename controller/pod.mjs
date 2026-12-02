@@ -300,16 +300,25 @@ export function requiredProfileMounts(profile) {
     access: "rw", container: profile.docker?.enabled ? `main, ${dockerShape.name}` : "main", mapping: true,
     kind: "worktree", group: "Workspace", sandbox: `${worktree.basePath}/${worktreePlaceholder(worktree)}`,
   });
-  // A linked worktree's source checkout (read-only) and its Git metadata (read-write): two mounts.
+  // A linked worktree's source checkout and Git directory are read-only; only objects, refs and the
+  // workspace's own admin directory are writable over them (see writableGitPaths).
   if (profile.repository) {
     const { claimName, subPath, basePath } = profile.repository;
     const repository = `${basePath}/${repositoryPlaceholder(profile.repository)}`;
+    const git = (path) => ({ source: pvcSource(claimName, subPath ? `${subPath}/…/${path}` : `…/${path}`), destination: `${basePath}/…/${path}` });
     rows.push({
       label: "Source checkout", name: "Source code", source: pvcSource(claimName, subPath ? `${subPath}/…` : "…"), destination: `${basePath}/…`,
       access: "ro", container: "main", mapping: true, kind: "source", group: "Workspace", sandbox: repository,
     }, {
-      label: "Linked Git metadata", name: "Git metadata", source: pvcSource(claimName, subPath), destination: basePath,
-      access: "rw", container: "main", mapping: true, kind: "repository", group: "Workspace", sandbox: `${repository}/.git`,
+      label: "Linked Git metadata", name: "Git metadata", ...git(".git"),
+      access: "ro", container: "main", mapping: true, kind: "repository", group: "Workspace", sandbox: `${repository}/.git`,
+    }, ...writableGitPaths.map((entry) => ({
+      label: `Git ${entry}`, name: `Git ${entry}`, ...git(`.git/${entry}`),
+      access: "rw", container: "main", mapping: true, kind: "repository", group: "Workspace", sandbox: `${repository}/.git/${entry}`,
+    })), {
+      label: "Workspace Git admin", name: "Workspace Git admin", ...git(".git/worktrees/<worktree>"),
+      access: "rw", container: "main", mapping: true, kind: "repository", group: "Workspace",
+      sandbox: `${repository}/.git/worktrees/<worktree>`,
     });
   }
   // Use the pod builder for fixed volumes, omitting workspace-dependent mounts.
