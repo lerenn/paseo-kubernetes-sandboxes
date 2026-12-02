@@ -179,3 +179,22 @@ test("uses the user's own SSH command, never prompts, and logs Git's reason", as
     await f.cleanup();
   }
 });
+
+test("older Git without --no-write-fetch-head still fetches", async () => {
+  const calls: string[][] = [];
+  const fetcher = createBaseFetcher({
+    git: async (_repo, args) => {
+      calls.push(args);
+      if (args[0] === "remote") return "origin";
+      if (args[0] === "fetch" && args.includes("--no-write-fetch-head")) throw new Error("error: unknown option `no-write-fetch-head'");
+      if (args[0] === "symbolic-ref") throw new Error("not symbolic");
+      return args[0] === "rev-parse" ? String(calls.length) : "";
+    },
+  });
+  const target = { repo: "/r", ref: "refs/remotes/origin/main" };
+  await fetcher.tick([target]);
+  const fetches = calls.filter((args) => args[0] === "fetch");
+  assert.equal(fetches.length, 2);
+  assert.ok(!fetches[1]!.includes("--no-write-fetch-head"));
+  assert.equal(fetcher.status(target).failures, 0);
+});

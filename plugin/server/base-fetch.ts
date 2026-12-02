@@ -1,5 +1,4 @@
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { spawn } from "node:child_process";
 
 // Keeps the base refs of reserved checkouts current, so the checkout a workspace claims is
 // already on the latest base and the claim-time update is usually a no-op.
@@ -10,7 +9,6 @@ import { promisify } from "node:util";
 // credential helpers are used; nothing interactive can prompt. Failures back off and are never
 // fatal; the reserved checkout is then moved by the planner's locked, parked refresh.
 
-const exec = promisify(execFile);
 
 export type FetchTarget = { repo: string; ref: string };
 type RunGit = (repo: string, args: string[], timeoutMs: number) => Promise<string>;
@@ -19,22 +17,34 @@ type RunGit = (repo: string, args: string[], timeoutMs: number) => Promise<strin
 const quiet = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "fetch.recurseSubmodules=false",
   "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-c", "credential.interactive=false"];
 
-const runGit: RunGit = async (repo, args, timeoutMs) => {
-  try {
-    const { stdout } = await exec("git", ["-C", repo, ...quiet, ...args], {
-      timeout: timeoutMs,
-      maxBuffer: 4 * 1024 * 1024,
-      // Never prompt, while keeping the user's own SSH and credential configuration.
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "", SSH_ASKPASS_REQUIRE: "never", GCM_INTERACTIVE: "never" },
-    });
-    return stdout.trim();
-  } catch (error) {
+// Git runs in its own session, without a controlling terminal, so neither it nor ssh nor a
+// credential helper can prompt on the daemon's terminal; a timeout ends the whole process group.
+const runGit: RunGit = (repo, args, timeoutMs) => new Promise((resolve, reject) => {
+  const child = spawn("git", ["-C", repo, ...quiet, ...args], {
+    detached: true,
+    stdio: ["ignore", "pipe", "pipe"],
+    // Never prompt, while keeping the user's own SSH and credential configuration.
+    env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "", SSH_ASKPASS_REQUIRE: "never", GCM_INTERACTIVE: "never" },
+  });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.on("data", (chunk) => { if (stdout.length < 4 * 1024 * 1024) stdout += chunk; });
+  child.stderr.on("data", (chunk) => { if (stderr.length < 64 * 1024) stderr += chunk; });
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    try { process.kill(-child.pid!, "SIGKILL"); } catch { /* already gone */ }
+  }, timeoutMs);
+  child.on("error", (error) => { clearTimeout(timer); reject(error); });
+  child.on("close", (code) => {
+    clearTimeout(timer);
+    if (code === 0) return resolve(stdout.trim());
     // Keep Git's own reason: its fatal or error lines, else its first line.
-    const lines = String((error as { stderr?: unknown }).stderr ?? "").split("\n").map((line) => line.trim()).filter(Boolean);
+    const lines = stderr.split("\n").map((line) => line.trim()).filter(Boolean);
     const reason = lines.filter((line) => /^(fatal|error):/.test(line)).join(" ") || lines[0];
-    throw new Error(reason || (error instanceof Error ? error.message.split("\n")[0] : String(error)));
-  }
-};
+    reject(new Error(timedOut ? `git ${args[0]} timed out after ${timeoutMs / 1000} s` : reason || `git ${args[0]} exited with ${code}`));
+  });
+});
 
 export function createBaseFetcher(options: {
   intervalMs?: number;
@@ -106,7 +116,7 @@ export function createBaseFetcher(options: {
       if (after && after !== before) options.onMoved?.(target);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      if (/\.lock'?: File exists|Unable to create '.*\.lock'/i.test(message)) {
+      if (/\.lock'?: File exists/i.test(message)) {
         // Someone else is updating the ref right now; try again at the normal interval.
         entry.next = now() + jittered(intervalMs);
         return;
