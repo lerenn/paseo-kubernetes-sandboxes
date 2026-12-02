@@ -373,7 +373,7 @@ Anyone who can bypass admission, such as a cluster administrator, can still moun
 
 Warm and cold pods follow the same path. Each pod's `main` container mounts only `data/slots/<pod>` at `/var/run/paseo-sessions`. Sidecars, the Docker daemon and other pods have no such mount. When a workspace is bound to a pod, the controller first records the binding. That happens after claim for a warm pod and after creation for a cold pod. The controller then moves the workspace directory into the slot and allows commands only after that. The workspace ID is the storage key, independent of the checkout path or prepared worktree. **Kubernetes Sandbox → Profiles → Mounts** lists the slot and the harness directories it links as required, locked mounts.
 
-Stop, idle cleanup, eviction, replacement and archive all keep the data. The controller never deletes session state. Each pod carries the `paseo.dev/session-writer` finalizer. When a bound pod is deleted, the controller waits for Kubernetes to report that the main container has terminated. Only then does it move the state back to `workspaces/`, clear the binding and remove the finalizer. A replacement pod cannot bind the workspace while the binding names another pod. A node partition or loss can leave termination unconfirmed. In that case, keep the finalizer and fence the node or storage with the cluster's procedure before recovery. If the finalizer is removed and the Pod disappears, the controller preserves its binding and blocks replacement. Confirm the old writer is fenced, pause the controller, move the retained workspace directory from its slot back to `data/workspaces/`, and clear the corresponding binding in `data/bindings/` before resuming launches. Before replacing the session PVC or uninstalling a backend, drain its workspaces and warm pods while the controller is running, so that it can clear their finalizers.
+Stop, idle cleanup, eviction, replacement and archive all keep the data. The controller never deletes session state. Each pod carries the `paseo.dev/session-writer` finalizer. When a bound pod is deleted, the controller waits for Kubernetes to report that the main container has terminated. Only then does it move the state back to `workspaces/`, clear the binding and remove the finalizer. A replacement pod cannot bind the workspace while the binding names another pod. A node partition or loss, or a grace-0 force delete, can leave termination unconfirmed. The controller then reports the pod as stuck after 10 minutes and keeps the finalizer. Follow [Recover a sandbox stuck in Terminating](#recover-a-sandbox-stuck-in-terminating). If someone removes the finalizer by hand anyway and the pod disappears, the controller keeps its binding and blocks the workspace. In that case, pause the controller, move the retained workspace directory from its slot back to `data/workspaces/`, clear the binding in `data/bindings/`, and resume. Before replacing the session PVC or uninstalling a backend, drain its workspaces and warm pods while the controller is running, so that it can clear their finalizers.
 
 To upgrade, add `controllers.<id>.sessionStorage` to shared installation values, or `controller.sessionStorage` to direct Helm values. Helm rejects a backend without a claim reference. Pods created before the upgrade have no slot. Paseo asks you to stop and relaunch them, and their earlier conversations are not carried over automatically. To keep a conversation, export it from the old pod before stopping it. Then use the controller's stable workspace pod name, or the `paseo.dev/assignment` label of a claimed warm pod, as the key under `data/workspaces/` on the new claim. Import only that workspace's files into `claude/projects`, `codex/sessions` or `codex/archived_sessions` below that key, and preserve filenames, Claude project directory names and Codex dated paths. Give the workspace and harness parent directories UID 10001, the sandbox GID and mode 2710, and give the harness data directories the same ownership with mode 2770. Keep the original ownership of their contents. Keep the originals until a same-ID resume succeeds, and keep the backend release name and principal stable so that the controller resolves the same key.
 
@@ -393,15 +393,64 @@ The controller releases a slot only when the guest pod's `main` status reports `
 - **No new host pod is created for a guest pod that has already started.** If the host pod disappears and the guest pod is terminating or has a start time, the syncer deletes the guest pod instead of syncing it again. The finalizer then keeps the guest pod `Terminating`. A harness only runs after the guest pod is Ready, so a guest pod that holds session state always has a start time.
 - **Container status comes only from the host.** If the host pod is force-deleted, or the node is lost and PodGC removes the host pod, the guest pod keeps the last status the syncer copied. That status shows `main` running, so the slot stays bound and replacement stays blocked.
 
-There is a liveness gap. After a normal stop, the kubelet records the terminated status and then removes the host pod at once. If the syncer handles the removal first, the guest pod never gets the terminated status and stays `Terminating`. The workspace then cannot relaunch, even though its data is safe. To recover:
+Lab measured this on v0.8.2: 20 of 20 normal stops completed in 16 to 33 seconds, none stuck. A grace-0 force delete of the guest pod does get stuck. The host pod disappears, the guest status stays at `main` running, and the finalizer is never released. A lost node would most likely do the same. Recover such pods with the procedure below.
 
-1. Confirm in the host cluster that the host pod is gone, and that its node is healthy or has been fenced.
-2. Pause the controller.
-3. Move `data/slots/<pod>/<workspace>` back to `data/workspaces/<workspace>`.
-4. Remove `data/bindings/<workspace>` and the slot directory.
-5. Remove the guest finalizer and resume.
+### Recover a sandbox stuck in Terminating
 
-Without the host-side checks, do not remove the guest finalizer.
+The controller never releases a session writer it can't confirm stopped. A sandbox pod that has been Terminating for more than 10 minutes while still holding the `paseo.dev/session-writer` finalizer is reported in three places:
+
+- the controller log, on every sweep, with the pod, its UID, the workspace and the elapsed time;
+- a `SessionWriterUnconfirmed` Warning Event on the pod, at most once an hour (`kubectl describe pod <pod>`);
+- the workspace's sandbox status in **Kubernetes Sandbox → Workspaces**, shown as "Stuck stopping, ask an administrator".
+
+The workspace can't run again until an administrator confirms that the old writer is gone. Grace-0 force deletes and lost nodes cause this. Normal stops don't.
+
+1. **Identify the pod.** Note its name, UID and workspace:
+
+   ```sh
+   kubectl -n <namespace> get pod <pod> -o jsonpath='{.metadata.uid} {.metadata.labels.paseo\.dev/assignment} {.spec.nodeName}{"\n"}'
+   ```
+
+   A cold pod's workspace is its own name.
+
+2. **Prove that no writer remains.** Every check must pass before you continue.
+   - The pod's node is Ready, or has been fenced: powered off, or deleted after its machine was confirmed gone.
+   - On that node, the container runtime has no sandbox and no container, including stopped ones, for the pod. Without a vCluster, filter by the pod's UID:
+
+     ```sh
+     crictl pods --label io.kubernetes.pod.uid=<uid> -q
+     crictl ps -a --label io.kubernetes.pod.uid=<uid> -q
+     ```
+
+     Both must print nothing. From the API, `kubectl get --raw /api/v1/nodes/<node>/proxy/runningpods/` must not list the UID either.
+   - In a vCluster, the host pod has a different UID, which is gone once the host pod is. vCluster names host pods `<guest pod>-x-<guest namespace>-x-<vcluster>`, and keeps the prefix `<guest pod>-x-` even when it shortens a long name. Check on the host node by that prefix, which also matches stopped containers:
+
+     ```sh
+     crictl pods --name '^<guest pod>-x-' -q
+     crictl ps -a -o json | jq -r '.containers[] | select(.labels["io.kubernetes.pod.name"] | startswith("<guest pod>-x-")) | .id'
+     ```
+
+     Both must print nothing. In vCluster's multi-namespace mode, host pods keep the guest pod's name, so match `^<guest pod>$` and the exact name instead of the prefix. Also check that no pod in the host namespace has the `vcluster.loft.sh/object-uid` annotation set to the guest UID.
+
+3. **Preview the release.** The command runs inside the controller pod and changes nothing with `--dry-run`:
+
+   ```sh
+   kubectl -n <namespace> exec deploy/<controller> -- node /controller/retire-fenced.mjs --pod <pod> --uid <uid> --dry-run
+   ```
+
+   It refuses a different UID, a pod of another controller, a pod that isn't stuck yet, and a pod the controller can release on its own.
+
+4. **Release it.**
+
+   ```sh
+   kubectl -n <namespace> exec deploy/<controller> -- node /controller/retire-fenced.mjs --pod <pod> --uid <uid> --confirm-writer-stopped
+   ```
+
+   The command does what a normal stop does. It moves `data/slots/<pod>/<workspace>` back to `data/workspaces/<workspace>` and removes the binding and the empty slot. It stops instead of overwriting an existing `data/workspaces/<workspace>`. Then it releases the finalizer, with UID and resource version preconditions. It never deletes session data. The pod disappears within seconds.
+
+5. **Continue or archive.** The workspace's next launch resumes the same Claude and Codex sessions on a new pod. You can also archive the workspace in Paseo as usual.
+
+If the command fails before its `storage-retired` step, nothing has changed. If it fails after that step, for example because the pod changed, the session state is already back in `data/workspaces/` and the binding is gone, but the finalizer is still held. That state is safe: the workspace can't start a new pod while the old one is Terminating. Run the command again after fixing the cause; every step is safe to repeat. Don't remove the finalizer by hand, because the controller then keeps the workspace's binding and blocks the workspace.
 
 ### Lifecycle
 

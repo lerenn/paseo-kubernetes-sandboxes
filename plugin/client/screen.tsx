@@ -49,6 +49,8 @@ const statusLabels = {
   running: "Running",
   starting: "Starting",
   stopping: "Stopping",
+  // An administrator must confirm the old pod's writer is gone; see the stuck-Terminating runbook.
+  stuck: "Stuck stopping, ask an administrator",
   failed: "Failed",
   absent: "No sandbox",
   unknown: "Unavailable",
@@ -489,7 +491,7 @@ export function SandboxScreen({ theme, layout }: PluginScreenProps) {
                                 choose(row.id, route?.connection.id ?? gateway?.id ?? standardConnectionId, chosen?.id);
                               }} />
                           )}
-                          {route && hasSandbox && row.sandbox !== "stopping" && !confirming && (
+                          {route && hasSandbox && row.sandbox !== "stopping" && row.sandbox !== "stuck" && !confirming && (
                             <Button theme={theme} label="Stop sandbox" accessibilityLabel={rowActionLabel("Stop sandbox")} disabled={busy || !isConfigured(route.connection)}
                               onPress={() => { setSelection(null); if (revision) setConfirmation({ id: row.id, revision }); }} />
                           )}

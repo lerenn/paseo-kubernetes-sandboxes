@@ -16,7 +16,7 @@ import { checkRoutingChange } from "./server/routing.js";
 
 function state(sandbox: SandboxStatus): SandboxState {
   if (!sandbox) return "absent";
-  if (sandbox.deleting) return "stopping";
+  if (sandbox.deleting) return sandbox.stuckTerminatingSeconds === undefined ? "stopping" : "stuck";
   if (sandbox.phase === "Failed" || sandbox.phase === "Succeeded") return "failed";
   return sandbox.ready ? "running" : "starting";
 }

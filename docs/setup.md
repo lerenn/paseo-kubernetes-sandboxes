@@ -29,12 +29,12 @@
 From the release checkout, install the Gateway first so the issuer exists before the backend requests its certificate. Use the controller key as the backend release name for generated routing.
 
 ```sh
-chart=https://github.com/lerenn/paseo-kubernetes-sandboxes/releases/download/v0.8.5/paseo-sandbox-controller-0.8.5.tgz
+chart=https://github.com/lerenn/paseo-kubernetes-sandboxes/releases/download/v0.8.6/paseo-sandbox-controller-0.8.6.tgz
 scripts/helm-installation values.yaml gateway upgrade --install gateway "$chart" --wait
 scripts/helm-installation values.yaml standard upgrade --install standard "$chart" --wait
 ```
 
-Keep the Gateway, every backend and the Paseo plugin on the same release. From v0.8.5 they negotiate a sandbox API level on every request:
+Keep the Gateway, every backend and the Paseo plugin on the same release. From v0.8.6 they negotiate a sandbox API level on every request:
 
 - Each request names the level it is written in.
 - The responder serves that level and echoes it, or refuses before acting, with an error that names both sides. The Gateway reports a controller mismatch to Paseo as HTTP 502 and refuses a plugin it can't serve with HTTP 409, and logs both.
@@ -51,7 +51,7 @@ Run the [launch preflight](#launch-preflight) before enabling workspace launches
 
 ## Paseo user setup
 
-1. On the daemon host running Paseo 0.18.0+ and Node.js 22+, run `paseo plugin install git:lerenn/paseo-kubernetes-sandboxes:plugin --ref v0.8.5`.
+1. On the daemon host running Paseo 0.18.0+ and Node.js 22+, run `paseo plugin install git:lerenn/paseo-kubernetes-sandboxes:plugin --ref v0.8.6`.
 2. Open **Kubernetes Sandbox → Gateway → Set up Gateway**. Enter the private HTTPS URL and the absolute token file path on the daemon. If the Gateway uses a private CA, enter its CA file path. Select **Check connection**, then **Save Gateway**.
 3. Create a test workspace and choose **Standard** under **Execution**. Start an agent or terminal, verify the checkout is accessible, and confirm the pod status under **Kubernetes Sandbox → Workspaces**.
 

@@ -189,6 +189,8 @@ export async function sessionStorage(root, { uid, gid, directorySync = "fsync" }
       await move(workspace(name), target, workspaces, parent);
     },
     retire,
+    // The pod a workspace's session state is bound to, or undefined.
+    boundPod: (name) => activeSlot(name),
     // A missing Pod object is insufficient evidence to fence a bound writer.
     async unboundOrphans(livePods) {
       const bound = new Set();
