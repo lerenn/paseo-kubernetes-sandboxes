@@ -19,6 +19,9 @@ export type HookDeps = {
   startTimeoutMs?: number;
   // The daemon log (cold starts and their reason).
   log?: (message: string) => void;
+  // Waits up to `budgetMs` for the workspace's daemon-side setup: nothing left to wait for, or the
+  // launcher options to wait for the rest. Throws when setup failed.
+  setup?(budgetMs: number): Promise<{ stateFile: string; timeoutSeconds: number } | undefined>;
 };
 
 export type LaunchInput = {
@@ -29,6 +32,8 @@ export type LaunchInput = {
   allowUnassigned?: boolean;
   // Never create a sandbox for this launch (worktree teardown after the workspace was archived).
   reuseOnly?: boolean;
+  // The agent provider, for agent launches.
+  provider?: string;
 };
 
 // Returns the wrap for an opted-in workspace, creating its sandbox if needed. `undefined` means run locally.
@@ -102,7 +107,11 @@ export async function wrapFor(deps: HookDeps, input: LaunchInput): Promise<Wrap 
     // Fail the launch: running unwrapped would silently leave the sandbox.
     throw new Error(`Kubernetes Sandbox could not start the sandbox: ${e instanceof Error ? e.message : "unknown error"}`);
   }
+  // The pod may already run (it mounts the worktree, but no process ran there yet); its command waits
+  // for setup, here within the hook's budget and then in the launcher.
+  const setup = input.reuseOnly ? undefined : await deps.setup?.(Math.max(0, deadline - Date.now()));
   return buildWrap(connection, input.workspaceId, {
+    ...(setup && { setup }),
     profile: workspace.profile,
     privileged,
     cwd: input.cwd,

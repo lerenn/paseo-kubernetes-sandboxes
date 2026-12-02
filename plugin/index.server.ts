@@ -15,6 +15,8 @@ import { createReservationStore } from "./server/prepared-worktree.js";
 import { configureSafeGit, trustFileName } from "./server/safe-git.js";
 import { checkRoutingChange } from "./server/routing.js";
 import { withDaemonPaths } from "./server/mount-view.js";
+import { createSetupGate, setupFor, shortWaitSeconds, type SetupJob } from "./server/worktree-setup.js";
+import { resolveRepo } from "./server/repo.js";
 
 function state(sandbox: SandboxStatus): SandboxState {
   if (!sandbox) return "absent";
@@ -36,6 +38,16 @@ export default function contribute(server: PluginServerContext) {
   configureSafeGit({ trustFile: trustFileName(paseoHome) });
   const worktreesBase = join(paseoHome, "worktrees");
   const reservations = createReservationStore(worktreesBase);
+  const setupGate = createSetupGate();
+  // The configured setup for a workspace's checkout and execution profile, if any.
+  async function setupJob(config: Configuration, workspaceId: string, cwd: string): Promise<SetupJob | undefined> {
+    const route = workspaceRoute(config, workspaceId);
+    if (!route?.workspace.profile || !config.worktreeSetup.length) return undefined;
+    const repo = await resolveRepo(cwd);
+    const sourceCheckout = repo.gitDir ? dirname(repo.gitDir) : repo.root;
+    const entry = await setupFor(config.worktreeSetup, { sourceCheckout, profile: `${route.workspace.connectionId}/${route.workspace.profile}` });
+    return entry && { worktree: repo.root, sourceCheckout, entry };
+  }
   const planner = createWarmPlanner({
     configuration, store: reservations, stateDirectory: join(worktreesBase, ".sandbox-reservations"),
   });
@@ -93,6 +105,12 @@ export default function contribute(server: PluginServerContext) {
     if (gate && !input.reuseOnly && !input.allowUnassigned) await reservations.awaitReady(input.cwd, 10_000);
     const startTimeoutMs = () => Math.max(1_000, 25_000 - (Date.now() - started));
     if (!input.workspaceId) return undefined;
+    const workspaceId = input.workspaceId;
+    // Claude waits for a harness that is slow to start; other providers give up after about 30 s, so
+    // their launcher stops earlier with a message saying why.
+    const setup = (budgetMs: number) => setupGate.check(workspaceId, {
+      budgetMs, ...(input.provider !== undefined && input.provider !== "claude" && { waitSeconds: shortWaitSeconds }),
+    });
     routingOperations++;
     try {
       if (save && save.expires > Date.now() && (await settings.read()).revision === save.revision) {
@@ -101,12 +119,12 @@ export default function contribute(server: PluginServerContext) {
       const config = await configuration();
       const id = input.workspaceId;
       if (config.workspaces.some((workspace) => workspace.id === id) || config.localWorkspaces.includes(id)) {
-        return await wrapFor({ configuration: async () => config, startTimeoutMs: startTimeoutMs() }, input);
+        return await wrapFor({ configuration: async () => config, startTimeoutMs: startTimeoutMs(), setup }, input);
       }
       const workspace = await paseo.workspaces.ref(id).refresh();
       if (!workspace) throw new Error("Kubernetes Sandbox could not read the workspace execution route.");
       const effective = withWorkspaceExecution(config, [workspace]);
-      return await wrapFor({ configuration: async () => effective, startTimeoutMs: startTimeoutMs() }, input);
+      return await wrapFor({ configuration: async () => effective, startTimeoutMs: startTimeoutMs(), setup }, input);
     } finally {
       routingOperations--;
     }
@@ -243,6 +261,7 @@ export default function contribute(server: PluginServerContext) {
         env: request.env,
         wrap: request.wrap,
         allowUnassigned: request.purpose === "history",
+        provider: request.provider,
       }, paseo);
       return wrap ? { ...request, wrap } : undefined;
     }),
@@ -263,11 +282,19 @@ export default function contribute(server: PluginServerContext) {
     // Claim the warm pod as soon as the workspace exists, while its checkout finishes moving to
     // the base; launches still wait for the checkout.
     server.addHook("workspace.create.after", async ({ workspace }, { paseo }) => {
+      // Start the configured setup now, without holding the hook: it runs once the checkout reached its
+      // base, before anything ran in it. Launches wait for it.
+      const job = (async () => {
+        const config = withWorkspaceExecution(await configuration(), [workspace]);
+        return setupJob(config, workspace.id, workspace.cwd);
+      })();
+      void setupGate.schedule(workspace.id, job, () => reservations.whenMoved(workspace.cwd)).catch(() => undefined);
       if (!await reservations.pendingFor(workspace.cwd)) return;
       await launch({ workspaceId: workspace.id, cwd: workspace.cwd, env: {} }, paseo, { gate: false }).catch(() => undefined);
     }),
     server.addHook("workspace.archive.after", async ({ workspace }) => {
       void reservations.forget(workspace.cwd).catch(() => undefined);
+      void setupGate.forget(workspace.id).catch(() => undefined);
       const route = workspaceRoute(withWorkspaceExecution(await configuration(), [workspace]), workspace.id);
       if (!route || !isConfigured(route.connection)) return;
       await stopSandbox(route.connection, workspace.id).catch(() => {

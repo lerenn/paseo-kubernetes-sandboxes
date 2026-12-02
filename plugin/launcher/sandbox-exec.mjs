@@ -14,7 +14,7 @@
 //   --setup-timeout S  give up waiting for it after S seconds
 //
 // Only Node built-ins are used. A terminal on stdin/stdout gets a real TTY in the sandbox, with window resizes.
-import { readFileSync } from "node:fs";
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { connect } from "node:http2";
 
 const REQUEST = { START: 0, STDIN: 1, RESIZE: 2, EOF: 3, SIGNAL: 4 };
@@ -81,13 +81,24 @@ if (options.setupState) {
     if (record?.state === "done") break;
     if (record?.state === "failed") fail(record.message || "workspace setup failed", 1);
     const elapsed = Math.round((Date.now() - (Date.parse(record?.startedAt) || started)) / 1000);
-    if (Date.now() - started >= limit) fail(`workspace setup did not finish in ${Math.round(limit / 1000)} s`, 1);
+    if (Date.now() - started >= limit) {
+      fail(`workspace setup is still running (${elapsed} s). Retry, or send your message again, when the workspace shows Ready.`, 1);
+    }
     if (Date.now() - said >= 15_000) {
       said = Date.now();
       process.stderr.write(`Kubernetes Sandbox: workspace setup in progress (${elapsed} s)… this starts when it finishes.\n`);
     }
     await new Promise((resolve) => setTimeout(resolve, 1000));
   }
+  // From here a sandbox process runs against the worktree: setup must never run there again
+  // automatically, since its content is no longer only committed content.
+  try {
+    const record = JSON.parse(readFileSync(options.setupState, "utf8"));
+    if (!record.touched) {
+      writeFileSync(`${options.setupState}.${process.pid}`, JSON.stringify({ ...record, touched: true }), { mode: 0o600 });
+      renameSync(`${options.setupState}.${process.pid}`, options.setupState);
+    }
+  } catch {}
 }
 
 const tty = Boolean(process.stdin.isTTY && process.stdout.isTTY);

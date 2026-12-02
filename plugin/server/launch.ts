@@ -8,7 +8,9 @@ export type Wrap = [string, ...string[]];
 export function buildWrap(
   c: Connection,
   workspaceId: string,
-  opts: { cwd: string; envNames: string[]; profile: string; privileged?: boolean },
+  opts: { cwd: string; envNames: string[]; profile: string; privileged?: boolean;
+    // The workspace's daemon-side setup state, which the launcher waits for and then marks touched.
+    setup?: { stateFile: string; timeoutSeconds: number } },
 ): Wrap {
   return [
     // Paseo evaluates the server bundle without a source directory. Keep the launcher in the wrap
@@ -31,6 +33,7 @@ export function buildWrap(
     ...(opts.privileged === undefined ? [] : ["--privileged", String(opts.privileged)]),
     "--cwd",
     opts.cwd,
+    ...(opts.setup ? ["--setup-state", opts.setup.stateFile, "--setup-timeout", String(opts.setup.timeoutSeconds)] : []),
     ...opts.envNames.flatMap((n) => ["--env", n]),
     "--",
   ];

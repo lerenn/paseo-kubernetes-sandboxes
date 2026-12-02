@@ -27,6 +27,8 @@ export type SetupState = {
   message?: string;
   // A sandbox process has run against the worktree: its content is no longer only committed content.
   touched?: boolean;
+  // How long terminals, commands and Claude wait for it in the launcher.
+  timeoutSeconds?: number;
 };
 
 // "github.com/org/repo" from https, ssh and scp-style Git URLs.
@@ -63,7 +65,7 @@ export async function readSetupState(file: string): Promise<SetupState | undefin
   try { return JSON.parse(await readFile(file, "utf8")) as SetupState; } catch { return undefined; }
 }
 
-async function writeSetupState(file: string, state: SetupState) {
+export async function writeSetupState(file: string, state: SetupState) {
   await mkdir(dirname(file), { recursive: true, mode: 0o700 });
   await writeFile(`${file}.tmp`, JSON.stringify(state), { mode: 0o600 });
   await rename(`${file}.tmp`, file);
@@ -107,7 +109,8 @@ export function runWorktreeSetup(
       return state;
     }
     const startedAt = new Date().toISOString();
-    await writeSetupState(file, { state: "pending", startedAt });
+    const timeoutSeconds = entry.timeoutSeconds;
+    await writeSetupState(file, { state: "pending", startedAt, timeoutSeconds });
     const result = await new Promise<SetupState>((resolve) => {
       const [executable, ...args] = entry.command;
       const child = spawn(executable!, args, {
@@ -123,7 +126,7 @@ export function runWorktreeSetup(
       }, entry.timeoutSeconds * 1000);
       const finish = (message?: string) => {
         clearTimeout(timer);
-        resolve({ state: message === undefined ? "done" : "failed", startedAt, finishedAt: new Date().toISOString(),
+        resolve({ state: message === undefined ? "done" : "failed", startedAt, timeoutSeconds, finishedAt: new Date().toISOString(),
           ...(message !== undefined && { message }) });
       };
       child.on("error", (error) => finish(`Workspace setup could not start ${executable}: ${error.message}`));
@@ -153,3 +156,76 @@ export async function settleInterrupted(file: string) {
       message: "Workspace setup was interrupted (the daemon restarted). Retry it from Kubernetes Sandbox → Workspaces." });
   }
 }
+
+export type SetupJob = { worktree: string; sourceCheckout: string; entry: WorktreeSetupEntry };
+// Launchers of agents whose provider gives up on a slow start by itself (Codex: 3 attempts of 30 s)
+// wait less, so the user sees why instead of the provider's timeout.
+export const shortWaitSeconds = 25;
+
+// Schedules setup for new workspaces and holds launches until it is done.
+export function createSetupGate({ home = homedir() }: { home?: string } = {}) {
+  const scheduled = new Map<string, Promise<SetupState | undefined>>();
+  const sleep = (ms: number) => new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), Math.max(0, ms)));
+  function track(workspaceId: string, run: Promise<SetupState | undefined>) {
+    scheduled.set(workspaceId, run);
+    void run.finally(() => { if (scheduled.get(workspaceId) === run) scheduled.delete(workspaceId); });
+    return run;
+  }
+  return {
+    stateFile: (workspaceId: string) => setupStateFile(workspaceId, home),
+    // A new workspace: `job` is its configured setup, if any; it runs once `ready` (the checkout is in
+    // place) resolves. Not awaited by the hook; launches see it as pending from the start.
+    schedule(workspaceId: string, job: Promise<SetupJob | undefined>, ready: () => Promise<void>) {
+      const file = setupStateFile(workspaceId, home);
+      return track(workspaceId, (async () => {
+        const found = await job.catch(() => undefined);
+        if (!found) return undefined;
+        const startedAt = new Date().toISOString();
+        await writeSetupState(file, { state: "pending", startedAt, timeoutSeconds: found.entry.timeoutSeconds });
+        try {
+          await ready();
+        } catch (error) {
+          const state: SetupState = { state: "failed", startedAt, finishedAt: new Date().toISOString(),
+            message: `Workspace setup could not start: ${error instanceof Error ? error.message : "unknown error"}` };
+          await writeSetupState(file, state);
+          return state;
+        }
+        return runWorktreeSetup({ workspaceId, home, ...found });
+      })());
+    },
+    retry(workspaceId: string, job: SetupJob) {
+      return track(workspaceId, runWorktreeSetup({ workspaceId, home, retry: true, ...job }));
+    },
+    forget(workspaceId: string) {
+      scheduled.delete(workspaceId);
+      return forgetSetup(setupStateFile(workspaceId, home));
+    },
+    status: (workspaceId: string) => readSetupState(setupStateFile(workspaceId, home)),
+    // Before a launch: nothing to wait for (undefined), a failure (throws), or the launcher options to
+    // wait for a setup still running after `budgetMs`.
+    async check(workspaceId: string, { budgetMs, waitSeconds }: { budgetMs: number; waitSeconds?: number }) {
+      const file = setupStateFile(workspaceId, home);
+      const inFlight = scheduled.get(workspaceId);
+      let state = await readSetupState(file);
+      // No record and nothing scheduled: a workspace without setup, or one from before setup existed.
+      if (!state && !inFlight) return undefined;
+      if (!state || state.state === "pending") {
+        if (!inFlight) {
+          await settleInterrupted(file);
+          state = await readSetupState(file);
+        } else {
+          const outcome = await Promise.race([inFlight.then((result) => ({ result })), sleep(budgetMs)]);
+          // The job found no setup to run.
+          if (outcome && !outcome.result) return undefined;
+          state = outcome?.result ?? await readSetupState(file);
+        }
+      }
+      if (!state || state.state === "pending") {
+        return { stateFile: file, timeoutSeconds: waitSeconds ?? state?.timeoutSeconds ?? 600 };
+      }
+      if (state.state === "failed") throw new Error(state.message ?? "Workspace setup failed.");
+      return undefined;
+    },
+  };
+}
+export type SetupGate = ReturnType<typeof createSetupGate>;

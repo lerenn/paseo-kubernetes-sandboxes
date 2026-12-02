@@ -218,3 +218,16 @@ test("a cold start is logged with the controller's reason; a warm claim is not",
   assert.equal(logs.length, 1);
   assert.match(logs[0]!, /started cold: the warm pod was built before its credentials\/provider files changed\.$/);
 });
+
+test("a launch waits for workspace setup in its launcher, fails with it, and teardown never waits", async () => {
+  const pending = async () => ({ stateFile: "/state/w1.json", timeoutSeconds: 25 });
+  const wrap = await wrapFor({ ...deps, setup: pending }, launch);
+  assert.deepEqual(wrap?.slice(wrap.indexOf("--cwd"), wrap.indexOf("--env")),
+    ["--cwd", "/wt/a/sub", "--setup-state", "/state/w1.json", "--setup-timeout", "25"]);
+  assert.ok(!(await wrapFor({ ...deps, setup: async () => undefined }, launch))?.includes("--setup-state"));
+  await assert.rejects(wrapFor({ ...deps, setup: async () => { throw new Error("Workspace setup failed (exit 3)."); } }, launch),
+    /Workspace setup failed \(exit 3\)/);
+  const teardown = await wrapFor({ ...deps, setup: pending, status: async () => ({ ready: true, profile: "standard" }) as never },
+    { ...launch, reuseOnly: true });
+  assert.ok(teardown && !teardown.includes("--setup-state"));
+});
