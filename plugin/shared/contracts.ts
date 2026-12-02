@@ -55,11 +55,31 @@ export const workspaceRow = z.object({
   assignedConnection: z.string().optional(),
   createdWithProfile: z.boolean(),
   sandbox: sandboxState,
+  setup: z.lazy(() => workspaceSetup).optional(),
 });
 export const workspacesList = defineRpc({
   name: "workspaces.list",
   input: z.object({}),
   output: z.object({ workspaces: z.array(workspaceRow) }),
+});
+
+// The daemon-side setup of a workspace (server/worktree-setup.ts); absent when none was configured.
+export const workspaceSetup = z.object({
+  state: z.enum(["pending", "done", "failed"]),
+  message: z.string().max(8192).optional(),
+  startedAt: z.string().max(64),
+});
+export type WorkspaceSetup = z.infer<typeof workspaceSetup>;
+export const workspaceSetupStatus = defineRpc({
+  name: "workspace.setup.status",
+  input: z.object({ workspaceId: z.string().min(1).max(200) }),
+  output: z.object({ setup: workspaceSetup.optional() }),
+});
+// Runs a failed setup again, with the command now configured for the workspace's repository.
+export const workspaceSetupRetry = defineRpc({
+  name: "workspace.setup.retry",
+  input: z.object({ workspaceId: z.string().min(1).max(200) }),
+  output: z.object({ setup: workspaceSetup }),
 });
 
 // Stops and removes a workspace's sandbox (it is recreated at the next launch).

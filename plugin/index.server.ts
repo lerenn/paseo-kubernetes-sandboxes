@@ -1,7 +1,7 @@
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { controllerCheck, executionOptions, prepareCheckout, prepareSettingsSave, profileMounts, readProfileMounts, setProfileMount, sandboxStop, workspacesList, type SandboxState } from "./shared/contracts.js";
+import { controllerCheck, executionOptions, prepareCheckout, prepareSettingsSave, profileMounts, readProfileMounts, setProfileMount, sandboxStop, workspaceSetupRetry, workspaceSetupStatus, workspacesList, type SandboxState, type WorkspaceSetup } from "./shared/contracts.js";
 import { isConfigured, workspaceRoute, sandboxSettings, type Configuration } from "./shared/settings.js";
 import { call, getSandbox, health, profiles, stopSandbox, type SandboxStatus } from "./server/controller.js";
 import { checkController } from "./server/check.js";
@@ -39,6 +39,11 @@ export default function contribute(server: PluginServerContext) {
   const worktreesBase = join(paseoHome, "worktrees");
   const reservations = createReservationStore(worktreesBase);
   const setupGate = createSetupGate();
+  // Once setup succeeded, and before launches proceed: start the workspace's sandbox with the submodules
+  // setup created, replacing a pod that doesn't mount them (nothing ran in it yet).
+  const startAfterSetup = (paseo: PaseoApi, workspaceId: string, cwd: string) => async () => {
+    await launch({ workspaceId, cwd, env: {} }, paseo, { gate: false, withSetup: false, timeoutMs: 5 * 60_000, replaceStale: true });
+  };
   // The configured setup for a workspace's checkout and execution profile, if any.
   async function setupJob(config: Configuration, workspaceId: string, cwd: string): Promise<SetupJob | undefined> {
     const route = workspaceRoute(config, workspaceId);
@@ -96,21 +101,23 @@ export default function contribute(server: PluginServerContext) {
   // Hold launches until the settings write changes the revision or the client disappears.
   let save: { revision: string; expires: number } | undefined;
   let routingOperations = 0;
-  async function launch(input: LaunchInput, paseo: PaseoApi, { gate = true } = {}) {
+  async function launch(input: LaunchInput, paseo: PaseoApi,
+    { gate = true, withSetup = true, timeoutMs = 25_000, replaceStale = false } = {}) {
     // A workspace adopted from a reserved checkout may still be moving to its base commit.
     // Nothing starts in it, sandboxed or local, until that is done. Teardown and history only
     // read or remove the workspace, so they are not held back (a failed workspace can be archived).
     // The gate and the sandbox start share Paseo's 30-second hook budget.
     const started = Date.now();
     if (gate && !input.reuseOnly && !input.allowUnassigned) await reservations.awaitReady(input.cwd, 10_000);
-    const startTimeoutMs = () => Math.max(1_000, 25_000 - (Date.now() - started));
+    const startTimeoutMs = () => Math.max(1_000, timeoutMs - (Date.now() - started));
     if (!input.workspaceId) return undefined;
     const workspaceId = input.workspaceId;
     // Claude waits for a harness that is slow to start; other providers give up after about 30 s, so
     // their launcher stops earlier with a message saying why.
-    const setup = (budgetMs: number) => setupGate.check(workspaceId, {
+    const setup = withSetup ? (budgetMs: number) => setupGate.check(workspaceId, {
       budgetMs, ...(input.provider !== undefined && input.provider !== "claude" && { waitSeconds: shortWaitSeconds }),
-    });
+    }) : undefined;
+    const options = { startTimeoutMs: startTimeoutMs(), ...(setup && { setup }), replaceStale };
     routingOperations++;
     try {
       if (save && save.expires > Date.now() && (await settings.read()).revision === save.revision) {
@@ -119,12 +126,12 @@ export default function contribute(server: PluginServerContext) {
       const config = await configuration();
       const id = input.workspaceId;
       if (config.workspaces.some((workspace) => workspace.id === id) || config.localWorkspaces.includes(id)) {
-        return await wrapFor({ configuration: async () => config, startTimeoutMs: startTimeoutMs(), setup }, input);
+        return await wrapFor({ configuration: async () => config, ...options }, input);
       }
       const workspace = await paseo.workspaces.ref(id).refresh();
       if (!workspace) throw new Error("Kubernetes Sandbox could not read the workspace execution route.");
       const effective = withWorkspaceExecution(config, [workspace]);
-      return await wrapFor({ configuration: async () => effective, startTimeoutMs: startTimeoutMs(), setup }, input);
+      return await wrapFor({ configuration: async () => effective, ...options }, input);
     } finally {
       routingOperations--;
     }
@@ -211,10 +218,31 @@ export default function contribute(server: PluginServerContext) {
           id: w.id, name: w.name, title: w.title ?? undefined, directory: w.workspaceDirectory ?? w.projectRootPath, sandbox,
           assignedProfile: route?.workspace.profile, assignedPrivilege: route?.workspace.privileged,
           assignedConnection: route?.connection.id, createdWithProfile: choice.success && choice.data !== "local",
+          setup: await setupSummary(w.id),
         };
       }),
     );
     return { workspaces: rows };
+  });
+  const setupSummary = async (workspaceId: string): Promise<WorkspaceSetup | undefined> => {
+    const recorded = await setupGate.status(workspaceId);
+    return recorded && { state: recorded.state, startedAt: recorded.startedAt, ...(recorded.message && { message: recorded.message }) };
+  };
+  server.handle(workspaceSetupStatus, async ({ workspaceId }) => ({ setup: await setupSummary(workspaceId) }));
+  server.handle(workspaceSetupRetry, async ({ workspaceId }, { paseo }) => {
+    const recorded = await setupGate.status(workspaceId);
+    if (recorded?.state !== "failed") throw new Error("Only a failed workspace setup can be retried.");
+    const workspace = await paseo.workspaces.ref(workspaceId).refresh();
+    const cwd = workspace?.workspaceDirectory;
+    if (!workspace || !cwd) throw new Error("Workspace is unavailable.");
+    const job = await setupJob(withWorkspaceExecution(await configuration(), [workspace]), workspaceId, cwd);
+    if (!job) throw new Error("No worktree setup is configured for this workspace's repository and profile any more.");
+    // Holds launches while it runs again, like the first run. Answer once it started (or was refused).
+    const run = setupGate.retry(workspaceId, job, startAfterSetup(paseo, workspaceId, cwd));
+    await Promise.race([run.catch(() => undefined), new Promise((resolve) => setTimeout(resolve, 2_000))]);
+    const setup = await setupSummary(workspaceId);
+    if (!setup) throw new Error("Workspace setup could not be retried.");
+    return { setup };
   });
   server.handle(sandboxStop, async ({ workspaceId, revision }, { paseo }) => {
     routingOperations++;
@@ -255,6 +283,7 @@ export default function contribute(server: PluginServerContext) {
       return prepared;
     }),
     server.addHook("agent.open.before", async ({ request }, { paseo }) => {
+      const notes: string[] = [];
       const wrap = await launch({
         workspaceId: request.workspaceId,
         cwd: request.cwd,
@@ -262,8 +291,10 @@ export default function contribute(server: PluginServerContext) {
         wrap: request.wrap,
         allowUnassigned: request.purpose === "history",
         provider: request.provider,
+        notes,
       }, paseo);
-      return wrap ? { ...request, wrap } : undefined;
+      if (!wrap) return undefined;
+      return { ...request, wrap, ...(notes.length && { appendSystemPrompt: [...(request.appendSystemPrompt ?? []), ...notes] }) };
     }),
     server.addHook("terminal.create.before", async ({ request }, { paseo }) => {
       const wrap = await launch({ workspaceId: request.workspaceId, cwd: request.cwd, env: request.env, wrap: request.wrap }, paseo);
@@ -288,7 +319,10 @@ export default function contribute(server: PluginServerContext) {
         const config = withWorkspaceExecution(await configuration(), [workspace]);
         return setupJob(config, workspace.id, workspace.cwd);
       })();
-      void setupGate.schedule(workspace.id, job, () => reservations.whenMoved(workspace.cwd)).catch(() => undefined);
+      void setupGate.schedule(workspace.id, job, () => reservations.whenMoved(workspace.cwd),
+        startAfterSetup(paseo, workspace.id, workspace.cwd)).catch(() => undefined);
+      // With setup, the sandbox starts once it finished: a warm pod claimed now would lack its submodules.
+      if (await job.catch(() => undefined)) return;
       if (!await reservations.pendingFor(workspace.cwd)) return;
       await launch({ workspaceId: workspace.id, cwd: workspace.cwd, env: {} }, paseo, { gate: false }).catch(() => undefined);
     }),

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildPod } from "./pod.mjs";
+import { buildPod, mountedSubmodules, submoduleAnnotation } from "./pod.mjs";
 
 const owner = { apiVersion: "v1", kind: "Service", name: "controller", uid: "service-uid" };
 const root = "/paseo/worktrees/demo";
@@ -305,4 +305,10 @@ test("submodule repositories get objects and refs writable, pod-local reflogs an
   assert.equal(parseSubmodules(Array.from({ length: 128 }, (_, i) => ({ module: `m${i}`, admin: "a" }))).length, 128);
   assert.equal(buildPod("sbx-a", "p", "standard", profile, { root: "/w/a", gitDir: git, git: { layout: "linked", admin: "a" } }, { name: "o", uid: "u" })
     .metadata.annotations["paseo.dev/git-submodules"], "");
+});
+
+test("a pod reports the submodules it mounts writable", () => {
+  const list = [{ module: "s0", admin: "wt" }, { module: "s0/modules/nest", admin: "wt1" }];
+  assert.deepEqual(mountedSubmodules(submoduleAnnotation(list)), ["s0", "s0/modules/nest"]);
+  assert.deepEqual(mountedSubmodules(""), []);
 });

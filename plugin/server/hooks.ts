@@ -1,6 +1,6 @@
 import { discoverSshFiles } from "./ssh-files.js";
 import { isConfigured, profileRequiredMessage, workspaceRoute, type Configuration } from "../shared/settings.js";
-import { ensureSandbox, getSandbox, profiles, type SandboxStart } from "./controller.js";
+import { ensureSandbox, getSandbox, profiles, stopSandbox, type SandboxStart } from "./controller.js";
 import { credentialRevision } from "./provider-files.js";
 import { syncCredentialMirror } from "./credential-mirror.js";
 import { resolveRepo, type RepoInfo } from "./repo.js";
@@ -9,7 +9,7 @@ import { buildWrap, forwardableEnv, type Wrap } from "./launch.js";
 export type HookDeps = {
   configuration(): Promise<Configuration>;
   repo?(cwd: string): Promise<RepoInfo>;
-  ensure?: (...args: Parameters<typeof ensureSandbox>) => Promise<SandboxStart | undefined | void>;
+  ensure?: (...args: Parameters<typeof ensureSandbox>) => Promise<Awaited<ReturnType<typeof ensureSandbox>> | void>;
   credentialRevision?: typeof credentialRevision;
   syncCredentials?: () => Promise<unknown>;
   status?: typeof getSandbox;
@@ -22,6 +22,10 @@ export type HookDeps = {
   // Waits up to `budgetMs` for the workspace's daemon-side setup: nothing left to wait for, or the
   // launcher options to wait for the rest. Throws when setup failed.
   setup?(budgetMs: number): Promise<{ stateFile: string; timeoutSeconds: number } | undefined>;
+  stop?: typeof stopSandbox;
+  // Right after setup, before anything ran in the worktree: replace a pod (such as a claimed warm pod)
+  // that doesn't mount the submodules setup created.
+  replaceStale?: boolean;
 };
 
 export type LaunchInput = {
@@ -34,6 +38,8 @@ export type LaunchInput = {
   reuseOnly?: boolean;
   // The agent provider, for agent launches.
   provider?: string;
+  // Collects short facts about the sandbox for the agent's system prompt.
+  notes?: string[];
 };
 
 // Returns the wrap for an opted-in workspace, creating its sandbox if needed. `undefined` means run locally.
@@ -55,6 +61,10 @@ export async function wrapFor(deps: HookDeps, input: LaunchInput): Promise<Wrap 
   if (!workspace.profile) throw new Error("Choose a profile for this workspace in Kubernetes Sandbox.");
   const privileged = workspace.privileged ?? (config.requireSandboxProfile ? false : undefined);
   const deadline = Date.now() + (deps.startTimeoutMs ?? 25_000);
+  // Setup creates submodule worktrees, whose Git metadata the pod mounts: wait for it first, keeping
+  // time to start the pod. Still running, the pod is started when it finishes (see the setup gate), and
+  // the launcher waits for both.
+  const setup = input.reuseOnly ? undefined : await deps.setup?.(Math.max(0, deadline - Date.now() - 12_000));
   let repo: RepoInfo;
   try {
     repo = await (deps.repo ?? resolveRepo)(input.cwd);
@@ -83,7 +93,7 @@ export async function wrapFor(deps: HookDeps, input: LaunchInput): Promise<Wrap 
     if (input.reuseOnly) {
       const sandbox = await (deps.status ?? getSandbox)(connection, input.workspaceId);
       if (!sandbox?.ready || sandbox.deleting || sandbox.profile !== workspace.profile) return undefined;
-    } else {
+    } else if (!setup) {
       const target = { ...connection, profile: workspace.profile };
       // Without a revision the controller still claims a matching warm pod by its published inventory.
       const revision = await (deps.credentialRevision ?? credentialRevision)(workspace.connectionId, workspace.profile)
@@ -93,23 +103,40 @@ export async function wrapFor(deps: HookDeps, input: LaunchInput): Promise<Wrap 
       if (repo.git.layout === "standalone") {
         console.error(`Kubernetes Sandbox: ${repo.root} is a standalone checkout, so Git in its sandbox is read-mostly: ` +
           "status, log, diff and branches work, but commits and fetches fail. Use a Paseo worktree to commit from a sandbox.");
+        input.notes?.push("This sandbox runs on a standalone checkout, so its Git metadata is read-mostly: status, log, " +
+          "diff and switching branches work, but commits and fetches fail. Ask the user to use a Paseo worktree to commit.");
       }
-      const start = await (deps.ensure ?? ensureSandbox)(
+      const ensure = () => (deps.ensure ?? ensureSandbox)(
         privileged === undefined ? target : { ...target, privileged },
-        input.workspaceId, { root: repo.root, gitDir: repo.gitDir, git: repo.git, ...(ssh && { ssh }) },
+        input.workspaceId!, { root: repo.root, gitDir: repo.gitDir, git: repo.git, ...(ssh && { ssh }) },
         { timeoutMs: deadline - Date.now(), ...(revision ? { credentialRevision: revision } : {}) },
       );
-      if (start && "cold" in start) {
-        (deps.log ?? console.error)(`Kubernetes Sandbox: workspace ${input.workspaceId} (${workspace.profile}) started cold: ${start.cold}.`);
+      const logCold = (start: Awaited<ReturnType<typeof ensure>>) => {
+        if (start && "cold" in start) {
+          (deps.log ?? console.error)(`Kubernetes Sandbox: workspace ${input.workspaceId} (${workspace.profile}) started cold: ${start.cold}.`);
+        }
+        return start;
+      };
+      // A submodule initialized after the sandbox started has read-only Git metadata in it.
+      const missingFrom = (sandbox: Awaited<ReturnType<typeof ensure>>) => {
+        const mounted = sandbox ? sandbox.gitSubmodules : undefined;
+        return mounted && repo.git.layout === "linked" ? (repo.git.submodules ?? []).filter(({ module }) => !mounted.includes(module)) : [];
+      };
+      let missing = missingFrom(logCold(await ensure()));
+      if (missing.length && deps.replaceStale) {
+        await (deps.stop ?? stopSandbox)(connection, input.workspaceId);
+        missing = missingFrom(logCold(await ensure()));
+      }
+      if (missing.length) {
+        input.notes?.push(`Git in submodule${missing.length > 1 ? "s" : ""} ${missing.slice(0, 5).map(({ module }) => module).join(", ")}` +
+          `${missing.length > 5 ? ` and ${missing.length - 5} more` : ""} is read-only in this sandbox: it was set up after the sandbox started. ` +
+          "Ask the user to stop this workspace's sandbox (Kubernetes Sandbox → Workspaces) and relaunch to make it writable.");
       }
     }
   } catch (e) {
     // Fail the launch: running unwrapped would silently leave the sandbox.
     throw new Error(`Kubernetes Sandbox could not start the sandbox: ${e instanceof Error ? e.message : "unknown error"}`);
   }
-  // The pod may already run (it mounts the worktree, but no process ran there yet); its command waits
-  // for setup, here within the hook's budget and then in the launcher.
-  const setup = input.reuseOnly ? undefined : await deps.setup?.(Math.max(0, deadline - Date.now()));
   return buildWrap(connection, input.workspaceId, {
     ...(setup && { setup }),
     profile: workspace.profile,

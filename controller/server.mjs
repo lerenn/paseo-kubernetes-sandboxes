@@ -7,7 +7,7 @@ import { inCluster, kubeClient, KubernetesError, sandboxOperationError } from ".
 import { createPolicy, podProfileRevision, requireMcpRelay, sandboxName } from "./policy.mjs";
 import { readTLS, reloadTLS } from "./tls.mjs";
 import { createMountSelections, MountUpdateError } from "./profile-mounts.mjs";
-import { buildPod, keptEnvironmentFor, label, managedBy, requiredProfileMounts, sameGitAdmin } from "./pod.mjs";
+import { buildPod, keptEnvironmentFor, label, managedBy, mountedSubmodules, requiredProfileMounts, sameGitAdmin } from "./pod.mjs";
 import { claimOrCold, createReporter, createWarmPool, createWithSlot, strandedClaims } from "./warm-pool.mjs";
 import { slotWorkspace, stuckMessage, stuckTerminatingSeconds } from "./fencing.mjs";
 
@@ -136,6 +136,11 @@ function status(pod) {
     deleting: Boolean(pod.metadata.deletionTimestamp),
     // Which Git metadata the pod protects; absent from controllers before v0.8.10.
     ...("paseo.dev/git-layout" in pod.metadata.annotations && { gitLayout: pod.metadata.annotations["paseo.dev/git-layout"] }),
+    // The submodules whose Git metadata it mounts writable (by module path under .git/modules); one added
+    // later stays read-only in this pod.
+    ...("paseo.dev/git-submodules" in pod.metadata.annotations && {
+      gitSubmodules: mountedSubmodules(pod.metadata.annotations["paseo.dev/git-submodules"]),
+    }),
     // An administrator must confirm the old writer is gone before this workspace can run again.
     ...(stuck !== undefined && { stuckTerminatingSeconds: stuck }),
   };

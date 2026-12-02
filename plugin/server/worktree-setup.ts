@@ -91,8 +91,10 @@ const running = new Map<string, Promise<SetupState>>();
 // Runs the setup once for a workspace, or returns its recorded or in-flight result. A failure stays
 // failed until `retry`; a workspace any sandbox process has touched is never set up automatically.
 export function runWorktreeSetup(
-  { workspaceId, worktree, sourceCheckout, entry, retry = false, home = homedir() }:
-  { workspaceId: string; worktree: string; sourceCheckout: string; entry: WorktreeSetupEntry; retry?: boolean; home?: string },
+  { workspaceId, worktree, sourceCheckout, entry, retry = false, home = homedir(), after }:
+  { workspaceId: string; worktree: string; sourceCheckout: string; entry: WorktreeSetupEntry; retry?: boolean; home?: string;
+    // Runs after the command succeeded, before setup is recorded done (and launches proceed).
+    after?: () => Promise<void> },
 ): Promise<SetupState> {
   const file = setupStateFile(workspaceId, home);
   const inFlight = running.get(file);
@@ -137,9 +139,18 @@ export function runWorktreeSetup(
           `${tail ? `:\n${tail}` : "."} Fix it, then retry from Kubernetes Sandbox → Workspaces.`);
       });
     });
+    let outcome = result;
+    if (result.state === "done" && after) {
+      try {
+        await after();
+      } catch (error) {
+        outcome = { ...result, state: "failed", message: "Workspace setup finished, but the sandbox could not start: " +
+          `${error instanceof Error ? error.message : "unknown error"}. Retry from Kubernetes Sandbox → Workspaces.` };
+      }
+    }
     // A launch may have marked the worktree touched meanwhile; keep that.
     const latest = await readSetupState(file);
-    const state = latest?.touched ? { ...result, touched: true } : result;
+    const state = latest?.touched ? { ...outcome, touched: true } : outcome;
     await writeSetupState(file, state);
     return state;
   })();
@@ -175,7 +186,7 @@ export function createSetupGate({ home = homedir() }: { home?: string } = {}) {
     stateFile: (workspaceId: string) => setupStateFile(workspaceId, home),
     // A new workspace: `job` is its configured setup, if any; it runs once `ready` (the checkout is in
     // place) resolves. Not awaited by the hook; launches see it as pending from the start.
-    schedule(workspaceId: string, job: Promise<SetupJob | undefined>, ready: () => Promise<void>) {
+    schedule(workspaceId: string, job: Promise<SetupJob | undefined>, ready: () => Promise<void>, after?: () => Promise<void>) {
       const file = setupStateFile(workspaceId, home);
       return track(workspaceId, (async () => {
         const found = await job.catch(() => undefined);
@@ -190,11 +201,11 @@ export function createSetupGate({ home = homedir() }: { home?: string } = {}) {
           await writeSetupState(file, state);
           return state;
         }
-        return runWorktreeSetup({ workspaceId, home, ...found });
+        return runWorktreeSetup({ workspaceId, home, ...found, ...(after && { after }) });
       })());
     },
-    retry(workspaceId: string, job: SetupJob) {
-      return track(workspaceId, runWorktreeSetup({ workspaceId, home, retry: true, ...job }));
+    retry(workspaceId: string, job: SetupJob, after?: () => Promise<void>) {
+      return track(workspaceId, runWorktreeSetup({ workspaceId, home, retry: true, ...job, ...(after && { after }) }));
     },
     forget(workspaceId: string) {
       scheduled.delete(workspaceId);

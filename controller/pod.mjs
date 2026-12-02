@@ -179,6 +179,9 @@ export function parseSubmodules(submodules) {
   return list;
 }
 export const submoduleAnnotation = (list) => list.map(({ module, admin }) => `${module}:${admin}`).join(",");
+// The module paths a pod's paseo.dev/git-submodules annotation lists.
+export const mountedSubmodules = (annotation) =>
+  annotation.split(",").filter(Boolean).map((entry) => entry.slice(0, entry.lastIndexOf(":")));
 
 export function parseGitLayout(git, gitDir) {
   const layout = git?.layout;

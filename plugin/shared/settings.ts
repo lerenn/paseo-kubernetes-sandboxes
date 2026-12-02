@@ -44,6 +44,17 @@ export const executionChoice = z.union([
   z.object({ connectionId: profileId, profile: profileId, privileged: z.boolean() }).strict(),
 ]);
 
+// Daemon-side worktree setup for a repository (server/worktree-setup.ts).
+export const worktreeSetupEntry = z.object({
+  // "host/owner/repo" matched on the source checkout's origin, or the source checkout's absolute path.
+  repository: z.string().trim().min(3).max(300),
+  // "<connection>/<profile>" pairs; all sandbox profiles when omitted.
+  profiles: z.array(z.string().regex(/^[a-z0-9]([-a-z0-9]*[a-z0-9])?\/[a-z0-9]([-a-z0-9]*[a-z0-9])?$/)).max(50).optional(),
+  // An argv list: no shell parses it.
+  command: z.array(z.string().min(1).max(4096)).min(1).max(64),
+  timeoutSeconds: z.number().int().min(10).max(7200).default(600),
+});
+
 export const settingsSchema = z.object({
   defaultExecution: executionChoice.nullable().default(null),
   requireSandboxProfile: z.boolean().default(false),
@@ -51,15 +62,7 @@ export const settingsSchema = z.object({
   connections: z.array(namedConnectionSchema).max(20).default([]),
   // Daemon-side worktree setup per repository (server/worktree-setup.ts). It runs repository code on the
   // daemon, so it only ever comes from here, never from a backend or from committed files.
-  worktreeSetup: z.array(z.object({
-    // "host/owner/repo" matched on the source checkout's origin, or the source checkout's absolute path.
-    repository: z.string().trim().min(3).max(300),
-    // "<connection>/<profile>" pairs; all sandbox profiles when omitted.
-    profiles: z.array(z.string().regex(/^[a-z0-9]([-a-z0-9]*[a-z0-9])?\/[a-z0-9]([-a-z0-9]*[a-z0-9])?$/)).max(50).optional(),
-    // An argv list: no shell parses it.
-    command: z.array(z.string().min(1).max(4096)).min(1).max(64),
-    timeoutSeconds: z.number().int().min(10).max(7200).default(600),
-  })).max(50).default([]),
+  worktreeSetup: z.array(worktreeSetupEntry).max(50).default([]),
   workspaces: z.array(z.object({
     id: z.string().min(1).max(200),
     connectionId: profileId.default(standardConnectionId),

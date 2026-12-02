@@ -138,3 +138,24 @@ test("the setup gate holds launches while setup runs, passes the rest to the lau
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("setup is done only once the sandbox started after it, and fails with it", async () => {
+  const { dir, worktree } = scratch();
+  try {
+    const entry = { repository: "x", command: ["true"], timeoutSeconds: 30 };
+    let started = false;
+    const ok = await runWorktreeSetup({ workspaceId: "w7", worktree, sourceCheckout: "/src", home: dir, entry,
+      after: async () => {
+        assert.equal((await readSetupState(setupStateFile("w7", dir)))?.state, "pending", "launches still wait");
+        started = true;
+      } });
+    assert.equal(ok.state, "done");
+    assert.ok(started);
+    const failed = await runWorktreeSetup({ workspaceId: "w8", worktree, sourceCheckout: "/src", home: dir, entry,
+      after: async () => { throw new Error("quota exceeded"); } });
+    assert.equal(failed.state, "failed");
+    assert.match(failed.message!, /sandbox could not start: quota exceeded/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
