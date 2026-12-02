@@ -150,3 +150,15 @@ test("mount rows carry generated names, groups and per-workspace placeholders", 
     ["Codex", "Codex archived sessions", "/home/paseo/.codex/archived_sessions", "rw"],
   ]);
 });
+
+test("SSH files in the shared home get their own group and names", async () => {
+  const { requiredProfileMounts } = await import("./pod.mjs");
+  const rows = requiredProfileMounts({
+    image: "i", worktree: { claimName: "home", basePath: "/w" },
+    sharedHome: { claimName: "home", mounts: ["id_ed25519", "known_hosts", "config", "allowed_signers"].map((file) => ({
+      subPath: `.paseo-sandbox/ssh/${file}`, mountPath: `/home/paseo/.ssh/${file}`, access: "ro" })) },
+  }).filter(({ kind }) => kind === "home");
+  assert.deepEqual(rows.map(({ group, name }) => [group, name]), [
+    ["SSH", "SSH key (id_ed25519)"], ["SSH", "SSH known hosts"], ["SSH", "SSH config"], ["SSH", "SSH allowed_signers"],
+  ]);
+});

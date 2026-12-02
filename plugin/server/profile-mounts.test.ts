@@ -105,6 +105,8 @@ test("mounts show required paths and approved add and remove controls with recre
   await settled(/▾ Workspace/);
   assert.match(display(), /\/home\/paseo\/src\/<repository>".*"read-only"/);
   assert.match(display(), /\/home\/paseo\/\.paseo\/worktrees\/<workspace>/);
+  // Workspace mixes read-only and writable mounts, so Git metadata is tagged writable.
+  assert.match(display(), /\/home\/paseo\/src\/<repository>\/\.git".*"writable"/);
   await press("Expand Claude mounts");
   await settled(/\(kept per workspace\).*\/home\/paseo\/\.claude\/projects/);
   assert.match(display(), /\/home\/paseo\/\.paseo-sandbox\/credentials\/\.claude\/\.credentials\.json.*\/home\/paseo\/\.claude\/\.credentials\.json/);
