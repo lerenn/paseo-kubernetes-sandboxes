@@ -382,8 +382,8 @@ export function createWarmPool({ kube, owner, selector, owns, storage, effective
           for await (const pod of list(principal, `${label.pool}=${profileName},!${label.assignment}`)) {
             if (!owns(pod, principal)) continue;
             const sshFiles = sshMounts(current.profile, paths.ssh).join(",");
-            // Built for this checkout, whatever its SSH files.
-            const forThisCheckout = checkoutMismatch(pod, paths, sshFiles).every((field) => field === "ssh-files");
+            // Built for this checkout, whatever its SSH files and submodule mounts.
+            const forThisCheckout = checkoutMismatch(pod, paths, sshFiles).every((field) => field === "ssh-files" || field === "git-submodules");
             const problem = !current.reservations.some(({ id }) => id === pod.metadata.labels?.[label.reservation])
               ? { reason: "reservation-gone" } : mismatch(pod, current, paths, revision, wanted, sshFiles);
             if (problem) {
@@ -407,7 +407,8 @@ export function createWarmPool({ kube, owner, selector, owns, storage, effective
         // The pod built for this checkout explains the miss; without one, the checkout had no warm pod.
         if (!own) return cold(skipped.length ? "no warm pod was built for this checkout" : "no warm pod was available for this profile");
         return cold(own.reason === "claimed-concurrently" ? "another launch claimed the warm pod"
-          : own.reason === "checkout-mismatch" ? "the warm pod was built with other SSH files"
+          : own.reason === "checkout-mismatch" ? `the warm pod was built with other ${own.detail.split(", ").map((field) =>
+            field === "ssh-files" ? "SSH files" : "submodule mounts").join(" and ")}`
           : own.reason === "revision-mismatch" ? `the warm pod was ${own.detail === olderController ? olderController : `built before its ${own.detail}`}`
           : describeDiscard(own));
       });

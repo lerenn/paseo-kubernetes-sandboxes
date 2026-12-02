@@ -500,3 +500,18 @@ test("a launch whose SSH files differ from its warm pod's starts cold and says s
   // The same files claim it.
   assert.ok(await pool.claim("daemon", "standard", "sbx-b", { ...paths, ssh: ["known_hosts", "id_ed25519"] }, rev("a")));
 });
+
+test("a launch whose submodules differ from its warm pod's starts cold and says so", async () => {
+  const kube = fakeKube();
+  const r = recorder();
+  const pool = createWarmPool({ kube, owner, storage, selector: "instance", owns: () => true, report: r.report });
+  const one = reservation(1);
+  await pool.publish("daemon", "standard", standard, [one], rev("a"));
+  ready(kube, standbys(kube)[0]);
+  const summaries = [];
+  const git = { ...one.git, submodules: [{ module: "s0", admin: one.git.admin }] };
+  assert.equal(await pool.claim("daemon", "standard", "sbx-a", { root: one.root, gitDir: one.gitDir, git }, rev("a"),
+    (s) => summaries.push(s)), null);
+  assert.deepEqual(summaries, ["the warm pod was built with other submodule mounts"]);
+  assert.deepEqual(r.reasons("skipped"), ["checkout-mismatch: git-submodules"]);
+});
