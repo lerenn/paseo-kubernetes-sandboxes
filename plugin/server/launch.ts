@@ -3,6 +3,11 @@ import type { Connection } from "../shared/settings.js";
 
 export type Wrap = [string, ...string[]];
 
+// The plugin's socket a launcher asks to start the sandbox again when Paseo respawns a harness
+// without running the launch hook (server/ensure-socket.ts). Unset where it couldn't be opened.
+let ensureSocket: string | undefined;
+export function setEnsureSocket(path: string | undefined) { ensureSocket = path; }
+
 // The wrap Paseo prepends to the command. It ends with `--` because Paseo appends the command directly.
 // The token is never in the wrap: the launcher reads it from the token file.
 export function buildWrap(
@@ -34,6 +39,7 @@ export function buildWrap(
     "--cwd",
     opts.cwd,
     ...(opts.setup ? ["--setup-state", opts.setup.stateFile, "--setup-timeout", String(opts.setup.timeoutSeconds)] : []),
+    ...(ensureSocket ? ["--ensure-socket", ensureSocket] : []),
     ...opts.envNames.flatMap((n) => ["--env", n]),
     "--",
   ];

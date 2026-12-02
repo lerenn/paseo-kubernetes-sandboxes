@@ -800,3 +800,8 @@ Changing a profile (resources, environment, mounts, sidecars) restarts the contr
 By default (`profileChange: graceful`) a pod in which a command is still running keeps serving, new commands included, and is replaced at the first launch after they all end. Set `profileChange: immediate` on a profile (or in the sandbox-wide block) for settings that must apply at once, such as a removed mount or a tightened security context: its pods are replaced at the next launch even while commands run in them. Stop a sandbox in Paseo to apply a change to it right away. Profile-change replacements don't count toward the crash-loop guard.
 
 Today a controller restart also ends the commands it was streaming, so after a profile change no command is running and the next launch replaces the pod.
+
+### When Paseo restarts an agent's process
+<a name="respawn"></a>
+
+Paseo can start an agent's harness again with the command it saved, for example when you send a message to an agent whose process ended, without running the plugin's launch hook. If the sandbox is gone by then (stopped, replaced after a crash, or never started after a profile change), the launcher asks the plugin, over a socket only the daemon user can open (`$PASEO_HOME/.kubernetes-sandbox/ensure.sock`), to start it again. The plugin runs the same launch as the hook, with all its checks, and the launcher retries once. If the plugin can't start it (for example the crash-loop guard holds it), the launcher prints why and exits 125. Agents opened before this release use their saved command without the socket until they are reopened.

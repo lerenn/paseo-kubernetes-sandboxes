@@ -1,0 +1,122 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createSecureServer } from "node:http2";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { serveEnsureSocket } from "./ensure-socket.js";
+
+const launcher = new URL("../launcher/sandbox-exec.mjs", import.meta.url).pathname;
+
+// A Gateway that answers exec with 409 "Sandbox is not ready." until the sandbox exists, then runs it.
+async function fakeGateway(dir: string, state: { ready: boolean; execs: number }) {
+  execFileSync("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+    "-keyout", "key.pem", "-out", "cert.pem", "-days", "1", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1"],
+  { cwd: dir, stdio: "ignore" });
+  const server = createSecureServer({ key: readFileSync(join(dir, "key.pem")), cert: readFileSync(join(dir, "cert.pem")) });
+  server.on("stream", (stream, headers) => {
+    if (headers[":path"] === "/v1/gateway/healthz") {
+      stream.respond({ ":status": 200, "content-type": "application/json" });
+      return void stream.end(JSON.stringify({ ok: true, type: "gateway" }));
+    }
+    state.execs++;
+    if (!state.ready) {
+      stream.respond({ ":status": 409, "content-type": "application/json", "x-paseo-sandbox-api": "2" });
+      return void stream.end(JSON.stringify({ error: "Sandbox is not ready." }));
+    }
+    stream.respond({ ":status": 200, "x-paseo-sandbox-api": "2" });
+    const frame = (type: number, payload: Buffer) => {
+      const header = Buffer.alloc(5);
+      header[0] = type;
+      header.writeUInt32BE(payload.length, 1);
+      return Buffer.concat([header, payload]);
+    };
+    stream.write(frame(1, Buffer.from("hello\n")));
+    stream.end(frame(3, Buffer.from([0])));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return { server, url: `https://127.0.0.1:${(server.address() as AddressInfo).port}/`, ca: join(dir, "cert.pem") };
+}
+
+function run(dir: string, url: string, ca: string, socket?: string) {
+  writeFileSync(join(dir, "token"), "a".repeat(43));
+  return new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
+    const child = spawn(process.execPath, [launcher, "--url", url, "--token-file", join(dir, "token"), "--ca-file", ca,
+      "--workspace", "w1", "--cwd", "/wt", ...(socket ? ["--ensure-socket", socket] : []), "--", "claude"],
+    { stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => { stdout += chunk; });
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    child.on("close", (code) => resolve({ code, stdout, stderr }));
+  });
+}
+
+test("a harness respawned without the launch hook starts its missing sandbox through the plugin and runs", async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "launcher-respawn-")));
+  const state = { ready: false, execs: 0 };
+  const gateway = await fakeGateway(dir, state);
+  const ensured: string[] = [];
+  const socket = await serveEnsureSocket(join(dir, "plugin"), async ({ workspaceId, cwd }) => {
+    ensured.push(`${workspaceId} ${cwd}`);
+    state.ready = true;
+  }, () => {});
+  try {
+    // Before: the sandbox is gone and the launcher exits 125, as on Lab.
+    const old = await run(dir, gateway.url, gateway.ca);
+    assert.equal(old.code, 125);
+    assert.match(old.stderr, /Sandbox is not ready\./);
+
+    // Now: it asks the plugin, which runs the launch, and the retried exec runs the harness.
+    const respawned = await run(dir, gateway.url, gateway.ca, socket!.path);
+    assert.equal(respawned.code, 0, respawned.stderr);
+    assert.equal(respawned.stdout, "hello\n");
+    assert.match(respawned.stderr, /Sandbox is not ready\. Starting the sandbox again/);
+    assert.deepEqual(ensured, ["w1 /wt"]);
+
+    // The plugin can't start it (the crash-loop guard, say): one clear failure, no loop.
+    state.ready = false;
+    socket!.close();
+    const refusing = await serveEnsureSocket(join(dir, "plugin"), async () => {
+      throw new Error("The sandbox crashed again (OOMKilled in main (limit 6Gi)) 2 min after it was restarted.");
+    }, () => {});
+    const before = state.execs;
+    const refused = await run(dir, gateway.url, gateway.ca, refusing!.path);
+    assert.equal(refused.code, 125);
+    assert.match(refused.stderr, /could not start the sandbox again: The sandbox crashed again/);
+    assert.equal(state.execs - before, 1, "no retry after the plugin refused");
+    await refusing!.close();
+  } finally {
+    await socket?.close().catch(() => undefined);
+    gateway.server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the launch socket is private to the daemon user and rejects malformed requests", async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "ensure-socket-")));
+  try {
+    const socket = (await serveEnsureSocket(join(dir, "plugin"), async () => {}, () => {}))!;
+    const { statSync } = await import("node:fs");
+    assert.equal(statSync(join(dir, "plugin")).mode & 0o777, 0o700);
+    assert.equal(statSync(socket.path).mode & 0o777, 0o600);
+    const { connect } = await import("node:net");
+    const ask = (line: string) => new Promise<string>((resolve) => {
+      const client = connect(socket.path);
+      let answer = "";
+      client.on("data", (chunk) => { answer += chunk; });
+      client.on("end", () => resolve(answer));
+      client.write(line + "\n");
+    });
+    assert.match(await ask("not json"), /Invalid request/);
+    assert.match(await ask(JSON.stringify({ workspaceId: "w", cwd: "relative" })), /Invalid request/);
+    assert.match(await ask(JSON.stringify({ workspaceId: "w", cwd: "/wt" })), /"ok":true/);
+    await socket.close();
+    // A path too long for a socket: no socket, and wraps don't carry it.
+    assert.equal(await serveEnsureSocket(join(dir, "x".repeat(120)), async () => {}, () => {}), undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
