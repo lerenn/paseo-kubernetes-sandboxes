@@ -162,7 +162,7 @@ jobs:
             --kubeconfig "$RUNNER_TEMP/e2e.kubeconfig" --wait 90s
           kind load docker-image paseo-controller:e2e --name e2e
           # Pull workspace images into the node before the test's readiness timers start.
-          for image in debian:bookworm-slim docker:28.5.2-dind; do
+          for image in buildpack-deps:bookworm-scm docker:28.5.2-dind; do
             docker exec e2e-control-plane crictl pull "$image" > /dev/null
           done
           node .github/scripts/e2e-warm-session.mjs "$RUNNER_TEMP/e2e.kubeconfig" e2e-control-plane paseo-controller:e2e | tee "$RUNNER_TEMP/e2e.log"
@@ -170,6 +170,9 @@ jobs:
           grep -q '^docker: warm claim kept UID' "$RUNNER_TEMP/e2e.log"
           grep -q '^standard: agent reached the MCP endpoint through the relay$' "$RUNNER_TEMP/e2e.log"
           grep -q '^docker: agent reached the MCP endpoint through the relay$' "$RUNNER_TEMP/e2e.log"
+          for check in standard docker "standard cold" "docker cold"; do
+            grep -q "^$check: sandbox Git metadata protected; commit, fetch and branch work$" "$RUNNER_TEMP/e2e.log"
+          done
           grep -q '^Warm pod session persistence end-to-end checks passed.$' "$RUNNER_TEMP/e2e.log"
   version:
     runs-on: ubuntu-latest

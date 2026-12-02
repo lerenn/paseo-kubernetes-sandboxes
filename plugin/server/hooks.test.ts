@@ -16,7 +16,7 @@ const config = { ...migrated, connections: migrated.connections.map((connection)
 
 const deps: HookDeps = {
   configuration: async () => config,
-  repo: async () => ({ root: "/wt/a", gitDir: "/repos/a/.git" }),
+  repo: async () => ({ root: "/wt/a", gitDir: "/repos/a/.git", git: { layout: "linked" as const, admin: "a" } }),
   ensure: async () => {},
   // Never read or write the developer's real provider files.
   syncCredentials: async () => {},
@@ -36,7 +36,7 @@ test("the wrap uses shared paths and forwards only environment names", async () 
     ensure: async (settings, workspace, paths) => {
       assert.equal(settings.profile, "standard");
       assert.equal(workspace, "w1");
-      assert.deepEqual(paths, { root: "/wt/a", gitDir: "/repos/a/.git" });
+      assert.deepEqual(paths, { root: "/wt/a", gitDir: "/repos/a/.git", git: { layout: "linked", admin: "a" } });
     },
   }, launch);
   assert.deepEqual(wrap?.slice(0, 3), [process.execPath, "--input-type=module", "-e"]);

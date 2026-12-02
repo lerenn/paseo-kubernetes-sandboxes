@@ -5,7 +5,7 @@ import { buildPod } from "./pod.mjs";
 const owner = { apiVersion: "v1", kind: "Service", name: "controller", uid: "service-uid" };
 const root = "/paseo/worktrees/demo";
 const profile = { image: "sandbox:test", worktree: { claimName: "shared", basePath: "/paseo/worktrees", subPath: "worktrees" } };
-const build = (id, spec = profile) => buildPod("sandbox", "daemon", id, spec, { root }, owner);
+const build = (id, spec = profile) => buildPod("sandbox", "daemon", id, spec, { root, git: { layout: "none" } }, owner);
 
 test("standard sandbox drops capabilities and has no Docker sidecar or service account token", () => {
   const { spec } = build("standard");
@@ -73,12 +73,12 @@ test("linked worktrees also mount their source checkout read-only, below the wri
   ]) {
     const profile = { image: "i", worktree: { claimName: "wt", basePath: "/home/paseo/.paseo/worktrees" }, repository };
     const pod = buildPod("sbx-a", "p", "standard", profile,
-      { root: "/home/paseo/.paseo/worktrees/abc/w", gitDir: "/home/paseo/src/github.com/org/repo/.git" }, { name: "o", uid: "u" });
+      { root: "/home/paseo/.paseo/worktrees/abc/w", gitDir: "/home/paseo/src/github.com/org/repo/.git", git: { layout: "linked", admin: "w" } }, { name: "o", uid: "u" });
     const mounts = pod.spec.containers[0].volumeMounts.filter(({ name }) => name === "repository");
     const prefix = repository.subPath ? "src/" : "";
-    assert.deepEqual(mounts, [
+    assert.deepEqual(mounts.slice(0, 2), [
       { name: "repository", mountPath: "/home/paseo/src/github.com/org/repo", subPath: `${prefix}github.com/org/repo`, readOnly: true },
-      { name: "repository", mountPath: "/home/paseo/src/github.com/org/repo/.git", subPath: `${prefix}github.com/org/repo/.git` },
+      { name: "repository", mountPath: "/home/paseo/src/github.com/org/repo/.git", subPath: `${prefix}github.com/org/repo/.git`, readOnly: true },
     ]);
     assert.equal(pod.spec.volumes.filter(({ name }) => name === "repository").length, 1);
   }
@@ -86,8 +86,8 @@ test("linked worktrees also mount their source checkout read-only, below the wri
 
 test("the source checkout is not mounted when it would expose a whole volume or other checkouts", () => {
   const sourceMounts = (profile, root, gitDir) => buildPod("sbx-a", "p", "standard", { image: "i", ...profile },
-    { root, gitDir }, { name: "o", uid: "u" }).spec.containers[0].volumeMounts
-    .filter(({ name, readOnly }) => name === "repository" && readOnly);
+    { root, gitDir, git: { layout: "linked", admin: "w" } }, { name: "o", uid: "u" }).spec.containers[0].volumeMounts
+    .filter(({ name, readOnly, mountPath }) => name === "repository" && readOnly && mountPath === gitDir.slice(0, -5));
   // .git directly at the repository base with no volume subPath: the whole PVC.
   assert.deepEqual(sourceMounts({
     worktree: { claimName: "wt", basePath: "/w" }, repository: { claimName: "repos", basePath: "/home/paseo/src/repo" },
@@ -111,10 +111,69 @@ test("the source checkout is not mounted when it would expose a whole volume or 
   assert.throws(() => buildPod("sbx-a", "p", "docker", {
     image: "i", docker: { enabled: true, image: "d" },
     worktree: { claimName: "wt", basePath: "/w" }, repository: { claimName: "repos", basePath: "/home/paseo/src/repo" },
-  }, { root: "/w/a/b", gitDir: "/home/paseo/src/repo/.git" }, { name: "o", uid: "u" }), /cannot launch it/);
+  }, { root: "/w/a/b", gitDir: "/home/paseo/src/repo/.git", git: { layout: "linked", admin: "b" } }, { name: "o", uid: "u" }), /cannot launch it/);
   // Separate storage: mounted.
   assert.equal(sourceMounts({
     worktree: { claimName: "data", basePath: "/w", subPath: "worktrees" },
     repository: { claimName: "data", basePath: "/home/paseo/src", subPath: "src" },
   }, "/w/a", "/home/paseo/src/repo/.git").length, 1);
+});
+
+test("the Git directory is read-only, with only objects, refs, logs and the workspace's admin directory writable", async () => {
+  const { buildPod, sameGitAdmin } = await import("./pod.mjs");
+  const profile = {
+    image: "i", worktree: { claimName: "wt", basePath: "/w", subPath: "trees" },
+    repository: { claimName: "repos", basePath: "/home/paseo/src", subPath: "src" },
+  };
+  const git = "/home/paseo/src/repo/.git";
+  const build = (paths) => buildPod("sbx-a", "p", "standard", profile, paths, { name: "o", uid: "u" });
+  const mounts = (paths) => build(paths).spec.containers[0].volumeMounts
+    .filter(({ name }) => ["repository", "worktree", "git-worktrees", "git-logs", "git-admin-logs"].includes(name));
+  const linked = mounts({ root: "/w/a", gitDir: git, git: { layout: "linked", admin: "a" } });
+  assert.deepEqual(linked, [
+    { name: "worktree", mountPath: "/w/a", subPath: "trees/a" },
+    { name: "repository", mountPath: "/home/paseo/src/repo", subPath: "src/repo", readOnly: true },
+    { name: "repository", mountPath: git, subPath: "src/repo/.git", readOnly: true },
+    ...["objects", "refs"].map((entry) => ({ name: "repository", mountPath: `${git}/${entry}`, subPath: `src/repo/.git/${entry}` })),
+    // Reflogs are pod-local: the daemon's Git would append through a symlink planted there.
+    { name: "git-logs", mountPath: `${git}/logs` },
+    { name: "git-worktrees", mountPath: `${git}/worktrees` },
+    { name: "repository", mountPath: `${git}/worktrees/a`, subPath: "src/repo/.git/worktrees/a" },
+    { name: "repository", mountPath: `${git}/worktrees/a/commondir`, subPath: "src/repo/.git/worktrees/a/commondir", readOnly: true },
+    { name: "repository", mountPath: `${git}/worktrees/a/gitdir`, subPath: "src/repo/.git/worktrees/a/gitdir", readOnly: true },
+    { name: "git-admin-logs", mountPath: `${git}/worktrees/a/logs` },
+    { name: "worktree", mountPath: "/w/a/.git", subPath: "trees/a/.git", readOnly: true },
+  ]);
+  assert.deepEqual(build({ root: "/w/a", gitDir: git, git: { layout: "linked", admin: "a" } }).spec.volumes
+    .filter(({ name }) => name.startsWith("git-")), ["git-logs", "git-worktrees", "git-admin-logs"].map((name) => ({ name, emptyDir: {} })));
+  // A reserved checkout's admin directory is mounted from where it is parked, at its final path.
+  const parked = mounts({ root: "/w/a", gitDir: git, git: { layout: "linked", admin: "a", parked: true } });
+  assert.deepEqual(parked.filter(({ mountPath }) => mountPath.startsWith(`${git}/worktrees/a`)).map(({ subPath }) => subPath), [
+    "src/repo/.git/paseo-sandbox-reserved/a", "src/repo/.git/paseo-sandbox-reserved/a/commondir",
+    "src/repo/.git/paseo-sandbox-reserved/a/gitdir", undefined,
+  ]);
+  // A standalone checkout's .git is a read-only mount point: it can't be written or renamed away.
+  assert.deepEqual(mounts({ root: "/w/a", git: { layout: "standalone" } }), [
+    { name: "worktree", mountPath: "/w/a", subPath: "trees/a" },
+    { name: "worktree", mountPath: "/w/a/.git", subPath: "trees/a/.git", readOnly: true },
+    ...["objects", "refs"].map((entry) => ({ name: "worktree", mountPath: `/w/a/.git/${entry}`, subPath: `trees/a/.git/${entry}` })),
+    { name: "git-logs", mountPath: "/w/a/.git/logs" },
+  ]);
+  assert.deepEqual(mounts({ root: "/w/a", git: { layout: "none" } }), [{ name: "worktree", mountPath: "/w/a", subPath: "trees/a" }]);
+  const pod = build({ root: "/w/a", gitDir: git, git: { layout: "linked", admin: "a", parked: true } });
+  assert.equal(pod.metadata.annotations["paseo.dev/git-layout"], "linked");
+  assert.equal(pod.metadata.annotations["paseo.dev/git-admin"], "paseo-sandbox-reserved/a");
+  // A claimed warm pod still matches its launch, which reports the admin directory where it is now.
+  assert.ok(sameGitAdmin("paseo-sandbox-reserved/a", "worktrees/a"));
+  assert.ok(sameGitAdmin("worktrees/a", "worktrees/a"));
+  assert.ok(!sameGitAdmin("paseo-sandbox-reserved/a", "worktrees/b"));
+  assert.ok(!sameGitAdmin(undefined, "worktrees/a"));
+  // Launches from plugins that don't report the layout, and malformed layouts, are refused.
+  for (const paths of [
+    { root: "/w/a" }, { root: "/w/a", gitDir: git }, { root: "/w/a", gitDir: git, git: { layout: "linked", admin: "../x" } },
+    { root: "/w/a", gitDir: git, git: { layout: "linked", admin: ".." } }, { root: "/w/a", gitDir: git, git: { layout: "standalone" } },
+    { root: "/w/a", git: { layout: "linked", admin: "a" } }, { root: "/w/a", gitDir: git, git: { layout: "linked", admin: "a", extra: 1 } },
+  ]) {
+    assert.throws(() => build(paths), /Git layout/);
+  }
 });

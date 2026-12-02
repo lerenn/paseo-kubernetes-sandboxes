@@ -78,8 +78,9 @@ if (generated) {
   Object.assign(profile.docker, { socketGroup: 1000, storageDriver: "overlay2", sizeLimit: "5Gi" });
 }
 const gitPath = profile.repository.basePath + "/example/.git";
-const pod = (gitDir, spec = profile) => buildPod("sbx-" + "0".repeat(32), "testing", profileName, spec,
-  { root: profile.worktree.basePath + "/example", gitDir },
+const pod = (gitDir, spec = profile, git = gitDir ? { layout: "linked", admin: "example" } : { layout: "none" }) =>
+  buildPod("sbx-" + "0".repeat(32), "testing", profileName, spec,
+  { root: profile.worktree.basePath + "/example", gitDir, git },
   { apiVersion: "v1", kind: "Service", name: controller, uid: "00000000-0000-4000-a000-000000000000" });
 const controllerPod = {
   apiVersion: "v1",
@@ -359,6 +360,43 @@ for (const change of [
 ]) {
   const changed = pod(gitPath);
   change(changed);
+  dryRun(changed, { denied: policyDenial });
+}
+// The Git directory is read-only, with only objects, refs, logs and the workspace's admin directory
+// writable, exactly as the controller builds it.
+dryRun(pod(gitPath, profile, { layout: "linked", admin: "example", parked: true }));
+dryRun(pod(undefined, profile, { layout: "standalone" }));
+const mainMounts = (p) => p.spec.containers[0].volumeMounts;
+const at = (p, path) => mainMounts(p).find((m) => m.mountPath === path);
+const root = profile.worktree.basePath + "/example";
+for (const [git, change] of [
+  [undefined, (p) => { delete at(p, gitPath).readOnly; }],
+  [undefined, (p) => { at(p, gitPath + "/objects").readOnly = true; }],
+  [undefined, (p) => { mainMounts(p).splice(mainMounts(p).indexOf(at(p, gitPath + "/logs")), 1);
+    p.spec.volumes = p.spec.volumes.filter((v) => v.name !== "git-logs"); }],
+  [undefined, (p) => { const m = at(p, gitPath + "/logs"); m.name = "repository"; m.subPath = at(p, gitPath).subPath + "/logs";
+    p.spec.volumes = p.spec.volumes.filter((v) => v.name !== "git-logs"); }],
+  [undefined, (p) => { mainMounts(p).splice(mainMounts(p).indexOf(at(p, gitPath + "/worktrees/example/logs")), 1);
+    p.spec.volumes = p.spec.volumes.filter((v) => v.name !== "git-admin-logs"); }],
+  [undefined, (p) => { at(p, gitPath + "/refs").subPath += "-elsewhere"; }],
+  [undefined, (p) => { mainMounts(p).push({ name: "repository", mountPath: gitPath + "/hooks", subPath: at(p, gitPath).subPath + "/hooks" }); }],
+  [undefined, (p) => { mainMounts(p).splice(mainMounts(p).indexOf(at(p, gitPath + "/worktrees")), 1);
+    p.spec.volumes = p.spec.volumes.filter((v) => v.name !== "git-worktrees"); }],
+  [undefined, (p) => { const m = at(p, gitPath + "/worktrees"); m.name = "repository"; m.subPath = at(p, gitPath).subPath + "/worktrees";
+    p.spec.volumes = p.spec.volumes.filter((v) => v.name !== "git-worktrees"); }],
+  [undefined, (p) => { delete at(p, gitPath + "/worktrees/example/commondir").readOnly; }],
+  [undefined, (p) => { at(p, gitPath + "/worktrees/example").readOnly = true; }],
+  [undefined, (p) => { delete at(p, root + "/.git").readOnly; }],
+  [undefined, (p) => { p.metadata.annotations["paseo.dev/git-admin"] = "worktrees/other"; }],
+  [undefined, (p) => { p.metadata.annotations["paseo.dev/git-admin"] = "worktrees/../x"; }],
+  [undefined, (p) => { p.metadata.annotations["paseo.dev/git-layout"] = "none"; }],
+  [undefined, (p) => { delete p.metadata.annotations["paseo.dev/git-layout"]; }],
+  [{ layout: "standalone" }, (p) => { delete at(p, root + "/.git").readOnly; }],
+  [{ layout: "standalone" }, (p) => { mainMounts(p).splice(mainMounts(p).indexOf(at(p, root + "/.git")), 1); }],
+]) {
+  const changed = git ? pod(undefined, profile, git) : pod(gitPath);
+  change(changed);
+  if (process.env.DEBUG_CASE) console.error("case", String(change));
   dryRun(changed, { denied: policyDenial });
 }
 dryRun(pod(), { user: "test-author", denied: policyDenial });

@@ -55,6 +55,7 @@ test("each controller profile keeps warmPoolCount checkouts for its most recent 
     const planner = createWarmPlanner({
       fetcher: false,
       syncCredentials: async () => {},
+      protectGit: async () => {},
       credentialRevision: async () => "0".repeat(64),
       configuration: async () => ({ connections: [connection] }) as unknown as Configuration,
       store, stateDirectory: join(root, "state"), intervalMs: 3_600_000,
@@ -106,6 +107,7 @@ test("each controller profile keeps warmPoolCount checkouts for its most recent 
     const restarted = createWarmPlanner({
       fetcher: false,
       syncCredentials: async () => {},
+      protectGit: async () => {},
       credentialRevision: async () => "0".repeat(64),
       configuration: async () => ({ connections: [connection] }) as unknown as Configuration,
       store, stateDirectory: join(root, "state"), intervalMs: 3_600_000,
@@ -134,6 +136,7 @@ test("a Local draft prepares one unbound checkout and is preferred for claims", 
     const planner = createWarmPlanner({
       fetcher: false,
       syncCredentials: async () => {},
+      protectGit: async () => {},
       credentialRevision: async () => "0".repeat(64),
       configuration: async () => ({ connections: [] }) as unknown as Configuration,
       store, stateDirectory: join(root, "state"), intervalMs: 3_600_000,
@@ -194,6 +197,7 @@ test("a moving base never changes the published reservation, so its Ready warm p
     const planner = createWarmPlanner({
       fetcher: false,
       syncCredentials: async () => {},
+      protectGit: async () => {},
       credentialRevision: async () => "0".repeat(64),
       credentialIntervalMs: 3_600_000,
       configuration: async () => ({ connections: [connection] }) as unknown as Configuration,

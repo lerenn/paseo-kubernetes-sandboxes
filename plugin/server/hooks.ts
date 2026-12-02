@@ -77,7 +77,7 @@ export async function wrapFor(deps: HookDeps, input: LaunchInput): Promise<Wrap 
         .catch(() => undefined);
       await (deps.ensure ?? ensureSandbox)(
         privileged === undefined ? target : { ...target, privileged },
-        input.workspaceId, { root: repo.root, gitDir: repo.gitDir },
+        input.workspaceId, { root: repo.root, gitDir: repo.gitDir, git: repo.git },
         { timeoutMs: deadline - Date.now(), ...(revision ? { credentialRevision: revision } : {}) },
       );
     }

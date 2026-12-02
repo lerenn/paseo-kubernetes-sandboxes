@@ -1,3 +1,4 @@
+import type { GitLayout } from "./git.js";
 import { readFileSync } from "node:fs";
 import { request as httpsRequest } from "node:https";
 import { z } from "zod";
@@ -23,6 +24,8 @@ const sandboxStatus = z.object({
   phase: z.string(),
   ready: z.boolean(),
   deleting: z.boolean(),
+  // The Git metadata layout the pod protects (v0.8.10 and later).
+  gitLayout: z.enum(["none", "standalone", "linked"]).optional(),
   // Set when the sandbox has been stopping for over 10 minutes without a confirmed writer stop.
   stuckTerminatingSeconds: z.number().int().nonnegative().optional(),
 }).nullable();
@@ -109,12 +112,14 @@ export const stopSandbox = (c: Connection, workspaceId: string) => call(c, "DELE
 export async function ensureSandbox(
   c: Connection & { profile: string; privileged?: boolean },
   workspaceId: string,
-  paths: { root: string; gitDir: string | null },
+  paths: { root: string; gitDir: string | null; git: GitLayout },
   { timeoutMs = 25_000, intervalMs = 1000, credentialRevision }: { timeoutMs?: number; intervalMs?: number; credentialRevision?: string } = {},
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   const body = {
     profile: c.profile, privileged: c.privileged, root: paths.root, ...(paths.gitDir ? { gitDir: paths.gitDir } : {}),
+    // The pod mounts this layout's code-execution paths read-only; the controller refuses launches without it.
+    git: paths.git,
     // Lets the controller refuse a warm pod built from older provider credentials and start cold.
     ...(credentialRevision ? { credentialRevision } : {}),
   };
@@ -125,7 +130,15 @@ export async function ensureSandbox(
     if (!sandbox?.deleting && (sandbox?.phase === "Failed" || sandbox?.phase === "Succeeded")) {
       throw new Error("The sandbox stopped before it became ready. Stop it in Paseo and retry.");
     }
-    if (sandbox?.ready && !sandbox.deleting) return;
+    if (sandbox?.ready && !sandbox.deleting) {
+      // An older Gateway drops the layout and an older controller ignores it; either way the pod would
+      // leave Git metadata writable that the daemon runs. Don't use it.
+      if (sandbox.gitLayout !== paths.git.layout) {
+        throw new Error("The sandbox doesn't protect this workspace's Git metadata. Upgrade the Gateway and the " +
+          "controllers to v0.8.10 or later, and stop any sandbox started before that.");
+      }
+      return;
+    }
     if (Date.now() + intervalMs > deadline) throw new Error("The sandbox is still starting. Try again in a moment.");
     await new Promise((r) => setTimeout(r, intervalMs));
   }

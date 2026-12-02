@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { KubernetesError } from "./kubernetes.mjs";
-import { buildPod, label } from "./pod.mjs";
+import { buildPod, sameGitAdmin, label } from "./pod.mjs";
 import { absolutePath, pathsOverlap, podProfileRevision, profileRevision } from "./policy.mjs";
 
 // Every warm pod is built for one prepared checkout reserved on the Paseo daemon, with the same
@@ -50,7 +50,7 @@ export function strandedClaims(pods) {
 
 // Bumped when buildPod's output changes for the same profile, so unclaimed warm pods built by an
 // older controller are replaced instead of claimed. Assigned pods are never affected.
-const podShape = "source-checkout-1";
+const podShape = "git-protection-1";
 
 export function podReady(pod) {
   return !pod.metadata.deletionTimestamp &&
@@ -71,7 +71,9 @@ export function parseReservations(input, warmPoolCount) {
     }
     seen.add(id);
     if (!claimed) unclaimed++;
-    return { id, root, ...(gitDir && { gitDir }), claimed };
+    // A reserved checkout's admin directory is parked under its id until the claim moves it into worktrees/.
+    const git = gitDir ? { layout: "linked", admin: id, parked: true } : { layout: "none" };
+    return { id, root, ...(gitDir && { gitDir }), git, claimed };
   });
   if (unclaimed > warmPoolCount) throw new Error("More unclaimed reservations than the profile's warmPoolCount.");
   const roots = reservations.map(({ root }) => root);
@@ -123,9 +125,12 @@ export function createWarmPool({ kube, owner, selector, owns, storage, effective
     return profileRevision([base, effectiveMounts(principal, profileName), podShape]);
   }
 
-  const matches = (pod, { root, gitDir }) =>
+  // A launch matches a warm pod only for the same checkout and Git metadata, including its admin directory.
+  const matches = (pod, { root, gitDir, git }) =>
     pod.metadata.annotations?.["paseo.dev/worktree"] === root &&
-    pod.metadata.annotations?.["paseo.dev/repository"] === (gitDir ?? "");
+    pod.metadata.annotations?.["paseo.dev/repository"] === (gitDir ?? "") &&
+    pod.metadata.annotations?.["paseo.dev/git-layout"] === (git?.layout ?? "") &&
+    (git?.layout !== "linked" || sameGitAdmin(pod.metadata.annotations?.["paseo.dev/git-admin"], `worktrees/${git.admin}`));
 
   async function reconcile(principal, profileName) {
     const current = inventory.get(key(principal, profileName));

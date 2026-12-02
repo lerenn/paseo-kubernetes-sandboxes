@@ -7,7 +7,7 @@ import { inCluster, kubeClient, KubernetesError, sandboxOperationError } from ".
 import { createPolicy, podProfileRevision, requireMcpRelay, sandboxName } from "./policy.mjs";
 import { readTLS, reloadTLS } from "./tls.mjs";
 import { createMountSelections, MountUpdateError } from "./profile-mounts.mjs";
-import { buildPod, label, managedBy, requiredProfileMounts } from "./pod.mjs";
+import { buildPod, label, managedBy, requiredProfileMounts, sameGitAdmin } from "./pod.mjs";
 import { claimOrCold, createWarmPool, createWithSlot, strandedClaims } from "./warm-pool.mjs";
 import { slotWorkspace, stuckMessage, stuckTerminatingSeconds } from "./fencing.mjs";
 
@@ -125,6 +125,8 @@ function status(pod) {
     phase: pod.status?.phase ?? "Pending",
     ready: pod.status?.conditions?.some(({ type, status }) => type === "Ready" && status === "True") ?? false,
     deleting: Boolean(pod.metadata.deletionTimestamp),
+    // Which Git metadata the pod protects; absent from controllers before v0.8.10.
+    ...("paseo.dev/git-layout" in pod.metadata.annotations && { gitLayout: pod.metadata.annotations["paseo.dev/git-layout"] }),
     // An administrator must confirm the old writer is gone before this workspace can run again.
     ...(stuck !== undefined && { stuckTerminatingSeconds: stuck }),
   };
@@ -267,7 +269,8 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
         }
         desiredProfile = profile;
         desired = buildPod(name, principal, body.profile, profile, body, owner);
-      } catch {
+      } catch (error) {
+        if (/Git layout/.test(error?.message)) return send(response, 400, { error: error.message });
         return send(response, 400, { error: "Invalid shared-worktree request. Check the profile's volume paths." });
       }
     }
@@ -317,7 +320,7 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
       }
       if (!pod) await storage.requireUnbound(name);
       if (!pod && desiredProfile.warmPoolCount > 0) {
-        pod = await claimOrCold(warmPool, principal, body.profile, name, { root: body.root, gitDir: body.gitDir },
+        pod = await claimOrCold(warmPool, principal, body.profile, name, { root: body.root, gitDir: body.gitDir, git: body.git },
           undefined, body.credentialRevision);
       }
       if (!pod) {
@@ -332,7 +335,13 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
           if (!pod) throw error;
         }
       }
-      if (Object.entries(desired.metadata.annotations).some(([key, value]) => pod.metadata.annotations?.[key] !== value) || !owns(pod, principal)) {
+      if (owns(pod, principal) && !("paseo.dev/git-layout" in (pod.metadata.annotations ?? {}))) {
+        return send(response, 409, { error: "This sandbox was started before Git metadata protection (v0.8.10). Stop it and launch again." });
+      }
+      // A claimed warm pod mounted its admin directory while it was parked; the directory is the same.
+      const sameAnnotation = (key, value) => key === "paseo.dev/git-admin"
+        ? sameGitAdmin(pod.metadata.annotations?.[key], value) : pod.metadata.annotations?.[key] === value;
+      if (Object.entries(desired.metadata.annotations).some(([key, value]) => !sameAnnotation(key, value)) || !owns(pod, principal)) {
         return send(response, 409, { error: "Remove the existing sandbox before changing its profile or workspace paths." });
       }
       if (!pod.metadata.deletionTimestamp) {

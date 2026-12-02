@@ -7,6 +7,9 @@
 //   5. replaces the workspace pod (stop, finalizer-fenced retirement, relaunch cold),
 //   6. checks the same Claude and Codex session IDs are back at the harness paths, and that the
 //      replenished warm pod's private slot holds nothing from the workspace.
+// The repository and its linked worktrees are real Git metadata, laid out as the plugin prepares and
+// parks them, and every sandbox is checked to be unable to write the Git paths that would run code as
+// the daemon, while commit, fetch and gc keep working.
 // Usage: node e2e-warm-session.mjs <kubeconfig> <kind node container> <controller image>
 // Harness binaries are not run (no provider credentials in CI); the test exercises the exact
 // directories Claude (~/.claude/projects/<project>/<id>.jsonl) and Codex
@@ -27,7 +30,8 @@ const [kubeconfig, node, controllerImage] = process.argv.slice(2);
 if (!kubeconfig || !node || !controllerImage) throw new Error("Usage: e2e-warm-session.mjs <kubeconfig> <kind node> <controller image>");
 const runtime = process.env.CONTAINER_RUNTIME ?? "docker";
 const chart = fileURLToPath(new URL("../../charts/paseo-sandboxes", import.meta.url));
-const workspaceImage = process.env.E2E_WORKSPACE_IMAGE ?? "debian:bookworm-slim";
+// Debian with Git and bash, so the sandbox can commit and fetch.
+const workspaceImage = process.env.E2E_WORKSPACE_IMAGE ?? "buildpack-deps:bookworm-scm";
 const dockerImage = process.env.E2E_DOCKER_IMAGE ?? "docker:28.5.2-dind";
 const home = "/tmp/paseo-home";
 const worktrees = "/home/paseo/.paseo/worktrees";
@@ -118,18 +122,11 @@ function mcpUpstream() {
 
 function storage(namespace) {
   onNode(`set -e
-    mkdir -p /e2e/${namespace}/sessions/data /e2e/data/worktrees/abcd1234 /e2e/data/src/repo/.git
+    mkdir -p /e2e/${namespace}/sessions/data /e2e/data/worktrees/abcd1234 /e2e/data/src
     # Only data/ is initialized; the claim root is world-writable, as Longhorn's share manager leaves it.
     chmod 0777 /e2e/${namespace}/sessions
     chown 10001:1000 /e2e/${namespace}/sessions/data && chmod 2700 /e2e/${namespace}/sessions/data
-    # The source checkout ($PASEO_SOURCE_CHECKOUT_PATH) with a project setup script, as in paseo.json.
-    mkdir -p /e2e/data/src/repo/.paseo
-    printf '%s\n' 'set -eu' 'cat "$PASEO_SOURCE_CHECKOUT_PATH/marker"' \
-      'if touch "$PASEO_SOURCE_CHECKOUT_PATH/written" 2>/dev/null; then echo source-writable; else echo source-read-only; fi' \
-      'touch "$PASEO_SOURCE_CHECKOUT_PATH/.git/written" && echo git-writable' \
-      'cd "$PASEO_WORKTREE_PATH" && cat README' > /e2e/data/src/repo/.paseo/setup.sh
-    echo source-checkout > /e2e/data/src/repo/marker
-    chown -R 1000:1000 /e2e/data`);
+    chown 1000:1000 /e2e/data /e2e/data/src /e2e/data/worktrees /e2e/data/worktrees/abcd1234`);
   // Separate claims, as in real installations: a pod cannot mount one claim as two volumes.
   for (const [name, path] of [["sessions", `/e2e/${namespace}/sessions`], ["worktrees", "/e2e/data"], ["repositories", "/e2e/data"]]) {
     apply({
@@ -286,18 +283,95 @@ async function scenario(id, port) {
   }
 }
 
+// Real Git metadata at the paths the daemon and the sandboxes share, made as UID 1000 by a helper pod
+// that mounts the storage where the daemon would.
+const gitHelper = { namespace: "e2e-git", name: "git" };
+const git = (script) => run("kubectl", ["--kubeconfig", kubeconfig, "-n", gitHelper.namespace, "exec", gitHelper.name, "--",
+  "sh", "-c", `set -e; cd ${gitDir.slice(0, -5)} 2>/dev/null || true; ${script}`]).stdout.trim();
+async function gitFixture() {
+  onNode("mkdir -p /e2e/data/src /e2e/data/worktrees/abcd1234 && chown 1000:1000 /e2e/data /e2e/data/src /e2e/data/worktrees /e2e/data/worktrees/abcd1234");
+  kubectl("create", "namespace", gitHelper.namespace);
+  apply({
+    apiVersion: "v1", kind: "Pod", metadata: { name: gitHelper.name, namespace: gitHelper.namespace },
+    spec: {
+      securityContext: { runAsUser: 1000, runAsGroup: 1000 },
+      containers: [{ name: "git", image: workspaceImage, command: ["sleep", "infinity"], env: [{ name: "HOME", value: "/tmp" }],
+        volumeMounts: [{ name: "src", mountPath: "/home/paseo/src" }, { name: "worktrees", mountPath: worktrees }] }],
+      volumes: [{ name: "src", hostPath: { path: "/e2e/data/src", type: "Directory" } },
+        { name: "worktrees", hostPath: { path: "/e2e/data/worktrees", type: "Directory" } }],
+    },
+  });
+  kubectl("-n", gitHelper.namespace, "wait", "--for=condition=Ready", `pod/${gitHelper.name}`, "--timeout=300s");
+  git(`git config --global user.email e2e@example.invalid && git config --global user.name e2e
+    git init -q -b main ${gitDir.slice(0, -5)} && cd ${gitDir.slice(0, -5)}
+    # The source checkout ($PASEO_SOURCE_CHECKOUT_PATH) with a project setup script, as in paseo.json.
+    mkdir .paseo
+    printf '%s\\n' 'set -eu' 'cat "$PASEO_SOURCE_CHECKOUT_PATH/marker"' \\
+      'if touch "$PASEO_SOURCE_CHECKOUT_PATH/written" 2>/dev/null; then echo source-writable; else echo source-read-only; fi' \\
+      'if touch "$PASEO_SOURCE_CHECKOUT_PATH/.git/written" 2>/dev/null; then echo git-writable; else echo git-read-only; fi' \\
+      'cd "$PASEO_WORKTREE_PATH" && cat README' > .paseo/setup.sh
+    echo source-checkout > marker
+    printf 'README\\n' > .gitignore
+    git add -A && git commit -qm init
+    # A remote the sandbox can fetch from, inside the read-only source checkout.
+    git clone -q --bare . .remote.git && echo .remote.git >> .git/info/exclude
+    git remote add origin ${gitDir.slice(0, -5)}/.remote.git && git fetch -q origin
+    # What the plugin creates before a launch, so the kubelet never creates them as root.
+    mkdir -p .git/hooks .git/info .git/modules .git/worktrees .git/paseo-sandbox-reserved`);
+}
+// A prepared checkout, parked the way the plugin reserves it; unpark() is the plugin's claim.
+function preparedCheckout(name) {
+  git(`git worktree add -q --detach ${worktrees}/abcd1234/${name}
+    echo ${name} > ${worktrees}/abcd1234/${name}/README
+    mv .git/worktrees/${name} .git/paseo-sandbox-reserved/${name}`);
+  return { id: name, root: `${worktrees}/abcd1234/${name}`, gitDir };
+}
+const unpark = (name) => git(`mv .git/paseo-sandbox-reserved/${name} .git/worktrees/${name}`);
+
+// From inside the sandbox: the Git directory is read-only except objects, refs, logs and the
+// workspace's own admin directory, other worktrees' metadata never reaches the daemon's disk, and
+// ordinary Git work (commit, fetch, branch, status) still succeeds.
+async function gitChecks(id, port, root, name) {
+  const writes = [
+    `${gitDir}/config`, `${gitDir}/hooks/post-checkout`, `${gitDir}/info/attributes`, `${gitDir}/modules/x`,
+    `${gitDir}/commondir`, `${gitDir}/HEAD`, `${gitDir}/packed-refs`, `${gitDir}/paseo-sandbox-reserved/other`,
+    `${gitDir}/worktrees/${name}/commondir`, `${gitDir}/worktrees/${name}/gitdir`, `${root}/.git`,
+  ];
+  const planted = `planted-${randomBytes(4).toString("hex")}`;
+  const result = await exec(port, "ws", root, `set -u
+    for path in ${writes.join(" ")}; do
+      if (printf '' >> "$path") 2>/dev/null || touch "$path" 2>/dev/null; then echo "writable $path"; fi
+    done
+    mv ${gitDir} ${gitDir}.moved 2>/dev/null && echo "git-dir-movable"
+    mkdir -p ${gitDir}/worktrees/${planted} 2>/dev/null
+    ln -s /tmp/x ${gitDir}/logs/${planted} 2>/dev/null
+    ln -s /tmp/x ${gitDir}/worktrees/${name}/logs/${planted} 2>/dev/null
+    git config core.hooksPath /tmp 2>/dev/null && echo "config-writable"
+    echo change >> README && git add -f README &&
+      git -c user.email=s@example.invalid -c user.name=s commit -qm sandbox && echo committed
+    git fetch -q origin && echo fetched
+    git branch "sandbox-$(date +%s%N)" && echo branched
+    git status --porcelain >/dev/null && echo status-ok`);
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(result.stdout.trim().split("\n"), ["committed", "fetched", "branched", "status-ok"],
+    `${id}: the sandbox can't write the Git directory and can still commit, fetch and branch`);
+  // Other worktrees' admin directories are a pod-local directory: nothing planted there reaches the daemon.
+  // Reflogs are pod-local too: a symlink planted there never reaches the daemon's Git.
+  assert.equal(git(`for p in .git/worktrees/${planted} .git/logs/${planted} .git/worktrees/${name}/logs/${planted}; do
+    test -e "$p" -o -L "$p" && echo "present $p"; done; echo checked`), "checked");
+  console.log(`${id}: sandbox Git metadata protected; commit, fetch and branch work`);
+}
+
 async function steps(id, port, stops) {
   const namespace = id;
   const privileged = id === "docker";
   const reservation = () => randomBytes(16).toString("hex");
-  const checkout = (name) => {
-    onNode(`set -e; d=/e2e/data/worktrees/abcd1234/${name}; mkdir -p $d; echo ${name} > $d/README; chown -R 1000:1000 $d`);
-    return { id: name, root: `${worktrees}/abcd1234/${name}`, gitDir };
-  };
+  const checkout = preparedCheckout;
   const revision = "a".repeat(64);
   const publish = (reservations) => call(port, "PUT", "/v1/warm-pool", { profile: id, credentialRevision: revision, reservations })
     .then(({ reservations: states }) => Object.fromEntries(states.map((entry) => [entry.id, entry.state])));
-  const launch = (root) => call(port, "PUT", "/v1/sandboxes/ws", { profile: id, privileged, root, gitDir });
+  const launch = (root) => call(port, "PUT", "/v1/sandboxes/ws",
+    { profile: id, privileged, root, gitDir, git: { layout: "linked", admin: root.split("/").at(-1) } });
   // Like the daemon, keep publishing the current reservations so the inventory never expires.
   let current = [];
   const publisher = setInterval(() => void publish(current).catch(() => undefined), 5_000);
@@ -316,7 +390,8 @@ async function steps(id, port, stops) {
   assert.deepEqual(warm.spec.containers.filter((c) => c.volumeMounts?.some((m) => m.name === "worktree")).map((c) => c.name),
     privileged ? ["main", "docker"] : ["main"]);
 
-  // 2. The launch claims the same Ready pod.
+  // 2. The launch claims the same Ready pod, after the plugin's claim moved its admin directory back.
+  unpark(first.id);
   await eventually(`${id} launch ready`, async () => (await launch(first.root)).sandbox?.ready);
   const [claimed] = byReservation(first.id);
   assert.equal(claimed.metadata.uid, warm.metadata.uid, "the workspace claims the warm pod's UID");
@@ -361,12 +436,14 @@ async function steps(id, port, stops) {
   }
 
   // 3b. Paseo's setup runs `bash "$PASEO_SOURCE_CHECKOUT_PATH/.paseo/setup.sh"` in the pod: the source
-  // checkout is mounted read-only, its .git stays writable.
+  // checkout is mounted read-only, and so is its Git directory.
   const setup = await exec(port, "ws", first.root, 'bash "$PASEO_SOURCE_CHECKOUT_PATH/.paseo/setup.sh"', {
     PASEO_SOURCE_CHECKOUT_PATH: gitDir.slice(0, -"/.git".length), PASEO_WORKTREE_PATH: first.root,
   });
   assert.equal(setup.code, 0, setup.stderr);
-  assert.deepEqual(setup.stdout.trim().split("\n"), ["source-checkout", "source-read-only", "git-writable", first.id]);
+  assert.deepEqual(setup.stdout.trim().split("\n"), ["source-checkout", "source-read-only", "git-read-only", first.id]);
+  // 3c. The warm pod mounted the admin directory where it was parked; the claim moved it, and Git works.
+  await gitChecks(id, port, first.root, first.id);
 
   // 4. Replenish: the consumed reservation is reported assigned, a new one gets a new warm pod.
   const second = checkout(reservation());
@@ -394,6 +471,9 @@ async function steps(id, port, stops) {
   assert.notEqual(replacement.metadata.uid, warm.metadata.uid);
   assert.equal(byReservation(second.id)[0].metadata.uid, replenished.metadata.uid, "the other warm pod stays in the pool");
   assert.equal(byReservation(second.id)[0].metadata.labels["paseo.dev/assignment"], undefined);
+
+  // The cold pod mounts the admin directory from worktrees/, where the claim left it.
+  await gitChecks(`${id} cold`, port, first.root, first.id);
 
   // 6. The same session IDs resume at the harness paths in the replacement pod.
   const resume = await exec(port, "ws", first.root, `set -e
@@ -442,6 +522,7 @@ async function steps(id, port, stops) {
 let relay;
 try {
   relay = mcpUpstream();
+  await gitFixture();
   await install("standard", 18443);
   await install("docker", 18444);
   await scenario("standard", 18443);
