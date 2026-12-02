@@ -190,9 +190,21 @@ async function overrides(cwd: string, location: string[], allowProtocols: readon
   // TLS trust from the daemon's own configuration, else the system bundle; environment beats any file.
   const caInfo = trusted.filter(({ lower }) => lower === "http.sslcainfo").at(-1)?.value ?? systemBundle;
   const caPath = trusted.filter(({ lower }) => lower === "http.sslcapath").at(-1)?.value ?? systemCaPath;
-  const env: NodeJS.ProcessEnv = {
-    ...(caInfo && { GIT_SSL_CAINFO: caInfo }), ...(caPath && { GIT_SSL_CAPATH: caPath }),
-  };
+  // The environment beats every file, but also the daemon's own per-host CA settings; when it has
+  // some, pin each CA key on the command line instead.
+  const perHostCa = trusted.filter(({ lower }) => /^http\..+\.sslca(info|path)$/.test(lower));
+  let env: NodeJS.ProcessEnv = {};
+  if (!perHostCa.length) {
+    env = { ...(caInfo && { GIT_SSL_CAINFO: caInfo }), ...(caPath && { GIT_SSL_CAPATH: caPath }) };
+  } else {
+    if (caInfo) out.push("-c", `http.sslCAInfo=${caInfo}`);
+    if (caPath) out.push("-c", `http.sslCAPath=${caPath}`);
+    for (const { key, lower } of local.filter(({ lower }) => /^http\..+\.sslca(info|path)$/.test(lower))) {
+      const generic = lower.endsWith("info") ? caInfo : caPath;
+      if (generic && !perHostCa.some((entry) => entry.lower === lower)) out.push("-c", `${key}=${generic}`);
+    }
+    for (const { key, value } of perHostCa) out.push("-c", `${key}=${value}`);
+  }
   const proxy = trusted.filter(({ lower }) => lower === "http.proxy").at(-1)?.value ?? "";
   out.push("-c", `http.proxy=${proxy}`);
   return { args: out, env, local };

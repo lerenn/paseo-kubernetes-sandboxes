@@ -425,7 +425,11 @@ export function createReservationStore(worktreesBase: string) {
     },
 
     async prepare(projectId: string, repo: string, ref: string, pool: PoolKey | null) {
-      if (await realpath(repo) !== repo || await git(repo, "rev-parse", "--show-toplevel") !== repo) return;
+      if (await realpath(repo) !== repo) {
+        console.error(`Kubernetes Sandbox does not prepare checkouts for ${repo}: register the project by its real path (${await realpath(repo).catch(() => "unresolved")}).`);
+        return;
+      }
+      if (await git(repo, "rev-parse", "--show-toplevel") !== repo) return;
       const commonDir = await realpath(await git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"));
       // Only a plain checkout whose .git directory is its own common directory.
       if (commonDir !== join(repo, ".git")) return;
