@@ -60,11 +60,11 @@ function run(cwd: string, args: string[], { timeoutMs = 60_000, maxBuffer = 16 *
     }
     let stdout = "";
     let stderr = "";
-    child.stdout.on("data", (chunk: Buffer) => {
+    child.stdout!.on("data", (chunk: Buffer) => {
       if (onData) onData(chunk);
       else if (stdout.length < maxBuffer) stdout += chunk;
     });
-    child.stderr.on("data", (chunk) => { if (stderr.length < 64 * 1024) stderr += chunk; });
+    child.stderr!.on("data", (chunk) => { if (stderr.length < 64 * 1024) stderr += chunk; });
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;

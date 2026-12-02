@@ -14,7 +14,7 @@ export type VerifyResult = { objects: number; bytes: number; ms: number };
 
 // Parses `git cat-file --batch` output incrementally and checks each object's ID against its content.
 function batchVerifier(algorithm: "sha1" | "sha256") {
-  let buffer = Buffer.alloc(0);
+  let buffer: Buffer = Buffer.alloc(0);
   let current: { oid: string; type: string; size: number; hash: ReturnType<typeof createHash>; left: number } | undefined;
   let objects = 0;
   let bytes = 0;

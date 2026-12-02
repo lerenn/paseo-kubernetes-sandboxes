@@ -421,6 +421,9 @@ for (const change of [
   (p) => { const m = subMount(p, "sub/logs"); m.name = "repository"; m.subPath = subMount(p, "sub/objects").subPath.replace(/objects$/, "logs"); },
   (p) => { p.metadata.annotations["paseo.dev/git-submodules"] = "sub:example"; },
   (p) => { subMount(p, "sub/logs").mountPath = `${gitPath}/modules/sub/../sub/logs`; },
+  (p) => { delete subMount(p, "sub/refs/replace").readOnly; },
+  (p) => { const m = p.spec.containers[0].volumeMounts.find(({ mountPath }) => mountPath === `${gitPath}/refs/replace`); delete m.readOnly; },
+  (p) => { const list = p.spec.containers[0].volumeMounts; list.splice(list.findIndex(({ mountPath }) => mountPath === `${gitPath}/refs/replace`), 1); },
 ]) {
   const changed = withSubmodules();
   change(changed);
