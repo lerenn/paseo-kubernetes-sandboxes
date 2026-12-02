@@ -28,14 +28,74 @@ export async function createWithSlot(kube, storage, pod) {
 }
 
 // A warm pod is an optimization. If a claim fails, the caller starts a cold pod, unless the
-// claim landed before the error, in which case the claimed pod is kept.
-export async function claimOrCold(pool, principal, profileName, workspace, paths, log = console.error, credentialRevision) {
+// claim landed before the error, in which case the claimed pod is kept. `onCold` receives why no
+// warm pod was used.
+export async function claimOrCold(pool, principal, profileName, workspace, paths, log = console.error, credentialRevision,
+  onCold = () => {}) {
   try {
-    return await pool.claim(principal, profileName, workspace, paths, credentialRevision);
+    return await pool.claim(principal, profileName, workspace, paths, credentialRevision, onCold);
   } catch (error) {
     log("Warm claim failed; starting a cold sandbox.", error.message);
-    return pool.assigned(principal, workspace);
+    const pod = await pool.assigned(principal, workspace);
+    if (!pod) {
+      error.logSkipped?.();
+      const summary = `the warm claim failed (${String(error.message).slice(0, 200)})`;
+      pool.reportCold?.(principal, profileName, workspace, summary);
+      onCold(summary);
+    }
+    return pod;
   }
+}
+
+// Why warm pods are discarded or skipped. Each is logged as one JSON line and recorded as a
+// Kubernetes Event, with only what the pod's labels and annotations already show.
+export const discardReasons = [
+  "reservation-gone", "inventory-expired", "inventory-invalid", "no-inventory-after-restart", "pod-not-live",
+  "checkout-mismatch", "revision-mismatch", "idle-timeout", "stranded-claim", "deleted-by-request",
+];
+const reasonText = {
+  "reservation-gone": "its checkout is no longer reserved on the Paseo daemon",
+  "inventory-expired": "the Paseo daemon has not refreshed its warm pool recently",
+  "inventory-invalid": "the Paseo daemon published an invalid warm pool",
+  "no-inventory-after-restart": "the Paseo daemon has not published a warm pool since the controller started",
+  "pod-not-live": "the pod is not running",
+  "checkout-mismatch": "it was built for another checkout",
+  "revision-mismatch": "it was built from older settings",
+  "idle-timeout": "it was idle for the profile's idle time",
+  "stranded-claim": "its claim landed after the workspace's own pod had started",
+  "deleted-by-request": "Paseo asked to stop it",
+};
+export function describeDiscard({ reason, detail }) {
+  return `${reasonText[reason] ?? reason}${detail ? ` (${detail})` : ""}`;
+}
+
+// One structured record per discarded or skipped pod.
+export function discardRecord(pod, reason, detail, action = "discarded") {
+  const { labels = {}, name } = pod.metadata;
+  return {
+    msg: action === "discarded" ? "warm pod discarded" : action === "skipped" ? "warm pod skipped" : "sandbox deleted",
+    action, pod: name, profile: labels[label.pool] ?? pod.metadata.annotations?.["paseo.dev/profile"],
+    principal: labels[label.principal], reservation: labels[label.reservation], reason, ...(detail && { detail }),
+  };
+}
+
+export function createReporter({ log = console.log, event = async () => {} } = {}) {
+  return {
+    // A pod discarded, skipped by a claim, or deleted by the controller.
+    pod(pod, reason, detail, action = "discarded") {
+      log(JSON.stringify(discardRecord(pod, reason, detail, action)));
+      // A launch's skipped candidates are only logged; its cold start is recorded once, on the controller.
+      if (action === "skipped") return;
+      event(pod, action === "discarded" ? "WarmPodDiscarded" : "SandboxDeleted",
+        `Deleted: ${describeDiscard({ reason, detail })}. Reason: ${reason}.`).catch((error) => log(JSON.stringify({ msg: "could not record event", error: error.message })));
+    },
+    // A launch that started cold although the profile has a warm pool.
+    cold(principal, profile, workspace, summary) {
+      log(JSON.stringify({ msg: `cold start: ${summary}`, action: "cold-start", principal, profile, workspace, summary }));
+      event(null, "ColdStart", `Workspace ${workspace} (profile ${profile}) started cold: ${summary}.`)
+        .catch((error) => log(JSON.stringify({ msg: "could not record event", error: error.message })));
+    },
+  };
 }
 
 // Warm pods whose claim landed after the controller had already started the workspace's own
@@ -82,7 +142,14 @@ export function parseReservations(input, warmPoolCount) {
   return reservations;
 }
 
-export function createWarmPool({ kube, owner, selector, owns, storage, effectiveMounts = () => [] }) {
+// Short digests of what a warm pod was built from, one annotation each, so a replaced pod can say
+// which one changed. They are digests of digests: no settings, paths or credentials.
+const component = { profile: "paseo.dev/rev-profile", credentials: "paseo.dev/rev-credentials", mounts: "paseo.dev/rev-mounts", shape: "paseo.dev/rev-shape" };
+const componentName = { profile: "profile", credentials: "credentials/provider files", mounts: "optional mounts", shape: "pod shape" };
+const olderController = "built by an older controller";
+const digest = (value) => profileRevision([value]).slice(0, 16);
+
+export function createWarmPool({ kube, owner, selector, owns, storage, effectiveMounts = () => [], report = createReporter() }) {
   const inventory = new Map();
   const startupGrace = Date.now() + inventoryTtlMs;
   const operations = new Map();
@@ -112,9 +179,42 @@ export function createWarmPool({ kube, owner, selector, owns, storage, effective
     return null;
   }
 
-  async function removeStandby(pod) {
-    try { await kube.deletePod(pod, true); }
-    catch (error) { if (!conflict(error)) throw error; }
+  // Returns whether this call deleted the pod; one already gone (404) or changed (409) is not reported.
+  async function removeStandby(pod, reason, detail) {
+    try {
+      if (await kube.deletePod(pod, true) === null) return false;
+      report.pod(pod, reason, detail);
+      return true;
+    } catch (error) {
+      if (!conflict(error)) throw error;
+      return false;
+    }
+  }
+
+  function components(current, principal, profileName, credentialRevision) {
+    const credentials = credentialRevision ?? current.credentialRevision;
+    return {
+      profile: digest(podProfileRevision(current.profile)), credentials: digest(credentials ?? ""),
+      mounts: digest(JSON.stringify(effectiveMounts(principal, profileName))), shape: podShape,
+    };
+  }
+
+  // Why a pod doesn't fit a launch or reservation, or undefined when it does.
+  function mismatch(pod, current, reservation, revision, wanted, sshFiles) {
+    if (!live(pod)) {
+      return { reason: "pod-not-live",
+        detail: pod.metadata.deletionTimestamp ? "deleting" : [pod.status?.phase, pod.status?.reason].filter(Boolean).join("/") };
+    }
+    const fields = checkoutMismatch(pod, reservation, sshFiles);
+    if (fields.length) return { reason: "checkout-mismatch", detail: fields.join(", ") };
+    if (pod.metadata.annotations?.["paseo.dev/pool-revision"] !== revision) {
+      const annotations = pod.metadata.annotations ?? {};
+      const changed = Object.keys(component).filter((key) => annotations[component[key]] !== wanted[key]);
+      const known = Object.values(component).every((key) => key in annotations);
+      return { reason: "revision-mismatch",
+        detail: known && changed.length ? `${changed.map((key) => componentName[key]).join(", ")} changed` : olderController };
+    }
+    return undefined;
   }
 
   // Pods are replaced when the profile, its selected optional mounts or provider files change.
@@ -127,19 +227,24 @@ export function createWarmPool({ kube, owner, selector, owns, storage, effective
   }
 
   // A launch matches a warm pod only for the same checkout and Git metadata, including its admin
-  // directory, and the same SSH files.
-  const matches = (pod, { root, gitDir, git }, sshFiles) =>
-    pod.metadata.annotations?.["paseo.dev/ssh-files"] === sshFiles &&
-    pod.metadata.annotations?.["paseo.dev/worktree"] === root &&
-    pod.metadata.annotations?.["paseo.dev/repository"] === (gitDir ?? "") &&
-    pod.metadata.annotations?.["paseo.dev/git-layout"] === (git?.layout ?? "") &&
-    (git?.layout !== "linked" || sameGitAdmin(pod.metadata.annotations?.["paseo.dev/git-admin"], `worktrees/${git.admin}`));
+  // directory, and the same SSH files. Returns the fields that differ.
+  const checkoutMismatch = (pod, { root, gitDir, git }, sshFiles) => {
+    const annotations = pod.metadata.annotations ?? {};
+    return [
+      annotations["paseo.dev/worktree"] !== root && "worktree",
+      annotations["paseo.dev/repository"] !== (gitDir ?? "") && "repository",
+      annotations["paseo.dev/git-layout"] !== (git?.layout ?? "") && "git-layout",
+      git?.layout === "linked" && !sameGitAdmin(annotations["paseo.dev/git-admin"], `worktrees/${git.admin}`) && "git-admin",
+      annotations["paseo.dev/ssh-files"] !== sshFiles && "ssh-files",
+    ].filter(Boolean);
+  };
 
   async function reconcile(principal, profileName) {
     const current = inventory.get(key(principal, profileName));
     if (!current) return;
     const valid = current.validUntil > Date.now();
     const revision = desiredRevision(current, principal, profileName);
+    const wanted = components(current, principal, profileName);
     const pending = new Map(valid ? current.reservations.map((entry) => [entry.id, entry]) : []);
     const states = new Map();
     for await (const pod of list(principal, `${label.pool}=${profileName}`)) {
@@ -152,12 +257,16 @@ export function createWarmPool({ kube, owner, selector, owns, storage, effective
         pending.delete(id);
         continue;
       }
-      if (reservation && live(pod) && matches(pod, reservation, sshMounts(current.profile, current.ssh).join(",")) &&
-          pod.metadata.annotations?.["paseo.dev/pool-revision"] === revision) {
+      const problem = current.invalid ? { reason: "inventory-invalid", detail: current.invalid }
+        : !valid ? { reason: "inventory-expired" }
+        : !reservation ? { reason: "reservation-gone" }
+        : mismatch(pod, current, reservation, revision, wanted, sshMounts(current.profile, current.ssh).join(","));
+      if (!problem) {
         states.set(id, podReady(pod) ? "ready" : "starting");
         pending.delete(id);
       } else {
-        await removeStandby(pod);
+        // A reservation whose pod was discarded is reported as replaced once its new pod exists.
+        if (await removeStandby(pod, problem.reason, problem.detail) && reservation) current.discarded.set(id, problem);
       }
     }
     current.states = states;
@@ -170,14 +279,20 @@ export function createWarmPool({ kube, owner, selector, owns, storage, effective
       pod.metadata.labels[label.pool] = profileName;
       pod.metadata.labels[label.reservation] = reservation.id;
       pod.metadata.annotations["paseo.dev/pool-revision"] = revision;
+      for (const [key, annotation] of Object.entries(component)) pod.metadata.annotations[annotation] = wanted[key];
       await createWithSlot(kube, storage, pod);
       states.set(reservation.id, "starting");
+      if (current.discarded.has(reservation.id)) {
+        current.replaced.set(reservation.id, current.discarded.get(reservation.id));
+        current.discarded.delete(reservation.id);
+      }
     }
   }
 
   return {
     assigned,
     withProfile: locked,
+    reportCold: (principal, profileName, workspace, summary) => report.cold(principal, profileName, workspace, summary),
     async publish(principal, profileName, profile, input, credentialRevision, ssh) {
       return locked(principal, profileName, async () => {
         const id = key(principal, profileName);
@@ -193,20 +308,33 @@ export function createWarmPool({ kube, owner, selector, owns, storage, effective
           }
         } catch (error) {
           // An invalid inventory stops claims and retires this profile's unassigned pods.
-          inventory.set(id, { reservations: [], validUntil: 0, principal, profileName, profile, states: new Map() });
+          inventory.set(id, { reservations: [], validUntil: 0, principal, profileName, profile, states: new Map(),
+            replaced: new Map(), discarded: new Map(), invalid: String(error.message).slice(0, 200) });
+          await reconcile(principal, profileName).catch(() => undefined);
           throw error;
         }
         {
           const previous = inventory.get(id);
           inventory.set(id, {
-            reservations, profile, principal, profileName, ssh: sshFiles, states: previous?.states ?? new Map(),
+            reservations, profile, principal, profileName, ssh: sshFiles, states: previous?.states ?? new Map(), credentialRevision,
             revision: profileRevision([podProfileRevision(profile), credentialRevision]),
             validUntil: Date.now() + inventoryTtlMs,
+            // Kept across publishes until reported: the tick also discards and replaces pods.
+            replaced: previous?.replaced ?? new Map(), discarded: previous?.discarded ?? new Map(),
           });
           // A Kubernetes failure (quota, admission) keeps the valid inventory and the pods already created.
           await reconcile(principal, profileName);
-          const { states } = inventory.get(id);
-          return reservations.map(({ id: reservation }) => ({ id: reservation, state: states.get(reservation) ?? "absent" }));
+          const { states, replaced, discarded } = inventory.get(id);
+          // A reservation whose pod was replaced says why, once, for the daemon's log.
+          const result = reservations.map(({ id: reservation }) => ({
+            id: reservation, state: states.get(reservation) ?? "absent",
+            ...(replaced.has(reservation) && { replaced: replaced.get(reservation) }),
+          }));
+          const published = new Set(reservations.map(({ id: reservation }) => reservation));
+          for (const map of [replaced, discarded]) for (const reservation of [...map.keys()]) {
+            if (!published.has(reservation) || map === replaced) map.delete(reservation);
+          }
+          return result;
         }
       });
     },
@@ -217,7 +345,7 @@ export function createWarmPool({ kube, owner, selector, owns, storage, effective
           const profileName = pod.metadata.labels?.[label.pool];
           if (profileName && !pod.metadata.deletionTimestamp && owns(pod, principal)) {
             await locked(principal, profileName, async () => {
-              if (!inventory.has(key(principal, profileName))) await removeStandby(pod);
+              if (!inventory.has(key(principal, profileName))) await removeStandby(pod, "no-inventory-after-restart");
             });
           }
         }
@@ -227,24 +355,59 @@ export function createWarmPool({ kube, owner, selector, owns, storage, effective
       }
     },
     // Assigns the warm pod reserved for exactly these paths, once, keeping its UID.
-    async claim(principal, profileName, workspace, paths, credentialRevision) {
+    // `onCold` receives a one-line summary of why no warm pod was claimed.
+    async claim(principal, profileName, workspace, paths, credentialRevision, onCold = () => {}) {
       return locked(principal, profileName, async () => {
         const existing = await assigned(principal, workspace);
         if (existing) return existing;
+        // Candidates are logged only if the launch ends up cold (or the claim fails).
+        const skipped = [];
+        const logSkipped = () => { for (const { pod, reason, detail } of skipped) report.pod(pod, reason, detail, "skipped"); };
+        const cold = (summary) => {
+          logSkipped();
+          report.cold(principal, profileName, workspace, summary);
+          onCold(summary);
+          return null;
+        };
         const current = inventory.get(key(principal, profileName));
-        if (!current || current.validUntil <= Date.now()) return null;
+        if (!current) return cold(describeDiscard({ reason: "no-inventory-after-restart" }));
+        if (current.invalid) return cold(describeDiscard({ reason: "inventory-invalid", detail: current.invalid }));
+        if (current.validUntil <= Date.now()) return cold(describeDiscard({ reason: "inventory-expired" }));
         const revision = desiredRevision(current, principal, profileName, credentialRevision);
-        for await (const pod of list(principal, `${label.pool}=${profileName},!${label.assignment}`)) {
-          if (!owns(pod, principal) || !live(pod) || !matches(pod, paths, sshMounts(current.profile, paths.ssh).join(",")) ||
-              !current.reservations.some(({ id }) => id === pod.metadata.labels?.[label.reservation]) ||
-              pod.metadata.annotations?.["paseo.dev/pool-revision"] !== revision) continue;
-          try {
-            return await kube.claimPod(pod, { [label.assignment]: workspace });
-          } catch (error) {
-            if (!conflict(error)) throw error;
+        const wanted = components(current, principal, profileName, credentialRevision);
+        let own;
+        try {
+          for await (const pod of list(principal, `${label.pool}=${profileName},!${label.assignment}`)) {
+            if (!owns(pod, principal)) continue;
+            const sshFiles = sshMounts(current.profile, paths.ssh).join(",");
+            // Built for this checkout, whatever its SSH files.
+            const forThisCheckout = checkoutMismatch(pod, paths, sshFiles).every((field) => field === "ssh-files");
+            const problem = !current.reservations.some(({ id }) => id === pod.metadata.labels?.[label.reservation])
+              ? { reason: "reservation-gone" } : mismatch(pod, current, paths, revision, wanted, sshFiles);
+            if (problem) {
+              skipped.push({ pod, ...problem });
+              if (forThisCheckout) own ??= problem;
+              continue;
+            }
+            try {
+              return await kube.claimPod(pod, { [label.assignment]: workspace });
+            } catch (error) {
+              if (!conflict(error)) throw error;
+              own = { reason: "claimed-concurrently" };
+            }
           }
+        } catch (error) {
+          // A failed claim may still have landed (a timed-out PATCH): the caller logs the skipped
+          // candidates only if it then starts cold.
+          error.logSkipped = logSkipped;
+          throw error;
         }
-        return null;
+        // The pod built for this checkout explains the miss; without one, the checkout had no warm pod.
+        if (!own) return cold(skipped.length ? "no warm pod was built for this checkout" : "no warm pod was available for this profile");
+        return cold(own.reason === "claimed-concurrently" ? "another launch claimed the warm pod"
+          : own.reason === "checkout-mismatch" ? "the warm pod was built with other SSH files"
+          : own.reason === "revision-mismatch" ? `the warm pod was ${own.detail === olderController ? olderController : `built before its ${own.detail}`}`
+          : describeDiscard(own));
       });
     },
   };

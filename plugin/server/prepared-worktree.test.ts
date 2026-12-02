@@ -423,20 +423,20 @@ test("a claim during a refresh waits for it and adopts the refreshed checkout", 
 test("parallel claim: the workspace is handed over at once and launches wait until it reached the base", async () => {
   const f = await fixture();
   try {
-    const store = createReservationStore(f.base, { updateDelayMs: 300 });
+    // The update starts 2 s after the claim, so a claim that returns at the reserved commit did not wait
+    // for it (no wall-clock bound, which a busy machine breaks).
+    const store = createReservationStore(f.base, { updateDelayMs: 2_000 });
     const reserved = (await store.prepare("project", f.repo, "main", null))!;
     const moved = await commitOnMain(f, "second");
-    const started = Date.now();
     const claimed = await store.claim(f.request("feature"));
     assert.equal(claimed?.path, reserved.path);
-    assert.ok(Date.now() - started < 300, "claim does not wait for the update");
     // Handed over on its own branch at the reserved commit; nothing may run yet.
     assert.equal(f.git("-C", reserved.path, "symbolic-ref", "--short", "HEAD"), "feature");
     assert.equal(f.git("-C", reserved.path, "rev-parse", "HEAD"), reserved.commit);
     assert.equal(await store.pendingFor(reserved.path), true);
     assert.equal(await store.pendingFor(join(reserved.path, "sub")), true);
     // Two launches race the update: both wait, then see the base.
-    await Promise.all([store.awaitReady(reserved.path, 5_000), store.awaitReady(join(reserved.path, "sub"), 5_000)]);
+    await Promise.all([store.awaitReady(reserved.path, 10_000), store.awaitReady(join(reserved.path, "sub"), 10_000)]);
     assert.equal(f.git("-C", reserved.path, "rev-parse", "HEAD"), moved);
     assert.equal(f.git("-C", reserved.path, "symbolic-ref", "--short", "HEAD"), "feature");
     assert.equal(await readFile(join(reserved.path, "file"), "utf8"), "second");

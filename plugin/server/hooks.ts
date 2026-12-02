@@ -1,6 +1,6 @@
 import { discoverSshFiles } from "./ssh-files.js";
 import { isConfigured, profileRequiredMessage, workspaceRoute, type Configuration } from "../shared/settings.js";
-import { ensureSandbox, getSandbox, profiles } from "./controller.js";
+import { ensureSandbox, getSandbox, profiles, type SandboxStart } from "./controller.js";
 import { credentialRevision } from "./provider-files.js";
 import { syncCredentialMirror } from "./credential-mirror.js";
 import { resolveRepo, type RepoInfo } from "./repo.js";
@@ -9,7 +9,7 @@ import { buildWrap, forwardableEnv, type Wrap } from "./launch.js";
 export type HookDeps = {
   configuration(): Promise<Configuration>;
   repo?(cwd: string): Promise<RepoInfo>;
-  ensure?: typeof ensureSandbox;
+  ensure?: (...args: Parameters<typeof ensureSandbox>) => Promise<SandboxStart | undefined | void>;
   credentialRevision?: typeof credentialRevision;
   syncCredentials?: () => Promise<unknown>;
   status?: typeof getSandbox;
@@ -17,6 +17,8 @@ export type HookDeps = {
   sshFiles?: typeof discoverSshFiles;
   // Paseo gives hooks 30 seconds; stop waiting for a starting sandbox before that.
   startTimeoutMs?: number;
+  // The daemon log (cold starts and their reason).
+  log?: (message: string) => void;
 };
 
 export type LaunchInput = {
@@ -87,11 +89,14 @@ export async function wrapFor(deps: HookDeps, input: LaunchInput): Promise<Wrap 
         console.error(`Kubernetes Sandbox: ${repo.root} is a standalone checkout, so Git in its sandbox is read-mostly: ` +
           "status, log, diff and branches work, but commits and fetches fail. Use a Paseo worktree to commit from a sandbox.");
       }
-      await (deps.ensure ?? ensureSandbox)(
+      const start = await (deps.ensure ?? ensureSandbox)(
         privileged === undefined ? target : { ...target, privileged },
         input.workspaceId, { root: repo.root, gitDir: repo.gitDir, git: repo.git, ...(ssh && { ssh }) },
         { timeoutMs: deadline - Date.now(), ...(revision ? { credentialRevision: revision } : {}) },
       );
+      if (start && "cold" in start) {
+        (deps.log ?? console.error)(`Kubernetes Sandbox: workspace ${input.workspaceId} (${workspace.profile}) started cold: ${start.cold}.`);
+      }
     }
   } catch (e) {
     // Fail the launch: running unwrapped would silently leave the sandbox.

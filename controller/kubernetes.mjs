@@ -103,14 +103,16 @@ export function kubeClient({ namespace, connection }) {
       data,
     }, "application/merge-patch+json"),
     getService: (name) => call("GET", `/services/${encodeURIComponent(name)}`),
-    // A Warning Event on a pod, as `kubectl describe` and `kubectl get events` show it.
-    createEvent: (pod, reason, message) => {
+    // An Event on a pod, or on another object given as { apiVersion, kind, metadata: { name } }, as
+    // `kubectl get events` shows it (and `kubectl describe` for objects given with their uid).
+    createEvent: (target, reason, message, type = "Warning") => {
       const now = new Date().toISOString();
+      const { apiVersion = "v1", kind = "Pod", metadata: { name, uid } } = target;
       return call("POST", "/events", {
         apiVersion: "v1", kind: "Event",
-        metadata: { generateName: `${pod.metadata.name}.` },
-        involvedObject: { apiVersion: "v1", kind: "Pod", name: pod.metadata.name, uid: pod.metadata.uid, namespace },
-        type: "Warning", reason, message: message.slice(0, 1024),
+        metadata: { generateName: `${name}.` },
+        involvedObject: { apiVersion, kind, name, ...(uid && { uid }), namespace },
+        type, reason, message: message.slice(0, 1024),
         firstTimestamp: now, lastTimestamp: now, count: 1,
         source: { component: "paseo-sandbox-controller" },
       });

@@ -454,8 +454,12 @@ async function steps(id, port, stops) {
   const ssh = ["id_ed25519", "id_ed25519.pub", "known_hosts"];
   const publish = (reservations) => call(port, "PUT", "/v1/warm-pool", { profile: id, credentialRevision: revision, reservations, ssh })
     .then(({ reservations: states }) => Object.fromEntries(states.map((entry) => [entry.id, entry.state])));
+  // How each launch started the sandbox, as the controller reports it to the daemon.
+  const starts = [];
   const launch = (root) => call(port, "PUT", "/v1/sandboxes/ws",
-    { profile: id, privileged, root, gitDir, git: { layout: "linked", admin: root.split("/").at(-1) }, ssh });
+    { profile: id, privileged, root, gitDir, git: { layout: "linked", admin: root.split("/").at(-1) }, ssh })
+    .then((result) => { if (result.start) starts.push(result.start); return result; });
+  const events = (reason) => JSON.parse(kubectl("-n", namespace, "get", "events", "--field-selector", `reason=${reason}`, "-o", "json")).items;
   // Like the daemon, keep publishing the current reservations so the inventory never expires.
   let current = [];
   const publisher = setInterval(() => void publish(current).catch(() => undefined), 5_000);
@@ -479,6 +483,8 @@ async function steps(id, port, stops) {
   await eventually(`${id} launch ready`, async () => (await launch(first.root)).sandbox?.ready);
   const [claimed] = byReservation(first.id);
   assert.equal(claimed.metadata.uid, warm.metadata.uid, "the workspace claims the warm pod's UID");
+  // A retried PUT after a client timeout carries no start, so look for the warm claim among the reports.
+  assert.deepEqual(starts.filter((start) => start.warm), [{ warm: true }], "the launch reports the warm claim");
   const service = `${id}-sandbox-controller`;
   const sandbox = sandboxName("e2e", "ws", service);
   assert.equal(claimed.metadata.labels["paseo.dev/assignment"], sandbox);
@@ -552,6 +558,13 @@ async function steps(id, port, stops) {
   // Cold pods are named after the workspace's sandbox.
   const replacement = JSON.parse(kubectl("-n", namespace, "get", "pod", sandbox, "-o", "json"));
   assert.ok(ready(replacement), "the relaunch starts a Ready cold pod for the workspace");
+  // The cold start says why, to the daemon and in kubectl get events, as does the stop that preceded it.
+  // A retried PUT after a client timeout carries no start, so look for the cold start rather than the last one.
+  assert.deepEqual(starts.filter((start) => start.cold), [{ cold: "no warm pod was built for this checkout" }]);
+  await eventually(`${id} cold start event`, () => events("ColdStart").some(({ involvedObject, message }) =>
+    involvedObject.kind === "Deployment" && involvedObject.name === service && /started cold: no warm pod was built for this checkout/.test(message)));
+  await eventually(`${id} stop event`, () => events("SandboxDeleted").some(({ involvedObject, message }) =>
+    involvedObject.name === warm.metadata.name && /Reason: deleted-by-request\./.test(message)));
   assert.equal(replacement.metadata.labels["paseo.dev/pool"], undefined);
   assert.notEqual(replacement.metadata.uid, warm.metadata.uid);
   assert.equal(byReservation(second.id)[0].metadata.uid, replenished.metadata.uid, "the other warm pod stays in the pool");

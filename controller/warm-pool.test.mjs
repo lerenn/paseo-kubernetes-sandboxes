@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { KubernetesError } from "./kubernetes.mjs";
 import { buildPod, label } from "./pod.mjs";
-import { claimOrCold, createWarmPool, strandedClaims, parseReservations } from "./warm-pool.mjs";
+import { claimOrCold, createReporter, createWarmPool, discardReasons, strandedClaims, parseReservations } from "./warm-pool.mjs";
 
 const owner = { name: "controller", uid: "owner" };
 const worktree = { claimName: "data", basePath: "/home/paseo/.paseo/worktrees", subPath: "worktrees", pathDepth: 2 };
@@ -256,4 +256,247 @@ test("a claim that carries newer provider credentials than its warm pod falls ba
   const legacy = await pool.claim("daemon", "standard", "sbx-" + "c".repeat(32),
     { root: reservation(2).root, gitDir: reservation(2).gitDir, git: reservation(2).git });
   assert.equal(legacy.metadata.uid, next.metadata.uid);
+});
+
+// Every discard and skip is one JSON line and, except a launch's skipped candidates, one Event.
+function recorder() {
+  const lines = [];
+  const events = [];
+  const report = createReporter({
+    log: (line) => lines.push(JSON.parse(line)),
+    event: async (pod, reason, message) => { events.push({ pod: pod?.metadata.name ?? "(controller)", reason, message }); },
+  });
+  const reasons = (action = "discarded") => lines.filter((line) => line.action === action).map(({ reason, detail }) => detail ? `${reason}: ${detail}` : reason);
+  return { report, lines, events, reasons };
+}
+const withClock = async (offsetMs, run) => {
+  const now = Date.now;
+  Date.now = () => now() + offsetMs;
+  try { return await run(); } finally { Date.now = now; }
+};
+
+test("each discarded warm pod says why: reservation, inventory, liveness, checkout and the revision component", async () => {
+  const kube = fakeKube();
+  const r = recorder();
+  let optional = [];
+  const pool = createWarmPool({ kube, owner, storage, selector: "instance", owns: () => true, effectiveMounts: () => optional, report: r.report });
+  const one = reservation(1);
+  const publish = (profile, reservations, revision = rev("a")) => pool.publish("daemon", "standard", profile, reservations, revision);
+
+  // A standby from before reservations, then a reservation dropped by the daemon.
+  const legacy = buildPod("sbx-" + "e".repeat(32), "daemon", "standard", standard, { root: "/", git: { layout: "none" } }, owner, []);
+  legacy.metadata.labels[label.pool] = "standard";
+  await kube.createPod(legacy);
+  await publish(standard, [one]);
+  await publish(standard, []);
+  assert.deepEqual(r.reasons(), ["reservation-gone", "reservation-gone"]);
+
+  // Each component of the pod revision is named, and the daemon is told which reservation was replaced.
+  await publish(standard, [one]);
+  assert.deepEqual(await publish(standard, [one], rev("b")),
+    [{ id: one.id, state: "starting", replaced: { reason: "revision-mismatch", detail: "credentials/provider files changed" } }]);
+  await publish({ ...standard, image: "fixture-2" }, [one], rev("b"));
+  optional = [{ claimName: "datasets", subPath: "fixtures", mountPath: "/home/paseo/mounts/fixtures", access: "ro" }];
+  await publish({ ...standard, image: "fixture-2" }, [one], rev("b"));
+  assert.deepEqual(r.reasons().slice(2), [
+    "revision-mismatch: credentials/provider files changed", "revision-mismatch: profile changed", "revision-mismatch: optional mounts changed",
+  ]);
+  const profile = { ...standard, image: "fixture-2" };
+
+  // A pod built by a controller without component annotations.
+  const [current] = standbys(kube);
+  for (const key of ["paseo.dev/rev-profile", "paseo.dev/rev-credentials", "paseo.dev/rev-mounts", "paseo.dev/rev-shape"]) {
+    delete kube.pods.get(current.metadata.name).metadata.annotations[key];
+  }
+  kube.pods.get(current.metadata.name).metadata.annotations["paseo.dev/pool-revision"] = "old";
+  await publish(profile, [one], rev("b"));
+  assert.equal(r.reasons().at(-1), "revision-mismatch: built by an older controller");
+
+  // A failed or evicted pod, and a pod built for another checkout under the same reservation.
+  kube.pods.get(standbys(kube)[0].metadata.name).status = { phase: "Failed", reason: "Evicted" };
+  await publish(profile, [one], rev("b"));
+  assert.equal(r.reasons().at(-1), "pod-not-live: Failed/Evicted");
+  const moved = { ...one, root: reservation(2).root };
+  await publish(profile, [moved], rev("b"));
+  assert.equal(r.reasons().at(-1), "checkout-mismatch: worktree");
+
+  // An invalid inventory retires the profile's warm pods at once, with the validation error.
+  await assert.rejects(publish(profile, [moved, reservation(3), reservation(4)], rev("b")), /warmPoolCount/);
+  assert.equal(r.reasons().at(-1), "inventory-invalid: More unclaimed reservations than the profile's warmPoolCount.");
+  assert.deepEqual(standbys(kube), []);
+
+  // An inventory the daemon stopped refreshing.
+  await publish(profile, [moved], rev("b"));
+  await withClock(31_000, () => pool.tick());
+  assert.equal(r.reasons().at(-1), "inventory-expired");
+
+  // Each discard is also an Event on its pod.
+  assert.equal(r.events.length, r.reasons().length);
+  assert.ok(r.events.every(({ reason, pod }) => reason === "WarmPodDiscarded" && pod.startsWith("sbx-")));
+  assert.match(r.events.at(-1).message, /Reason: inventory-expired\./);
+});
+
+test("after a restart, warm pods with no inventory are discarded once the startup grace ends", async () => {
+  const kube = fakeKube();
+  await createWarmPool({ kube, owner, storage, selector: "instance", owns: () => true, report: recorder().report })
+    .publish("daemon", "standard", standard, [reservation(1)], rev("a"));
+  const r = recorder();
+  const restarted = createWarmPool({ kube, owner, storage, selector: "instance", owns: () => true, report: r.report });
+  await restarted.tick();
+  assert.deepEqual(r.reasons(), [], "kept during the grace period");
+  await withClock(31_000, () => restarted.tick());
+  assert.deepEqual(r.reasons(), ["no-inventory-after-restart"]);
+});
+
+test("a launch that starts cold logs each skipped candidate and one cold-start summary on the controller", async () => {
+  const kube = fakeKube();
+  const r = recorder();
+  const pool = createWarmPool({ kube, owner, storage, selector: "instance", owns: () => true, report: r.report });
+  const one = reservation(1);
+  const paths = { root: one.root, gitDir: one.gitDir, git: one.git };
+  const summaries = [];
+  const claim = (workspace, claimPaths, revision) =>
+    pool.claim("daemon", "standard", workspace, claimPaths, revision, (summary) => summaries.push(summary));
+
+  assert.equal(await claim("sbx-a", paths), null);
+  await pool.publish("daemon", "standard", standard, [one], rev("a"));
+  ready(kube, standbys(kube)[0]);
+  // Credentials changed since the warm pod was built.
+  assert.equal(await claim("sbx-b", paths, rev("b")), null);
+  // Another checkout than the one reserved.
+  assert.equal(await claim("sbx-c", { root: reservation(2).root, gitDir: one.gitDir, git: reservation(2).git }), null);
+  assert.deepEqual(summaries, [
+    "the Paseo daemon has not published a warm pool since the controller started",
+    "the warm pod was built before its credentials/provider files changed",
+    "no warm pod was built for this checkout",
+  ]);
+  assert.deepEqual(r.reasons("skipped"), ["revision-mismatch: credentials/provider files changed", "checkout-mismatch: worktree, git-admin"]);
+  assert.deepEqual(r.lines.filter(({ action }) => action === "cold-start").map(({ msg }) => msg), summaries.map((s) => `cold start: ${s}`));
+  // Skipped candidates are only logged; each cold start is one Event on the controller's Deployment.
+  assert.deepEqual(r.events.map(({ pod, reason }) => [pod, reason]), Array(3).fill(["(controller)", "ColdStart"]));
+  // A claimed warm pod is not a cold start.
+  assert.ok(await claim("sbx-d", paths, rev("a")));
+  assert.equal(summaries.length, 3);
+  // A claim that throws reports the failure as the cold reason.
+  const failed = [];
+  await claimOrCold({ async claim() { throw new Error("API down"); }, async assigned() { return null; } },
+    "daemon", "standard", "sbx-e", paths, () => {}, undefined, (summary) => failed.push(summary));
+  assert.deepEqual(failed, ["the warm claim failed (API down)"]);
+});
+
+test("controller deletes say why, and no record or annotation carries a secret or a path beyond the pod's own", async () => {
+  const r = recorder();
+  const pod = buildPod("sbx-" + "1".repeat(32), "daemon", "standard", standard, reservation(1), owner);
+  for (const [reason, detail] of [["idle-timeout", "30 min"], ["stranded-claim", "workspace pod sbx-a"], ["deleted-by-request"]]) {
+    r.report.pod(pod, reason, detail, "deleted");
+  }
+  assert.deepEqual(r.lines.map(({ reason }) => reason), ["idle-timeout", "stranded-claim", "deleted-by-request"]);
+  assert.ok(r.events.every(({ reason }) => reason === "SandboxDeleted"));
+  assert.ok(["idle-timeout", "stranded-claim", "deleted-by-request"].every((reason) => discardReasons.includes(reason)));
+
+  // A full run through the pool: the records carry only names, ids, reasons and details.
+  const kube = fakeKube();
+  const pool = createWarmPool({ kube, owner, storage, selector: "instance", owns: () => true, report: r.report });
+  const secret = rev("f");
+  await pool.publish("daemon", "standard", standard, [reservation(1)], secret);
+  await pool.publish("daemon", "standard", standard, [reservation(1)], rev("a"));
+  await pool.claim("daemon", "standard", "sbx-z", { root: reservation(2).root, gitDir: reservation(1).gitDir, git: reservation(2).git }, secret);
+  for (const line of r.lines) {
+    assert.deepEqual(Object.keys(line).filter((key) => !["msg", "action", "pod", "profile", "principal", "reservation", "reason", "detail", "workspace", "summary"].includes(key)), []);
+    assert.doesNotMatch(JSON.stringify(line), /\/home\/|[0-9a-f]{40}/, JSON.stringify(line));
+  }
+  for (const event of r.events) assert.doesNotMatch(event.message, /\/home\/|[0-9a-f]{40}/);
+  // Component annotations are short digests, never the provider revision itself.
+  const annotations = standbys(kube)[0].metadata.annotations;
+  assert.match(annotations["paseo.dev/rev-credentials"], /^[0-9a-f]{16}$/);
+  assert.ok(!secret.startsWith(annotations["paseo.dev/rev-credentials"]));
+});
+
+test("a warm claim logs no skipped candidates; a cold one names this checkout's own pod", async () => {
+  const kube = fakeKube();
+  const r = recorder();
+  const pool = createWarmPool({ kube, owner, storage, selector: "instance", owns: () => true, report: r.report });
+  const profile = { ...standard, warmPoolCount: 3 };
+  const [a, b, c] = [reservation(1), reservation(2), reservation(3)];
+  await pool.publish("daemon", "standard", profile, [a, b, c], rev("a"));
+  for (const pod of standbys(kube)) ready(kube, pod);
+  const paths = (x) => ({ root: x.root, gitDir: x.gitDir, git: x.git });
+  // C is listed after A and B: claiming it is warm, with nothing skipped.
+  assert.ok(await pool.claim("daemon", "standard", "sbx-c", paths(c)));
+  assert.deepEqual(r.lines.filter(({ action }) => action === "skipped" || action === "cold-start"), []);
+
+  // A's pod is terminating: its own pod explains the miss, whatever other pods are listed.
+  const summaries = [];
+  const [podA] = standbys(kube).filter((pod) => pod.metadata.labels[label.reservation] === a.id);
+  kube.pods.get(podA.metadata.name).metadata.deletionTimestamp = "now";
+  assert.equal(await pool.claim("daemon", "standard", "sbx-a", paths(a), undefined, (s) => summaries.push(s)), null);
+  assert.deepEqual(summaries, ["the pod is not running (deleting)"]);
+  // A checkout without a pod: no warm pod was built for it, even though B's pod is listed.
+  kube.pods.get(podA.metadata.name).metadata.deletionTimestamp = undefined;
+  delete kube.pods.get(podA.metadata.name).metadata.deletionTimestamp;
+  assert.equal(await pool.claim("daemon", "standard", "sbx-x", paths(reservation(4)), undefined, (s) => summaries.push(s)), null);
+  assert.equal(summaries.at(-1), "no warm pod was built for this checkout");
+
+  // Another launch took the pod between the list and the claim.
+  const claimPod = kube.claimPod;
+  kube.claimPod = async () => { throw new KubernetesError("PATCH", 409); };
+  assert.equal(await pool.claim("daemon", "standard", "sbx-b", paths(b), undefined, (s) => summaries.push(s)), null);
+  assert.equal(summaries.at(-1), "another launch claimed the warm pod");
+  // A claim that fails is a cold start on the controller too, with the candidates it skipped.
+  kube.claimPod = async () => { throw new KubernetesError("PATCH", 403); };
+  const before = r.lines.length;
+  const failed = [];
+  assert.equal(await claimOrCold(pool, "daemon", "standard", "sbx-b", paths(b), () => {}, undefined, (s) => failed.push(s)), null);
+  assert.equal(failed.length, 1);
+  const added = r.lines.slice(before);
+  assert.equal(added.at(-1).action, "cold-start");
+  assert.match(added.at(-1).summary, /^the warm claim failed/);
+  assert.ok(added.some(({ action }) => action === "skipped"), "skipped candidates are logged before the failure");
+  assert.equal(r.events.at(-1).reason, "ColdStart");
+  kube.claimPod = claimPod;
+});
+
+test("replacements are reported to the daemon once, only when a new pod exists, and a pod already gone is not reported", async () => {
+  const kube = fakeKube();
+  const r = recorder();
+  let optional = [];
+  const pool = createWarmPool({ kube, owner, storage, selector: "instance", owns: () => true, effectiveMounts: () => optional, report: r.report });
+  const one = reservation(1);
+  await pool.publish("daemon", "standard", standard, [one], rev("a"));
+  // Discarded and rebuilt by the tick: reported on the next publish, then not again.
+  optional = [{ claimName: "datasets", subPath: "fixtures", mountPath: "/home/paseo/mounts/fixtures", access: "ro" }];
+  await pool.tick();
+  assert.deepEqual((await pool.publish("daemon", "standard", standard, [one], rev("a")))[0].replaced,
+    { reason: "revision-mismatch", detail: "optional mounts changed" });
+  assert.equal((await pool.publish("daemon", "standard", standard, [one], rev("a")))[0].replaced, undefined);
+  // A claimed reservation's unassigned pod is discarded without a replacement: not "replaced".
+  const states = await pool.publish("daemon", "standard", standard, [{ ...one, claimed: true }], rev("b"));
+  assert.equal(states[0].replaced, undefined);
+  assert.equal(r.reasons().at(-1), "revision-mismatch: credentials/provider files changed");
+  // A pod someone else deleted between the list and the delete (404) is not reported.
+  await pool.publish("daemon", "standard", standard, [reservation(2)], rev("b"));
+  const count = r.lines.length;
+  kube.deletePod = async () => null;
+  await pool.publish("daemon", "standard", standard, [reservation(3)], rev("b"));
+  assert.equal(r.lines.length, count);
+});
+
+test("a launch whose SSH files differ from its warm pod's starts cold and says so", async () => {
+  const kube = fakeKube();
+  const r = recorder();
+  const pool = createWarmPool({ kube, owner, storage, selector: "instance", owns: () => true, report: r.report });
+  const profile = { ...standard,
+    sharedHome: { claimName: "data", mounts: [{ subPath: ".gitconfig", mountPath: "/home/paseo/.gitconfig", access: "ro" }] },
+    ssh: { path: ".ssh", hosts: ["github.com"], gitConfigMap: "standard-sandbox-git" } };
+  const one = reservation(1);
+  await pool.publish("daemon", "standard", profile, [one], rev("a"), ["id_ed25519", "known_hosts"]);
+  ready(kube, standbys(kube)[0]);
+  const summaries = [];
+  const paths = { root: one.root, gitDir: one.gitDir, git: one.git };
+  assert.equal(await pool.claim("daemon", "standard", "sbx-a", { ...paths, ssh: ["id_rsa", "known_hosts"] }, rev("a"),
+    (s) => summaries.push(s)), null);
+  assert.deepEqual(summaries, ["the warm pod was built with other SSH files"]);
+  assert.deepEqual(r.reasons("skipped"), ["checkout-mismatch: ssh-files"]);
+  // The same files claim it.
+  assert.ok(await pool.claim("daemon", "standard", "sbx-b", { ...paths, ssh: ["known_hosts", "id_ed25519"] }, rev("a")));
 });
