@@ -8,7 +8,7 @@ import { createPolicy, podProfileRevision, requireMcpRelay, sandboxName } from "
 import { readTLS, reloadTLS } from "./tls.mjs";
 import { createMountSelections, MountUpdateError } from "./profile-mounts.mjs";
 import { buildPod, keptEnvironmentFor, label, managedBy, requiredProfileMounts, sameGitAdmin } from "./pod.mjs";
-import { claimOrCold, createWarmPool, createWithSlot, strandedClaims } from "./warm-pool.mjs";
+import { claimOrCold, createReporter, createWarmPool, createWithSlot, strandedClaims } from "./warm-pool.mjs";
 import { slotWorkspace, stuckMessage, stuckTerminatingSeconds } from "./fencing.mjs";
 
 const config = JSON.parse(readFileSync(process.env.CONTROLLER_CONFIG, "utf8"));
@@ -75,7 +75,14 @@ const directorySync = directorySyncMode(storageMountInfo, {
 });
 console.log("Session storage", storageMountInfo.fsType, "uses directory sync mode", directorySync + ".");
 const storage = await sessionStorage(sessionStorageRoot, { uid: sessionControllerUID, gid, directorySync });
-const warmPool = createWarmPool({ kube, owner, selector, owns, storage, effectiveMounts: mounts.effective });
+// Why pods are discarded, skipped or deleted: a JSON log line each, and a Normal Event on the pod, or on
+// this controller's Deployment for a cold start (kubectl get events).
+const report = createReporter({
+  log: (line) => console.log(line),
+  event: (pod, reason, message) => kube.createEvent(
+    pod ?? { apiVersion: "apps/v1", kind: "Deployment", metadata: { name: serviceName } }, reason, message, "Normal"),
+});
+const warmPool = createWarmPool({ kube, owner, selector, owns, storage, effectiveMounts: mounts.effective, report });
 const hasWarmPools = Object.values(config.profiles).some((profile) => profile.warmPoolCount > 0);
 
 // Activity of each sandbox, in memory: a sandbox with no running command for its profile's idle time is deleted.
@@ -98,7 +105,9 @@ async function sweep() {
     if (stranded.has(pod)) {
       const assignment = pod.metadata.labels[label.assignment];
       await withSandbox(assignment, async () => {
-        if (owns(pod, pod.metadata.labels?.[label.principal])) await kube.deletePod(pod);
+        if (!owns(pod, pod.metadata.labels?.[label.principal])) return;
+        await kube.deletePod(pod);
+        report.pod(pod, "stranded-claim", `workspace pod ${assignment}`, "deleted");
       });
       continue;
     }
@@ -111,6 +120,7 @@ async function sweep() {
       const entry = activity.get(name);
       if (idle && !pod.metadata.deletionTimestamp && !entry.active && Date.now() - entry.last >= idle) {
         await kube.deletePod(pod);
+        report.pod(pod, "idle-timeout", `${Math.round(idle / 60_000)} min`, "deleted");
         activity.delete(name);
       }
     });
@@ -318,13 +328,19 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
       }
       if (request.method === "GET") return send(response, 200, { sandbox: status(pod) });
       if (request.method === "DELETE") {
-        if (pod) await kube.deletePod(pod);
+        if (pod) {
+          await kube.deletePod(pod);
+          report.pod(pod, "deleted-by-request", undefined, "deleted");
+        }
         return send(response, 202, { sandbox: null });
       }
       if (!pod) await storage.requireUnbound(name);
+      // How this request started the sandbox, for the daemon's log: a claimed warm pod or a cold start.
+      let start;
       if (!pod && desiredProfile.warmPoolCount > 0) {
         pod = await claimOrCold(warmPool, principal, body.profile, name, { root: body.root, gitDir: body.gitDir, git: body.git, ssh: body.ssh },
-          undefined, body.credentialRevision);
+          undefined, body.credentialRevision, (summary) => { start = { cold: summary }; });
+        if (pod && !start) start = { warm: true };
       }
       if (!pod) {
         try {
@@ -352,7 +368,7 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
         await storage.activate(pod.metadata.name, name, sessionMappings(desiredProfile.sessionPersistence));
       }
       touch(name);
-      return send(response, 200, { sandbox: status(pod) });
+      return send(response, 200, { sandbox: status(pod), ...(start && { start }) });
     });
   } catch (error) {
     console.error(error.message);

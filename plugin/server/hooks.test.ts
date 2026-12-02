@@ -209,3 +209,12 @@ test("a launch sends the current provider revision so the controller never claim
   }, launch);
   assert.deepEqual(seen, ["c".repeat(64), undefined]);
 });
+
+test("a cold start is logged with the controller's reason; a warm claim is not", async () => {
+  const logs: string[] = [];
+  await wrapFor({ ...deps, log: (message) => logs.push(message),
+    ensure: async () => ({ cold: "the warm pod was built before its credentials/provider files changed" }) }, launch);
+  await wrapFor({ ...deps, log: (message) => logs.push(message), ensure: async () => ({ warm: true as const }) }, launch);
+  assert.equal(logs.length, 1);
+  assert.match(logs[0]!, /started cold: the warm pod was built before its credentials\/provider files changed\.$/);
+});

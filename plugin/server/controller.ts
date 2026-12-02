@@ -30,6 +30,9 @@ const sandboxStatus = z.object({
   stuckTerminatingSeconds: z.number().int().nonnegative().optional(),
 }).nullable();
 const statusResponse = z.object({ sandbox: sandboxStatus });
+// How a launch's sandbox was started: a claimed warm pod, or cold and why.
+const sandboxStart = z.union([z.object({ warm: z.literal(true) }), z.object({ cold: z.string().max(500) })]);
+export type SandboxStart = z.infer<typeof sandboxStart>;
 export type SandboxStatus = z.infer<typeof sandboxStatus>;
 
 // One JSON request to the Gateway. The token is read per call (a rotated file is picked up) and never logged.
@@ -114,7 +117,8 @@ export async function ensureSandbox(
   workspaceId: string,
   paths: { root: string; gitDir: string | null; git: GitLayout; ssh?: string[] },
   { timeoutMs = 25_000, intervalMs = 1000, credentialRevision }: { timeoutMs?: number; intervalMs?: number; credentialRevision?: string } = {},
-): Promise<void> {
+): Promise<SandboxStart | undefined> {
+  let start: SandboxStart | undefined;
   const deadline = Date.now() + timeoutMs;
   const body = {
     profile: c.profile, privileged: c.privileged, root: paths.root, ...(paths.gitDir ? { gitDir: paths.gitDir } : {}),
@@ -128,7 +132,11 @@ export async function ensureSandbox(
   for (;;) {
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw new Error("The sandbox is still starting. Try again in a moment.");
-    const { sandbox } = await call<{ sandbox: SandboxStatus }>(c, "PUT", sandboxPath(workspaceId), body, Math.min(remaining, 15_000));
+    const response = await call<{ sandbox: SandboxStatus; start?: unknown }>(c, "PUT", sandboxPath(workspaceId), body, Math.min(remaining, 15_000));
+    const { sandbox } = response;
+    // The request that started the sandbox says whether it claimed a warm pod (newer controllers; older ones omit it).
+    const parsed = sandboxStart.safeParse(response.start);
+    if (!start && parsed.success) start = parsed.data;
     if (!sandbox?.deleting && (sandbox?.phase === "Failed" || sandbox?.phase === "Succeeded")) {
       throw new Error("The sandbox stopped before it became ready. Stop it in Paseo and retry.");
     }
@@ -139,7 +147,7 @@ export async function ensureSandbox(
         throw new Error("The sandbox doesn't protect this workspace's Git metadata. Upgrade the Gateway and the " +
           "controllers to v0.8.10 or later, and stop any sandbox started before that.");
       }
-      return;
+      return start;
     }
     if (Date.now() + intervalMs > deadline) throw new Error("The sandbox is still starting. Try again in a moment.");
     await new Promise((r) => setTimeout(r, intervalMs));

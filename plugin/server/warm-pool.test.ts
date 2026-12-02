@@ -266,3 +266,57 @@ test("the planner hands ready remote-tracking bases to the background fetcher, o
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("the daemon log says when the controller replaced a warm pod and when publishing fails or recovers", async () => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), "planner-log-"));
+  const home = process.env.HOME;
+  process.env.HOME = root;
+  try {
+    const repo = join(root, "repo");
+    await mkdir(repo);
+    execFileSync("git", ["-C", repo, "init", "-q", "-b", "main"]);
+    await writeFile(join(repo, "f"), "x");
+    execFileSync("git", ["-C", repo, "add", "f"]);
+    execFileSync("git", ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "i"]);
+    const { store } = fakeStore();
+    const connection = { id: "lab", name: "Lab", controllerUrl: "https://gateway.test", tokenFile: "/token", gateway: true };
+    let answer: (ids: string[]) => unknown = (ids) => ({ reservations: ids.map((id) => ({ id, state: "ready" })) });
+    const logs: string[] = [];
+    const planner = createWarmPlanner({
+      fetcher: false, syncCredentials: async () => {}, protectGit: async () => {},
+      credentialRevision: async () => "0".repeat(64),
+      configuration: async () => ({ connections: [connection] }) as unknown as Configuration,
+      store, stateDirectory: join(root, "state"), intervalMs: 3_600_000, log: (message) => logs.push(message),
+      discover: async () => [{ id: "standard", label: "Pod", privileged: false, warmPoolCount: 1 }],
+      publish: async (_connection, body) => answer((body as { reservations: { id: string }[] }).reservations.map(({ id }) => id)),
+    });
+    await planner.start();
+    await planner.draft("p1", repo, "main", { connectionId: "lab", profile: "standard" });
+    for (let i = 0; i < 3; i++) await planner.reconcileNow();
+    assert.deepEqual(logs, []);
+    const [reserved] = store.list();
+
+    answer = (ids) => ({ reservations: ids.map((id) => ({ id, state: "starting",
+      replaced: { reason: "revision-mismatch", detail: "credentials/provider files changed" } })) });
+    await planner.reconcileNow();
+    assert.deepEqual(logs, [`Kubernetes Sandbox: the controller replaced the warm pod for ${reserved!.path} (standard): ` +
+      "revision-mismatch (credentials/provider files changed)."]);
+
+    // A failure is logged when it starts or changes, not on every pass, and its recovery once.
+    answer = () => { throw new Error("More unclaimed reservations than the profile's warmPoolCount."); };
+    await planner.reconcileNow();
+    await planner.reconcileNow();
+    answer = (ids) => ({ reservations: ids.map((id) => ({ id, state: "ready" })) });
+    await planner.reconcileNow();
+    await planner.reconcileNow();
+    assert.deepEqual(logs.slice(1), [
+      "Kubernetes Sandbox: could not publish the warm pool for standard (lab); its warm pods are dropped until it succeeds: " +
+        "More unclaimed reservations than the profile's warmPoolCount.",
+      "Kubernetes Sandbox: warm pool for standard (lab) published again.",
+    ]);
+    planner.stop();
+  } finally {
+    process.env.HOME = home;
+    await rm(root, { recursive: true, force: true });
+  }
+});

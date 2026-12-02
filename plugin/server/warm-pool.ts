@@ -29,7 +29,11 @@ const targetSchema = z.object({
   projectId: z.string(), repo: z.string(), ref: z.string(), lastUsed: z.number(),
   pool: z.object({ connectionId: z.string(), profile: z.string() }).nullable(),
 });
-const states = z.object({ reservations: z.array(z.object({ id: z.string(), state: z.string() })) });
+const states = z.object({ reservations: z.array(z.object({
+  id: z.string(), state: z.string(),
+  // Why the controller replaced this reservation's warm pod (newer controllers; older ones omit it).
+  replaced: z.object({ reason: z.string(), detail: z.string().optional() }).optional(),
+})) });
 const sameKey = (a: PoolKey | null, b: PoolKey | null) =>
   a === b || (a !== null && b !== null && a.connectionId === b.connectionId && a.profile === b.profile);
 const sameTarget = (a: { repo: string; ref: string }, b: { repo: string; ref: string }) => a.repo === b.repo && a.ref === b.ref;
@@ -53,11 +57,15 @@ export function createWarmPlanner(options: {
   intervalMs?: number;
   // Background fetch of reserved bases; `false` disables it (tests).
   fetcher?: BaseFetcher | false;
+  log?: (message: string) => void;
 }) {
   const { store, stateDirectory } = options;
   const discover = options.discover ?? profiles;
   const publish = options.publish ?? ((connection, body) => call(connection, "PUT", "/v1/warm-pool", body, 5_000));
   const targetsFile = join(stateDirectory, "targets.json");
+  const log = options.log ?? ((message: string) => console.error(message));
+  // The last publish failure per pool, so a failure is logged when it starts or changes, not every pass.
+  const publishFailures = new Map<string, string>();
   let targets: Target[] = [];
   let draft: { repo: string; ref: string; projectId: string; pool: PoolKey | null; at: number } | undefined;
   const creating = new Map<string, { pool: PoolKey | null; at: number }>();
@@ -196,11 +204,26 @@ export function createWarmPlanner(options: {
             return [];
           }) }),
         }));
-        for (const { id, state } of response.reservations) {
+        const poolName = JSON.stringify([pool.connectionId, pool.profile]);
+        if (publishFailures.delete(poolName)) log(`Kubernetes Sandbox: warm pool for ${pool.profile} (${pool.connectionId}) published again.`);
+        for (const { id, state, replaced } of response.reservations) {
+          if (replaced) {
+            const path = published.find((r) => r.id === id)?.path ?? id;
+            log(`Kubernetes Sandbox: the controller replaced the warm pod for ${path} (${pool.profile}): ` +
+              `${replaced.reason}${replaced.detail ? ` (${replaced.detail})` : ""}.`);
+          }
           if (state === "assigned") await store.retire(id);
         }
-      } catch {
-        // Retry on the next pass; the controller drops reservations it no longer hears about.
+      } catch (error) {
+        // Retry on the next pass; the controller drops reservations it no longer hears about, and
+        // retires this profile's warm pods if the inventory was invalid.
+        const poolName = JSON.stringify([pool.connectionId, pool.profile]);
+        const message = error instanceof Error ? error.message : String(error);
+        if (publishFailures.get(poolName) !== message) {
+          publishFailures.set(poolName, message);
+          log(`Kubernetes Sandbox: could not publish the warm pool for ${pool.profile} (${pool.connectionId}); ` +
+            `its warm pods are dropped until it succeeds: ${message}`);
+        }
       }
       for (const r of store.list()) {
         if (sameKey(r.pool, pool) && r.phase === "claimed" && (r.claimedAt ?? 0) <= Date.now() - claimedGraceMs) {
