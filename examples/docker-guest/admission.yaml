@@ -69,6 +69,22 @@ spec:
       expression: >-
         ('paseo.dev/git-submodules' in object.metadata.annotations) && object.metadata.annotations['paseo.dev/git-submodules'] != '' ?
           object.metadata.annotations['paseo.dev/git-submodules'].split(',') : []
+    # Each submodule mount is the one its own annotation entry names, in the annotation's order (controller/pod.mjs
+    # builds them in that order), compared as lists so the check stays linear.
+    - name: subPaths
+      expression: >-
+        (variables.pod.containers.exists(c, c.name == 'main' && has(c.volumeMounts)) ?
+          variables.pod.containers.filter(c, c.name == 'main')[0].volumeMounts : []).filter(m, m.mountPath.startsWith((string(variables.repositoryPath) + '/modules/'))).map(m, m.mountPath)
+    - name: subBound
+      expression: >-
+        ['/objects', '/refs', '/refs/replace', '/commondir', '/gitdir'].all(k, variables.subPaths.filter(p, p.endsWith(k)) ==
+          variables.submodules.map(e, (string(variables.repositoryPath) + '/modules/') + e.split(':')[0] + (k == '/commondir' || k == '/gitdir' ? '/worktrees/' + e.split(':')[1] : '') + k)) &&
+        variables.subPaths.filter(p, p.endsWith('/logs') && !p.contains('/worktrees/')) ==
+          variables.submodules.map(e, (string(variables.repositoryPath) + '/modules/') + e.split(':')[0] + '/logs') &&
+        variables.subPaths.filter(p, p.endsWith('/logs') && p.contains('/worktrees/')) ==
+          variables.submodules.map(e, (string(variables.repositoryPath) + '/modules/') + e.split(':')[0] + '/worktrees/' + e.split(':')[1] + '/logs') &&
+        variables.subPaths.filter(p, p.contains('/worktrees/') && !p.endsWith('/commondir') && !p.endsWith('/gitdir') && !p.endsWith('/logs')) ==
+          variables.submodules.map(e, (string(variables.repositoryPath) + '/modules/') + e.split(':')[0] + '/worktrees/' + e.split(':')[1])
     - name: gitMounts
       expression: >-
         variables.gitLayout == 'linked' ?
@@ -258,6 +274,7 @@ spec:
                 size(variables.gitMounts) + 8 * size(variables.submodules) &&
               size(variables.submodules) <= 128 &&
           size(c.volumeMounts.filter(m, m.mountPath.startsWith((string(variables.repositoryPath) + '/modules/')))) == 8 * size(variables.submodules) &&
+          variables.subBound &&
           ['/objects', '/refs', '/refs/replace', '/commondir', '/gitdir'].all(e, size(c.volumeMounts.filter(m, m.mountPath.startsWith((string(variables.repositoryPath) + '/modules/')) &&
             m.mountPath.endsWith(e))) == size(variables.submodules)) &&
           c.volumeMounts.all(m, !m.mountPath.startsWith((string(variables.repositoryPath) + '/modules/')) || (!m.mountPath.matches('/[.][.]?(/|$)') && m.mountPath.substring(size((string(variables.repositoryPath) + '/modules/'))).matches('^[A-Za-z0-9_][A-Za-z0-9._/-]*/(objects|refs|refs/replace|logs|worktrees/[A-Za-z0-9][A-Za-z0-9._-]{0,127}(/(commondir|gitdir|logs))?)$') &&

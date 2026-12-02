@@ -149,6 +149,13 @@ for (const [make, change] of [
     (p) => { delete subMount(p, "sub/refs/replace").readOnly; },
     (p) => { const m = p.spec.containers[0].volumeMounts.find(({ mountPath }) => mountPath === `${gitDir}/refs/replace`); delete m.readOnly; },
     (p) => { const list = p.spec.containers[0].volumeMounts; list.splice(list.findIndex(({ mountPath }) => mountPath === `${gitDir}/refs/replace`), 1); },
+    // Another admin directory than the annotation names, mounted consistently.
+    (p) => { for (const m of p.spec.containers[0].volumeMounts) {
+      if (m.mountPath.startsWith(`${gitDir}/modules/sub/worktrees/example`)) {
+        m.mountPath = m.mountPath.replace("/sub/worktrees/example", "/sub/worktrees/other");
+        if (m.subPath && m.name !== "git-submodule-logs") m.subPath = m.subPath.replace("/sub/worktrees/example", "/sub/worktrees/other");
+      }
+    } },
   ]) {
     const pod = withSubmodules();
     change(pod);
