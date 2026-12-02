@@ -40,9 +40,26 @@ export default function contribute(server: PluginServerContext) {
     const { projects } = await paseo.projects.list();
     return projects.find((entry) => entry.projectId === projectId && entry.projectKind === "git");
   }
+  const legacySweeps = new Map<string, number>();
+  // Remove v0.6.x prepared checkouts no workspace uses, at most every 30 minutes per project.
+  async function sweepLegacy(paseo: PaseoApi, repo: string) {
+    if ((legacySweeps.get(repo) ?? 0) > Date.now() - 30 * 60_000) return;
+    legacySweeps.set(repo, Date.now());
+    const { entries } = await paseo.workspaces.list({ includeBackground: true });
+    const directories = entries.flatMap((entry) => [entry.workspaceDirectory, entry.projectRootPath])
+      .filter((path): path is string => typeof path === "string" && path.length > 0);
+    const { removed, kept } = await reservations.sweepLegacy(repo, directories);
+    if (removed.length || kept.length) {
+      console.log(`Kubernetes Sandbox removed ${removed.length} unused v0.6 prepared checkouts and kept ${kept.length}:`,
+        kept.map(({ path, reason }) => `${path} (${reason})`).join("; "));
+    }
+  }
   server.handle(prepareCheckout, async ({ projectId, ref, execution }, { paseo }) => {
     const project = await gitProject(paseo, projectId);
-    if (project) await planner.draft(project.projectId, project.projectRootPath, ref, execution);
+    if (project) {
+      await planner.draft(project.projectId, project.projectRootPath, ref, execution);
+      void sweepLegacy(paseo, project.projectRootPath).catch(() => undefined);
+    }
     return {};
   });
   // Hold launches until the settings write changes the revision or the client disappears.

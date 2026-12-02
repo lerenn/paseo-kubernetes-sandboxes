@@ -124,6 +124,8 @@ export function createWarmPlanner(options: {
         }
       }
     }
+    // Follow moved bases in place; the warm pods mount the same paths and stay.
+    for (const r of reservations) if (r.phase === "ready") await store.refresh(r.id).catch(() => undefined);
     let prepared = false;
     let synced = false;
     const prepareOnce = async (target: { projectId: string; repo: string; ref: string }, pool: PoolKey | null) => {
@@ -137,7 +139,7 @@ export function createWarmPlanner(options: {
       if (count >= 0) {
         const slots = desired(pool, count);
         // Retained checkouts are kept for inspection but no longer hold a slot.
-        const open = mine.filter((r) => r.phase === "ready" || r.phase === "preparing");
+        const open = mine.filter((r) => r.phase === "ready" || r.phase === "preparing" || r.phase === "refreshing");
         for (const r of open) {
           const slot = slots.get(JSON.stringify([r.repo, r.ref]));
           if (slot && slot.count > 0) slot.count--;
@@ -149,7 +151,7 @@ export function createWarmPlanner(options: {
       }
       // Publish ready and recently claimed checkouts; the controller keeps one pod per unclaimed checkout.
       const published = store.list().filter((r) => sameKey(r.pool, pool) &&
-        (r.phase === "ready" || (r.phase === "claimed" && !r.released && (r.claimedAt ?? 0) > Date.now() - claimedGraceMs)));
+        (r.phase === "ready" || r.phase === "refreshing" || (r.phase === "claimed" && !r.released && (r.claimedAt ?? 0) > Date.now() - claimedGraceMs)));
       try {
         // Keep sandbox credentials current before any warm pod is created from them.
         if (!synced) {

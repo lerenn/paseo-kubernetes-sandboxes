@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { test } from "node:test";
 import { createReservationStore, projectHash } from "./prepared-worktree.js";
 
@@ -214,6 +214,130 @@ test("a claim for another Execution releases the reservation's warm pod", async 
     await store.prepare("project", f.repo, "main", { connectionId: "c", profile: "docker" });
     await store.claim(f.request("local-work"), null);
     assert.deepEqual(store.list().map((r) => [r.phase, r.released]), [["claimed", true]]);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+const commitOnMain = async (f: Awaited<ReturnType<typeof fixture>>, content: string) => {
+  await writeFile(join(f.repo, "file"), content);
+  f.git("add", "file");
+  f.git("-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-qm", content);
+  return f.git("rev-parse", "HEAD");
+};
+
+test("a base that moves between prepare and claim is followed in place: same checkout, same reservation", async () => {
+  const f = await fixture();
+  try {
+    const store = createReservationStore(f.base);
+    const reserved = (await store.prepare("project", f.repo, "main", { connectionId: "c", profile: "docker" }))!;
+    const inode = (await stat(reserved.path)).ino;
+    // Paseo's create flow fetched: the base now points at a newer commit.
+    const moved = await commitOnMain(f, "second");
+    const claimed = await store.claim(f.request("feature"), { connectionId: "c", profile: "docker" });
+    assert.deepEqual(claimed, { type: "created", path: reserved.path });
+    assert.equal((await stat(reserved.path)).ino, inode);
+    assert.equal(f.git("-C", reserved.path, "rev-parse", "HEAD"), moved);
+    assert.equal(f.git("-C", reserved.path, "symbolic-ref", "--short", "HEAD"), "feature");
+    assert.equal(await readFile(join(reserved.path, "file"), "utf8"), "second");
+    assert.equal(f.git("-C", reserved.path, "status", "--porcelain"), "");
+    // Same reservation, so the controller keeps (and the launch claims) the same warm pod.
+    assert.deepEqual(store.list().map((r) => [r.id, r.phase, r.commit]), [[reserved.id, "claimed", moved]]);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("refresh follows a moved base without unparking the reservation for long or replacing it", async () => {
+  const f = await fixture();
+  try {
+    const store = createReservationStore(f.base);
+    const reserved = (await store.prepare("project", f.repo, "main", null))!;
+    const inode = (await stat(reserved.path)).ino;
+    await store.refresh(reserved.id);
+    assert.equal(store.list()[0]?.commit, reserved.commit, "no move, no change");
+    const moved = await commitOnMain(f, "second");
+    await store.refresh(reserved.id);
+    assert.deepEqual(store.list().map((r) => [r.id, r.phase, r.commit]), [[reserved.id, "ready", moved]]);
+    assert.deepEqual(listed(f.git), [f.repo], "still parked");
+    assert.equal((await stat(reserved.path)).ino, inode);
+    // A restarted store reads the refreshed commit and still claims in place.
+    const restarted = createReservationStore(f.base);
+    await restarted.load();
+    assert.equal((await restarted.claim(f.request("feature")))?.path, reserved.path);
+    assert.equal(f.git("-C", reserved.path, "rev-parse", "HEAD"), moved);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("when the base cannot be updated in place the reservation and its pod are kept", async () => {
+  const f = await fixture();
+  try {
+    const store = createReservationStore(f.base);
+    const reserved = (await store.prepare("project", f.repo, "main", null))!;
+    await commitOnMain(f, "second");
+    // The checkout cannot be written: the in-place update fails, Paseo checks out normally.
+    execFileSync("chmod", ["0555", reserved.path]);
+    try {
+      assert.equal(await store.claim(f.request("feature")), undefined);
+    } finally {
+      execFileSync("chmod", ["0755", reserved.path]);
+    }
+    assert.deepEqual(store.list().map((r) => [r.id, r.phase, r.commit]), [[reserved.id, "ready", reserved.commit]]);
+    assert.deepEqual(listed(f.git), [f.repo], "re-parked");
+    assert.equal(f.git("branch", "--list", "feature"), "");
+    // Once writable again, the next claim follows the base in place.
+    assert.equal((await store.claim(f.request("feature")))?.path, reserved.path);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("legacy prepared checkouts are removed only when unused, unchanged and pushed", async () => {
+  const f = await fixture();
+  try {
+    const store = createReservationStore(f.base);
+    const project = join(f.base, projectHash(f.repo));
+    await mkdir(project, { recursive: true });
+    f.git("update-ref", "refs/remotes/origin/main", "main");
+    await writeFile(join(f.repo, ".gitignore"), "node_modules/\n");
+    f.git("add", ".gitignore");
+    f.git("-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-qm", "ignore");
+    f.git("update-ref", "refs/remotes/origin/main", "main");
+    const legacy = (n: number) => `paseo-prepared-0000000${n}-0000-4000-8000-000000000000`;
+    for (let n = 1; n <= 6; n++) f.git("worktree", "add", "-q", "-b", legacy(n), join(project, legacy(n)), "main");
+    const path = (n: number) => join(project, legacy(n));
+    // 1: unused, only ignored setup output -> removed.
+    await mkdir(join(path(1), "node_modules"));
+    await writeFile(join(path(1), "node_modules", "x"), "x");
+    // 2: a workspace's directory -> kept.
+    // 3: has a change -> kept.
+    await writeFile(join(path(3), "work.txt"), "user work");
+    // 4: renamed branch (claimed and used) -> kept.
+    f.git("-C", path(4), "branch", "-m", "my-feature");
+    // 5: a local commit on no remote branch -> kept.
+    await writeFile(join(path(5), "file"), "local");
+    f.git("-C", path(5), "-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-qam", "local");
+    // 6: directory deleted by hand, metadata left behind -> metadata removed.
+    await rm(path(6), { recursive: true, force: true });
+    // An unregistered leftover directory -> kept.
+    await mkdir(join(project, legacy(7)));
+
+    const result = await store.sweepLegacy(f.repo, [path(2), f.repo]);
+    assert.deepEqual(result.removed, [path(1)]);
+    assert.deepEqual(Object.fromEntries(result.kept.map(({ path: p, reason }) => [basename(p), reason])), {
+      [legacy(2)]: "used by a workspace",
+      [legacy(3)]: "has changes",
+      [legacy(4)]: "not on its own prepared branch",
+      [legacy(5)]: "has commits on no remote branch",
+      [legacy(7)]: "not a registered Git worktree",
+    });
+    assert.equal(await exists(path(1)), false);
+    assert.equal(f.git("branch", "--list", legacy(1)), "");
+    assert.equal(await readFile(join(path(3), "work.txt"), "utf8"), "user work");
+    assert.ok(!listed(f.git).includes(path(6)));
+    assert.deepEqual(listed(f.git).sort(), [f.repo, path(2), path(3), path(4), path(5)].sort());
   } finally {
     await f.cleanup();
   }
