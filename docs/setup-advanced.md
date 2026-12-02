@@ -81,6 +81,45 @@ Limits:
 
    The launch checks catch links but not content.
 
+### SSH keys in sandboxes
+
+**Security trade-off.** With this on, which is the default, any agent in any sandbox can read the daemon's private SSH key and use it from inside the pod. It can also copy the key out. Use a dedicated deploy or machine key with the narrowest repository access that works, rather than a personal key. Keep only that key where sandboxes look, or turn the feature off.
+
+Sandboxes mount the daemon's SSH keys from the [shared home](#optional-shared-daemon-home), so agents can use Git over SSH with the daemon's access. It's set once for all backends:
+
+```yaml
+sandbox:
+  ssh:
+    enabled: true          # the default; false removes every SSH mount and the Git config
+    path: .ssh             # on the shared-home claim, the daemon's ~/.ssh by default
+    hosts: [github.com]    # https://<host>/ remotes go over SSH
+```
+
+To expose a dedicated key only, put it in its own directory, such as `~/.ssh/paseo-sandbox/` with its `.pub` and a `known_hosts`, and set `path: .ssh/paseo-sandbox`.
+
+SSH keys need a shared home; without one they stay off, and the release notes warn.
+
+**What a sandbox gets.** Before each launch and warm pod, the Paseo plugin lists that directory. It reads names and file metadata only, never contents. It offers:
+- private keys named `id_*` that have a matching `.pub`;
+- those `.pub` files;
+- `known_hosts`;
+- `config`.
+
+Agent sockets, `authorized_keys` and anything else in the directory are never mounted, and nothing is mounted without a private key.
+
+Each file is mounted read-only, by itself, at `~/.ssh/<name>` in the main container. The Docker sidecar, other sidecars and init containers never get them. The main container also gets a generated Git config, which `GIT_CONFIG_SYSTEM` points at. That config:
+- includes the image's own `/etc/gitconfig`;
+- rewrites `https://<host>/` to `git@<host>:` for each configured host;
+- runs ssh with `StrictHostKeyChecking=yes` and `BatchMode=yes`.
+
+A `core.sshCommand` or `url.*.insteadOf` in a mounted `~/.gitconfig` takes precedence over it. Every https fetch from a configured host, including public dependencies, then uses the key.
+
+**Refused.** The plugin refuses the launch when any offered file is a symlink, isn't owned by the daemon user, or has other hard links. It also refuses when a private key can be read or written by group or others, or when `config` or `known_hosts` is writable by them. Run `chmod 600` on keys and `chmod go-w` on the rest. ssh in the sandbox runs as the daemon's UID, as the shared home requires, so 0600 keys work over the read-only mount.
+
+**Warned.** A configured host missing from `known_hosts` is named in a warning, with no key or fingerprint. Git over SSH to it fails in sandboxes until you add it on the daemon, for example `ssh-keyscan github.com >> ~/.ssh/known_hosts`, after checking the fingerprint.
+
+The admission policies allow these mounts only read-only, only in the main container, and only when the backend enables SSH. A running sandbox keeps the files it started with until it is relaunched. Unclaimed warm pods are replaced when the files change.
+
 ### Optional shared daemon home
 
 The daemon can mount a ReadWriteMany NFS claim at `/home/paseo`. Workspace pods can use individual provider files from the same export. Enable this per authorized backend profile under `controller.profile`, in both Standard and Docker releases where needed. The workspace image must run the harness as a user with `HOME=/home/paseo` and matching UID/GID access. The claim must exist in each backend namespace that references it.

@@ -106,6 +106,7 @@ jobs:
           bash .github/scripts/check-warm-pool.sh "$RUNNER_TEMP/standard-values.yaml"
           bash .github/scripts/check-mcp-relay.sh
           bash .github/scripts/check-sandbox-defaults.sh
+          bash .github/scripts/check-ssh.sh
           helm package charts/paseo-sandboxes --destination "$RUNNER_TEMP"
       - name: Render and validate opt-in shared home for both backend profiles
         run: |
@@ -115,7 +116,7 @@ jobs:
               --set "controller.profile.warmPoolCount=1" \
               --set-json "controller.sandbox.sharedHome={\"claimName\":\"paseo-home\",\"mounts\":[{\"subPath\":\".paseo-sandbox/credentials/.codex/auth.json\",\"mountPath\":\"/home/paseo/.codex/auth.json\",\"access\":\"ro\"}]}" \
               > "$RUNNER_TEMP/$profile-home.yaml"
-            yq -r 'select(.kind == "ConfigMap") | .data."config.json"' "$RUNNER_TEMP/$profile-home.yaml" |
+            yq -r 'select(.kind == "ConfigMap" and .data."config.json" != null) | .data."config.json"' "$RUNNER_TEMP/$profile-home.yaml" |
               node --input-type=module -e '
                 import assert from "node:assert/strict";
                 import { readFileSync } from "node:fs";
@@ -161,8 +162,10 @@ jobs:
           kind create cluster --name e2e --image kindest/node:v1.34.0@sha256:7416a61b42b1662ca6ca89f02028ac133a309a2a30ba309614e8ec94d976dc5a \
             --kubeconfig "$RUNNER_TEMP/e2e.kubeconfig" --wait 90s
           kind load docker-image paseo-controller:e2e --name e2e
+          docker build -f .github/e2e/workspace.Dockerfile -t paseo-e2e-workspace:1 .github/e2e
+          kind load docker-image paseo-e2e-workspace:1 --name e2e
           # Pull workspace images into the node before the test's readiness timers start.
-          for image in buildpack-deps:bookworm-scm docker:28.5.2-dind; do
+          for image in alpine:3.20 docker:28.5.2-dind; do
             docker exec e2e-control-plane crictl pull "$image" > /dev/null
           done
           node .github/scripts/e2e-warm-session.mjs "$RUNNER_TEMP/e2e.kubeconfig" e2e-control-plane paseo-controller:e2e | tee "$RUNNER_TEMP/e2e.log"
@@ -172,6 +175,7 @@ jobs:
           grep -q '^docker: agent reached the MCP endpoint through the relay$' "$RUNNER_TEMP/e2e.log"
           for check in standard docker "standard cold" "docker cold"; do
             grep -q "^$check: sandbox Git metadata protected; commit, fetch and branch work$" "$RUNNER_TEMP/e2e.log"
+            grep -q "^$check: Git over SSH works with the read-only key; unknown hosts are refused$" "$RUNNER_TEMP/e2e.log"
           done
           grep -q '^Warm pod session persistence end-to-end checks passed.$' "$RUNNER_TEMP/e2e.log"
   version:

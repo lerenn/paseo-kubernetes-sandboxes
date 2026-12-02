@@ -10,7 +10,7 @@ profile_config() {
   local profile=$1
   shift
   helm template "$profile" "$chart" -n "$profile" -f "$RUNNER_TEMP/$profile-values.yaml" "$@" |
-    yq -r 'select(.kind == "ConfigMap") | .data."config.json"' |
+    yq -r 'select(.kind == "ConfigMap" and .data."config.json" != null) | .data."config.json"' |
     jq -ce --arg name "$profile" '.profiles[$name]'
 }
 
