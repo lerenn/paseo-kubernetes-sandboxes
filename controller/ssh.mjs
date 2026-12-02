@@ -17,7 +17,8 @@ export const sshShape = Object.freeze({
   environment: "GIT_CONFIG_SYSTEM",
   // Variables a client could forward to drop the generated config or its strict host key checking; the
   // sandbox's own (unset) values win.
-  keptEnvironment: ["GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_SSH_COMMAND", "GIT_SSH", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"],
+  keptEnvironment: ["GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL", "GIT_SSH_COMMAND", "GIT_SSH",
+    "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"],
   maxFiles: 16,
 });
 const hostName = /^(?=.{1,253}$)[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/;

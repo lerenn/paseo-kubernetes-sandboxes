@@ -120,7 +120,7 @@ A `core.sshCommand` or `url.*.insteadOf` in a mounted `~/.gitconfig` takes prece
 
 The admission policies allow these mounts only read-only and only in the main container. The Docker guest guard also denies them, and every backend's session-claim policy denies the Git config, when the backend doesn't enable SSH. `sandbox.ssh.path` may not overlap another shared-home mount, worktree or repository storage, or Paseo's and the harnesses' directories, so nothing else exposes the SSH directory to a sandbox.
 
-The sandbox's Git config settings and `GIT_SSH_COMMAND` can't be overridden from the daemon's environment.
+The daemon's environment can't override the sandbox's Git config: `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_COUNT`, `GIT_CONFIG_PARAMETERS`, `GIT_SSH` and `GIT_SSH_COMMAND` keep the sandbox's own values.
 
 The daemon's `config` is mounted as it is. Settings that refer to things a sandbox doesn't have don't work there:
 - an `IdentityFile` not named `id_*`;

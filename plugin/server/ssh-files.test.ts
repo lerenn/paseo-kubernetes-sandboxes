@@ -67,6 +67,8 @@ test("SSH discovery refuses keys others can read, and skips other unsafe files w
     [(ssh: string) => linkSync(join(ssh, "known_hosts"), join(ssh, "..", "known_hosts-copy")), "known_hosts", /other hard links/],
     // A key without a usable public half is left out with it.
     [(ssh: string) => chmodSync(join(ssh, "id_ed25519.pub"), 0o666), "id_ed25519", /writable by other users/],
+    // A stray key without a public half is never offered, whatever its mode.
+    [(ssh: string) => { writeFileSync(join(ssh, "id_old"), secret); chmodSync(join(ssh, "id_old"), 0o644); }, "id_old", null],
     // A directory where a key name was, as a kubelet leaves for a missing subPath.
     [(ssh: string) => mkdirSync(join(ssh, "id_old")), "id_old", /not a regular file/],
   ] as const) {
@@ -76,7 +78,8 @@ test("SSH discovery refuses keys others can read, and skips other unsafe files w
       const warnings: string[] = [];
       const files = await discoverSshFiles(setting, { home: dir, warn: (message) => warnings.push(message) });
       assert.ok(!files.includes(left), `${left} is left out`);
-      assert.ok(warnings.some((message) => reason.test(message)), warnings.join("\n"));
+      assert.ok(reason === null || warnings.some((message) => reason.test(message)), warnings.join("\n"));
+      if (left !== "id_ed25519") assert.ok(files.includes("id_ed25519"), "the usable key is still offered");
       assert.ok(warnings.every((message) => !message.includes(secret)));
     } finally {
       rmSync(dir, { recursive: true, force: true });

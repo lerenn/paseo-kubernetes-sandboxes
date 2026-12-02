@@ -56,7 +56,9 @@ export async function discoverSshFiles(
     if (uid !== undefined && stats.uid !== uid) { skip("it is not owned by the daemon user."); continue; }
     // A hard link from elsewhere would let whoever writes that other name change what sandboxes read here.
     if (stats.nlink > 1) { skip("it has other hard links."); continue; }
-    // A private key others can read is exposed already; refuse rather than spread it further.
+    // A key that would be offered (it has a public half) but that others can read is exposed already;
+    // refuse rather than spread it further. A stray key without one is never offered.
+    if (isPrivate && !names.includes(`${name}.pub`)) continue;
     if (isPrivate && (stats.mode & 0o077) !== 0) {
       throw new Error(`The SSH key ${file} is readable or writable by other users. Run chmod 600 on it before sandboxes mount it.`);
     }
