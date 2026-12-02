@@ -1,5 +1,7 @@
 import { isConfigured, profileRequiredMessage, workspaceRoute, type Configuration } from "../shared/settings.js";
 import { ensureSandbox, getSandbox, profiles } from "./controller.js";
+import { credentialRevision } from "./provider-files.js";
+import { syncCredentialMirror } from "./credential-mirror.js";
 import { resolveRepo, type RepoInfo } from "./repo.js";
 import { buildWrap, forwardableEnv, type Wrap } from "./launch.js";
 
@@ -7,6 +9,8 @@ export type HookDeps = {
   configuration(): Promise<Configuration>;
   repo?(cwd: string): Promise<RepoInfo>;
   ensure?: typeof ensureSandbox;
+  credentialRevision?: typeof credentialRevision;
+  syncCredentials?: () => Promise<unknown>;
   status?: typeof getSandbox;
   profiles?: typeof profiles;
   // Paseo gives hooks 30 seconds; stop waiting for a starting sandbox before that.
@@ -57,14 +61,24 @@ export async function wrapFor(deps: HookDeps, input: LaunchInput): Promise<Wrap 
         throw new Error("The saved profile is unavailable or its privilege level changed. Select an authorized profile in Kubernetes Sandbox → Workspaces.");
       }
     }
+    // Sandboxes mount the credential mirror; bring it up to date before any pod starts or command runs.
+    // A hung home volume must not use up Paseo's hook deadline, so wait at most a few seconds.
+    await Promise.race([
+      (deps.syncCredentials ?? syncCredentialMirror)().catch(() => undefined),
+      new Promise((resolve) => setTimeout(resolve, Math.min(5_000, Math.max(0, (deadline - Date.now()) / 4))).unref?.()),
+    ]);
     if (input.reuseOnly) {
       const sandbox = await (deps.status ?? getSandbox)(connection, input.workspaceId);
       if (!sandbox?.ready || sandbox.deleting || sandbox.profile !== workspace.profile) return undefined;
     } else {
       const target = { ...connection, profile: workspace.profile };
+      // Without a revision the controller still claims a matching warm pod by its published inventory.
+      const revision = await (deps.credentialRevision ?? credentialRevision)(workspace.connectionId, workspace.profile)
+        .catch(() => undefined);
       await (deps.ensure ?? ensureSandbox)(
         privileged === undefined ? target : { ...target, privileged },
-        input.workspaceId, { root: repo.root, gitDir: repo.gitDir }, { timeoutMs: deadline - Date.now() },
+        input.workspaceId, { root: repo.root, gitDir: repo.gitDir },
+        { timeoutMs: deadline - Date.now(), ...(revision ? { credentialRevision: revision } : {}) },
       );
     }
   } catch (e) {

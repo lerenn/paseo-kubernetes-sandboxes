@@ -31,6 +31,9 @@ function fakeStore() {
 
 test("each controller profile keeps warmPoolCount checkouts for its most recent targets and publishes them", async () => {
   const root = await mkdtemp(join(await realpath(tmpdir()), "planner-"));
+  // Track no real provider files from the developer's home.
+  const home = process.env.HOME;
+  process.env.HOME = root;
   try {
     const repos: Record<string, string> = {};
     for (const name of ["one", "two"]) {
@@ -48,6 +51,8 @@ test("each controller profile keeps warmPoolCount checkouts for its most recent 
     let counts: Record<string, number> = { docker: 2 };
     const assigned = new Set<string>();
     const planner = createWarmPlanner({
+      syncCredentials: async () => {},
+      credentialRevision: async () => "0".repeat(64),
       configuration: async () => ({ connections: [connection] }) as unknown as Configuration,
       store, stateDirectory: join(root, "state"), intervalMs: 3_600_000,
       discover: async () => Object.entries(counts).map(([id, warmPoolCount]) =>
@@ -96,6 +101,8 @@ test("each controller profile keeps warmPoolCount checkouts for its most recent 
     // Disabling the pool retires its unclaimed checkouts.
     counts = {};
     const restarted = createWarmPlanner({
+      syncCredentials: async () => {},
+      credentialRevision: async () => "0".repeat(64),
       configuration: async () => ({ connections: [connection] }) as unknown as Configuration,
       store, stateDirectory: join(root, "state"), intervalMs: 3_600_000,
       discover: async () => [], publish: async () => ({ reservations: [] }),
@@ -105,6 +112,7 @@ test("each controller profile keeps warmPoolCount checkouts for its most recent 
     restarted.stop();
     assert.deepEqual(store.list().filter((r) => r.phase === "ready"), []);
   } finally {
+    process.env.HOME = home;
     await rm(root, { recursive: true, force: true });
   }
 });
@@ -120,6 +128,8 @@ test("a Local draft prepares one unbound checkout and is preferred for claims", 
     execFileSync("git", ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "i"]);
     const { store } = fakeStore();
     const planner = createWarmPlanner({
+      syncCredentials: async () => {},
+      credentialRevision: async () => "0".repeat(64),
       configuration: async () => ({ connections: [] }) as unknown as Configuration,
       store, stateDirectory: join(root, "state"), intervalMs: 3_600_000,
     });
@@ -135,6 +145,25 @@ test("a Local draft prepares one unbound checkout and is preferred for claims", 
     await planner.created("p", repo, "main", { connectionId: "lab", profile: "docker" });
     assert.deepEqual(planner.preference(repo, "refs/heads/main"), { connectionId: "lab", profile: "docker" });
   } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("the planner keeps the credential mirror current even without warm pools", async () => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), "planner-sync-"));
+  let syncs = 0;
+  const planner = createWarmPlanner({
+    syncCredentials: async () => { syncs++; },
+    credentialRevision: async () => "0".repeat(64),
+    configuration: async () => ({ connections: [] }) as unknown as Configuration,
+    store: fakeStore().store, stateDirectory: join(root, "state"), intervalMs: 3_600_000, credentialIntervalMs: 10,
+  });
+  try {
+    await planner.start();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.ok(syncs >= 3, `synced ${syncs} times`);
+  } finally {
+    planner.stop();
     await rm(root, { recursive: true, force: true });
   }
 });

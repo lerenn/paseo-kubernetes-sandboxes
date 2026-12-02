@@ -122,7 +122,8 @@
       {{- end -}}
       {{- if $enabled -}}
         {{- range index $files $provider -}}
-          {{- $mounts = append $mounts (dict "subPath" . "mountPath" (printf "/home/paseo/%s" .) "access" "ro") -}}
+          {{- /* Sandboxes mount the plugin's redacted credential mirror, never the daemon's own files. */ -}}
+          {{- $mounts = append $mounts (dict "subPath" (printf ".paseo-sandbox/credentials/%s" .) "mountPath" (printf "/home/paseo/%s" .) "access" "ro") -}}
         {{- end -}}
       {{- end -}}
     {{- end -}}

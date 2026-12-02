@@ -85,7 +85,7 @@ test("controller rejects legacy bearer tokens without explicit migration mode", 
 });
 
 test("shared home requires explicit, isolated per-profile mounts", () => {
-  const mount = { subPath: ".codex/auth.json", mountPath: "/home/paseo/.codex/auth.json", access: "ro" };
+  const mount = { subPath: ".paseo-sandbox/credentials/.codex/auth.json", mountPath: "/home/paseo/.codex/auth.json", access: "ro" };
   const sharedHome = { claimName: "home", mounts: [mount] };
   const worktree = { ...profile.worktree, claimName: "home", subPath: ".paseo/worktrees", pathDepth: 2 };
   const optedIn = { ...profile, worktree, sharedHome };
@@ -107,7 +107,7 @@ test("shared home requires explicit, isolated per-profile mounts", () => {
       /Shared home mounts require/);
   }
   assert.throws(() => policyFor({ ...optedIn, worktree: profile.worktree }), /pathDepth/);
-  assert.throws(() => policyFor({ ...optedIn, repository: { ...worktree, subPath: ".codex" } }), /separate from/);
+  assert.throws(() => policyFor({ ...optedIn, repository: { ...worktree, subPath: ".paseo-sandbox" } }), /separate from/);
   assert.throws(() => policyFor({
     ...optedIn, podSpec: { volumes: [{ name: "bypass", persistentVolumeClaim: { claimName: "home" } }] },
   }), /controller-managed volume/);
@@ -118,7 +118,7 @@ test("shared home requires explicit, isolated per-profile mounts", () => {
     ...optedIn, container: { volumeMounts: [{ name: "other", mountPath: "/home/paseo/.codex" }] },
   }), /destinations must be disjoint/);
   assert.throws(() => policyFor({
-    ...optedIn, sharedHome: { ...sharedHome, mounts: [mount, { ...mount, mountPath: "/home/paseo/alias", access: "rw" }] },
+    ...optedIn, sharedHome: { ...sharedHome, mounts: [mount, { ...mount, mountPath: "/home/paseo/alias" }] },
   }), /sources must be disjoint/);
 });
 
@@ -177,5 +177,25 @@ test("warmPoolCount matches the chart's 0-64 bound", () => {
   assert.equal(withCount(64).profilesFor("daemon")[0].warmPoolCount, 64);
   for (const invalid of [-1, 65, 1.5, "1", 2147483647]) {
     assert.throws(() => withCount(invalid), /warmPoolCount must be an integer between 0 and 64/);
+  }
+});
+
+test("shared home never mounts the daemon's own credential files or a writable credential mirror", () => {
+  const base = { ...profile, worktree: { ...profile.worktree, pathDepth: 1 } };
+  const withHome = (mounts) => createPolicy({ ...config, profiles: { default: { ...base,
+    sharedHome: { claimName: "paseo-home", mounts } } } });
+  const mount = (subPath, access = "ro", file = subPath.replace(/^\.paseo-sandbox\/credentials\//, "")) =>
+    ({ subPath, mountPath: "/home/paseo/" + file, access });
+  // The preset's mirror files, read-only.
+  withHome([mount(".paseo-sandbox/credentials/.claude/.credentials.json"), mount(".paseo-sandbox/credentials/.codex/config.toml")]);
+  for (const mounts of [
+    [mount(".claude/.credentials.json")],
+    [mount(".codex/auth.json", "ro")],
+    [mount(".paseo-sandbox/credentials/.claude/.credentials.json", "rw")],
+    [{ subPath: ".paseo-sandbox", mountPath: "/home/paseo/mirror", access: "ro" }],
+    [{ subPath: ".paseo-sandbox/credentials", mountPath: "/home/paseo/mirror", access: "rw" }],
+    [{ subPath: ".paseo-sandbox/credentials/.claude/other.json", mountPath: "/home/paseo/other.json", access: "ro" }],
+  ]) {
+    assert.throws(() => withHome(mounts), /daemon's own credential files/, JSON.stringify(mounts));
   }
 });

@@ -382,6 +382,11 @@ if (generated) sharedHome.mounts.push(
   { subPath: ".claude/.credentials.json", mountPath: "/home/paseo/.claude/.credentials.json", access: "ro" },
   { subPath: ".claude/settings.json", mountPath: "/home/paseo/.claude/settings.json", access: "ro" },
 );
+// Provider files are mounted from the plugin's redacted credential mirror, never the daemon's own files.
+const providerFiles = [".claude/.credentials.json", ".claude/settings.json", ".codex/auth.json", ".codex/config.toml"];
+for (const mount of sharedHome.mounts) {
+  if (providerFiles.includes(mount.subPath)) mount.subPath = ".paseo-sandbox/credentials/" + mount.subPath;
+}
 const optedIn = { ...profile, worktree: { ...profile.worktree, pathDepth: 1 }, sharedHome };
 const policy = createPolicy({
   profiles: { [profileName]: optedIn },
@@ -416,6 +421,8 @@ for (const change of [
   (p) => p.spec.containers[0].volumeMounts.find((m) => m.name === "shared-home").mountPath = "/home/paseo",
   (p) => p.spec.volumes.find((v) => v.name === "shared-home").persistentVolumeClaim.claimName = "other",
   (p) => p.spec.containers[1].volumeMounts.push(p.spec.containers[0].volumeMounts.find((m) => m.name === "shared-home")),
+  // A pod may not mount the daemon's own credentials file, which still holds its refresh token.
+  (p) => { p.spec.containers[0].volumeMounts.find((m) => m.mountPath === "/home/paseo/.codex/auth.json").subPath = ".codex/auth.json"; },
 ]) {
   const changed = withHome();
   change(changed);

@@ -237,6 +237,9 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
         if (body.privileged !== undefined && body.privileged !== Boolean(profile.docker?.enabled)) {
           return send(response, 409, { error: "Sandbox profile privilege changed. Select the profile again in Paseo." });
         }
+        if (body.credentialRevision !== undefined && !/^[a-f0-9]{64}$/.test(body.credentialRevision)) {
+          return send(response, 400, { error: "Invalid provider revision." });
+        }
         desiredProfile = profile;
         desired = buildPod(name, principal, body.profile, profile, body, owner);
       } catch {
@@ -289,7 +292,8 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
       }
       if (!pod) await storage.requireUnbound(name);
       if (!pod && desiredProfile.warmPoolCount > 0) {
-        pod = await claimOrCold(warmPool, principal, body.profile, name, { root: body.root, gitDir: body.gitDir });
+        pod = await claimOrCold(warmPool, principal, body.profile, name, { root: body.root, gitDir: body.gitDir },
+          undefined, body.credentialRevision);
       }
       if (!pod) {
         try {

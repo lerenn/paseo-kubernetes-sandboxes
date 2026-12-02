@@ -108,10 +108,14 @@ export async function ensureSandbox(
   c: Connection & { profile: string; privileged?: boolean },
   workspaceId: string,
   paths: { root: string; gitDir: string | null },
-  { timeoutMs = 25_000, intervalMs = 1000 }: { timeoutMs?: number; intervalMs?: number } = {},
+  { timeoutMs = 25_000, intervalMs = 1000, credentialRevision }: { timeoutMs?: number; intervalMs?: number; credentialRevision?: string } = {},
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs;
-  const body = { profile: c.profile, privileged: c.privileged, root: paths.root, ...(paths.gitDir ? { gitDir: paths.gitDir } : {}) };
+  const body = {
+    profile: c.profile, privileged: c.privileged, root: paths.root, ...(paths.gitDir ? { gitDir: paths.gitDir } : {}),
+    // Lets the controller refuse a warm pod built from older provider credentials and start cold.
+    ...(credentialRevision ? { credentialRevision } : {}),
+  };
   for (;;) {
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw new Error("The sandbox is still starting. Try again in a moment.");

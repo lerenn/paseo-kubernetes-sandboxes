@@ -30,24 +30,41 @@ worktree:
   pathDepth: 2                       # project ID / worktree slug
 sharedHome:
   claimName: paseo-home
-  mounts:
-    - subPath: .codex/auth.json
-      mountPath: /home/paseo/.codex/auth.json
-      access: ro
-    - subPath: .codex/config.toml
-      mountPath: /home/paseo/.codex/config.toml
-      access: ro
-    - subPath: .claude/.credentials.json
-      mountPath: /home/paseo/.claude/.credentials.json
-      access: ro
-    - subPath: .claude/settings.json
-      mountPath: /home/paseo/.claude/settings.json
-      access: ro
+  providers:
+    codex: true
+    claude: true
 ```
 
-This example assumes file-backed provider login and a claim rooted at the daemon home. Use only the entries the installed harnesses require. Codex reads `config.toml` and, with file-backed login, `auth.json` under `CODEX_HOME` (default `~/.codex`). Claude Code uses `~/.claude/settings.json` and can use `~/.claude/.credentials.json` for file-backed login on Linux. Check the pinned build's effective `CLAUDE_CONFIG_DIR`, the location and need for its separate global `.claude.json`, and which files the build needs to write. Prefer keeping mutable Claude global state local to the pod. Adjust each source and destination and set the harness environment where your deployment uses custom paths. Keychain-backed logins require separate authentication configuration.
+This example assumes file-backed provider login and a claim rooted at the daemon home. Enable only the providers the installed harnesses require. Codex reads `config.toml` and, with file-backed login, `auth.json` under `CODEX_HOME` (default `~/.codex`). Claude Code uses `~/.claude/settings.json` and can use `~/.claude/.credentials.json` for file-backed login on Linux. Check the pinned build's effective `CLAUDE_CONFIG_DIR`, the location and need for its separate global `.claude.json`, and which files the build needs to write. Prefer keeping mutable Claude global state local to the pod. Adjust each source and destination and set the harness environment where your deployment uses custom paths. Keychain-backed logins require separate authentication configuration.
 
-For file-backed login using the default provider homes, use `sharedHome.providers: {codex: true, claude: true}` under the backend profile. This adds the four read-only files shown above. Remove those entries from `mounts` if the corresponding preset is enabled. Additional disjoint explicit mounts may be kept in the list.
+`sharedHome.providers: {codex: true, claude: true}` mounts four read-only files at their usual paths: `~/.codex/auth.json`, `~/.codex/config.toml`, `~/.claude/.credentials.json` and `~/.claude/settings.json`. They come from the plugin's credential mirror described below. Add other disjoint files under `sharedHome.mounts` if needed.
+
+#### Provider credentials in sandboxes
+
+With `sharedHome.providers`, sandboxes never mount the daemon's own provider files. The Paseo plugin keeps a mirror of them in the daemon home under `.paseo-sandbox/credentials/`. The chart mounts each mirror file read-only into the main container, at the same path as the original, for example `/home/paseo/.claude/.credentials.json`. The plugin refreshes the mirror every few seconds and before each launch or command:
+
+- Mirror files are rewritten in place, so a running harness sees each update. Claude Code re-reads its credentials when the file changes, within a session.
+- Mapped credentials files lose every refresh token, at any depth, including Claude's MCP server logins. Claude's `.credentials.json` keeps only access tokens. Codex's `auth.json` gets an empty `refresh_token`, because Codex requires the field. Other provider files are copied unchanged.
+- If the daemon's credentials file is removed, for example after a logout, the mirror is replaced with a logged-out `{}` file. A source that is a symlink, as dotfile managers create, is followed to the real file.
+- The redacted content is built in memory and written once. If a mapped file can't be parsed, the plugin logs an error and leaves the mirror unchanged. It never copies a mapped file with its refresh token.
+- The plugin never follows a symlink in the mirror: each mirror directory must be a real directory owned by the daemon user. It replaces an empty directory that kubelet left at a mirror path. If kubelet created mirror directories owned by root, because a pod started before the plugin wrote the mirror, the plugin logs an error and can't write there. Remove those directories as root, and the plugin recreates them on its next pass. The same check fails on an NFS export that maps the daemon user to another UID, for example with `all_squash`: export the daemon home so that the daemon keeps its own UID.
+- The plugin refreshes the mirror every few seconds whether or not any profile has a warm pool, and waits at most a few seconds for it before a launch.
+
+Policy rejects shared-home mounts of the daemon's own credential files (`.claude/.credentials.json` and `.codex/auth.json`) and any mount of `.paseo-sandbox` other than a mirror file with `access: ro`. Use `sharedHome.providers` for provider files.
+
+As a result, the daemon is the only process that refreshes credentials. A sandbox can't rotate the shared refresh token, so it can't revoke the daemon's login or another sandbox's. Both Claude and Codex rotate refresh tokens: a sandbox holding a refresh token could otherwise make the daemon's next refresh fail, and Claude then clears its stored login.
+
+The remaining limit is that a sandbox can't renew an access token itself. If the daemon's harness doesn't run before the access token expires, sandbox requests fail with the provider's "token expired" error until the daemon refreshes, for example the next time you use Claude or Codex on the daemon. For sandboxes that must run unattended, use credentials that don't rotate and pass them as environment variables, which Paseo forwards to every sandbox command:
+
+- Claude: a long-lived token from `claude setup-token`, as `CLAUDE_CODE_OAUTH_TOKEN`, or `ANTHROPIC_API_KEY`.
+- Codex: an API key, as `OPENAI_API_KEY`.
+
+**Upgrade from v0.8.3 or earlier.**
+
+1. If your values list provider files under `sharedHome.mounts`, replace those entries with `sharedHome.providers`, or point them at the `.paseo-sandbox/credentials/` mirror files with `access: ro`. The upgrade fails with a clear error otherwise.
+2. Upgrade the Paseo plugin on the daemon first, so that the mirror exists before any v0.8.4 pod starts. A pod that starts while a mirror file is missing gets an empty directory at that path, and Claude or Codex reports that it isn't logged in until the pod is recreated.
+3. Upgrade the backends.
+4. Stop the sandboxes created before the upgrade. They still mount the daemon's original files, refresh tokens included. Admission keeps admitting their metadata updates, so they keep running until you stop them.
 
 Create `/home/paseo/.codex` and `/home/paseo/.claude` in the workspace image before switching to its runtime user. For example, with image user and group 1000, use `RUN install -d -m 0700 -o 1000 -g 1000 /home/paseo/.codex /home/paseo/.claude`. During image validation, run these checks as the workspace user for each enabled provider.
 
@@ -426,7 +443,7 @@ Every profile, Standard or Docker, uses one lifecycle:
 
 Paseo 0.18 has no API for adopting a reserved worktree. Parking the metadata is how the plugin works within that limit. [The proposed native API](paseo-worktree-reservations.md) would replace parking.
 
-Set `PASEO_SANDBOX_PROVIDER_FILES` on the daemon to a JSON array of the canonical daemon-side paths of mounted provider files, or `[]`. Warm pods are replaced when these files change. Single-file mounts keep the inode they were created with.
+Warm pods are replaced whenever a provider file in the daemon home changes, and each launch sends the plugin's current provider revision. The controller claims only a warm pod built for that revision and otherwise starts the workspace cold. To track additional daemon-side files, set `PASEO_SANDBOX_PROVIDER_FILES` on the daemon to a JSON array of their canonical paths.
 
 Grant Git credential access per profile with explicit read-only
 `controller.profile.sharedHome.mounts` entries for only the helper
