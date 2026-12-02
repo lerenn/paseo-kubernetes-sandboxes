@@ -55,6 +55,10 @@ Every process the plugin starts for a workspace passes through `agent.open.befor
 
 So the brief old-tree view is limited to what the user sees in Paseo's UI, plus the narrow write race described above. Execution against the old tree cannot happen.
 
+**The pod during the update.** The background `reset --keep` is daemon-side Git writing in the claimed checkout's admin directory, which the pod can also write. From v0.8.10, `runSafeGit` refuses to run while that metadata contains a symlink, and the check could race a pod adding one afterwards. That race needs code running in the pod, and none runs before the update finishes: a warm pod runs nothing from the repository, and every launch in the claimed workspace, setup included, waits at the gate above.
+
+A transient failure, such as a lock held by Paseo's own Git, is retried for about 4 seconds, which is within the gate's 10-second wait. If it still fails, the launch reports the real error. The next launch retries by itself if the checkout is still exactly as claimed. Only an actual change in the checkout (an edit, a commit, a moved branch) needs the manual `git reset --keep`.
+
 ### Paseo 0.18 workaround, and its risks
 
 Everything above works on 0.18, except that the branch is briefly on the old commit while Paseo already considers the workspace created. The risks:
