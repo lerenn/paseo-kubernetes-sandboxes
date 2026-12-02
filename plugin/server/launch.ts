@@ -6,7 +6,10 @@ export type Wrap = [string, ...string[]];
 // The plugin's socket a launcher asks to start the sandbox again when Paseo respawns a harness
 // without running the launch hook (server/ensure-socket.ts). Unset where it couldn't be opened.
 let ensureSocket: string | undefined;
-export function setEnsureSocket(path: string | undefined) { ensureSocket = path; }
+export function setEnsureSocket(path: string | undefined, previous?: string) {
+  // A disposed instance clears only its own socket, never one a newer instance already set.
+  if (path !== undefined || previous === undefined || ensureSocket === previous) ensureSocket = path;
+}
 
 // The wrap Paseo prepends to the command. It ends with `--` because Paseo appends the command directly.
 // The token is never in the wrap: the launcher reads it from the token file.

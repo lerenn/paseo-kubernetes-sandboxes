@@ -261,7 +261,20 @@ stream.on("end", () => {
     if (httpStatus === 409 && restartable(message) && options.ensureSocket && !retried) {
       retried = true;
       process.stderr.write(`Kubernetes Sandbox: ${message} Starting the sandbox again…\n`);
-      return void ensureSandbox().then(startExec, (error) => {
+      // The refused stream is done: a reset of it later must not end the retried command.
+      const refused = stream;
+      refused.removeAllListeners();
+      refused.on("error", () => {});
+      refused.close();
+      return void ensureSandbox().then(() => {
+        try {
+          startExec();
+        } catch (error) {
+          // The Gateway connection closed while the sandbox started (GOAWAY, idle timeout).
+          process.stderr.write(`sandbox-exec: the Gateway connection closed while the sandbox started (${error.message}); run it again\n`);
+          leave(125);
+        }
+      }, (error) => {
         process.stderr.write(`sandbox-exec: could not start the sandbox again: ${error.message}\n`);
         leave(125);
       });

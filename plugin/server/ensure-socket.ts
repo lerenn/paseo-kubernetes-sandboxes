@@ -1,5 +1,6 @@
 import { chmod, mkdir, rm } from "node:fs/promises";
 import { createServer, type Server } from "node:net";
+import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 
 // A launcher started by Paseo without the launch hook (a harness respawned with its saved wrap) finds
@@ -10,7 +11,8 @@ export async function serveEnsureSocket(
   ensure: (request: { workspaceId: string; cwd: string }) => Promise<void>,
   log: (message: string) => void = (message) => console.error(message),
 ): Promise<{ path: string; close(): Promise<void> } | undefined> {
-  const path = join(directory, "ensure.sock");
+  // Each plugin instance has its own socket, so a reload never removes the new instance's.
+  const path = join(directory, `ensure-${randomBytes(6).toString("hex")}.sock`);
   // Unix socket paths are limited to about 104 bytes.
   if (Buffer.byteLength(path) > 100) {
     log(`Kubernetes Sandbox: ${path} is too long for a socket; respawned agents won't restart a missing sandbox.`);
@@ -24,11 +26,13 @@ export async function serveEnsureSocket(
     socket.setEncoding("utf8");
     socket.setTimeout(150_000, () => socket.destroy());
     socket.on("error", () => {});
-    socket.on("data", (chunk) => {
+    const read = (chunk: string) => {
       input += chunk;
       if (input.length > 4096) return void socket.destroy();
       const newline = input.indexOf("\n");
       if (newline < 0) return;
+      // One request per connection.
+      socket.off("data", read);
       let request: { workspaceId?: unknown; cwd?: unknown };
       try { request = JSON.parse(input.slice(0, newline)); } catch { return void socket.end(JSON.stringify({ error: "Invalid request." })); }
       const { workspaceId, cwd } = request;
@@ -39,7 +43,8 @@ export async function serveEnsureSocket(
         () => socket.end(JSON.stringify({ ok: true })),
         (error: unknown) => socket.end(JSON.stringify({ error: error instanceof Error ? error.message : String(error) })),
       );
-    });
+    };
+    socket.on("data", read);
   });
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);

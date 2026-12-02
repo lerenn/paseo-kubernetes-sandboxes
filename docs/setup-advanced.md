@@ -413,7 +413,7 @@ controllers:
       podSpec: {securityContext: {supplementalGroups: [1000]}}
 ```
 
-`sandbox` accepts `mcpRelay`, `worktree`, `repository`, `sharedHome`, `optionalMounts`, `sidecars`, `container`, `podSpec`, `idleMinutes` and `warmPoolCount`. Session storage stays per backend in `controllers.<id>.sessionStorage`, because each backend namespace has its own claim.
+`sandbox` accepts `mcpRelay`, `worktree`, `repository`, `sharedHome`, `optionalMounts`, `sidecars`, `container`, `podSpec`, `idleMinutes`, `warmPoolCount` and `profileChange`. Session storage stays per backend in `controllers.<id>.sessionStorage`, because each backend namespace has its own claim.
 
 A profile may set only:
 - `id`, `label`, `description` (one line of up to 200 characters, shown under the profile in **Execution**), `image` and `admission`;
@@ -806,4 +806,4 @@ Today a controller restart also ends the commands it was streaming, so after a p
 ### When Paseo restarts an agent's process
 <a name="respawn"></a>
 
-Paseo can start an agent's harness again with the command it saved, for example when you send a message to an agent whose process ended, without running the plugin's launch hook. If the sandbox is gone by then (stopped, replaced after a crash, or never started after a profile change), the launcher asks the plugin, over a socket only the daemon user can open (`$PASEO_HOME/.kubernetes-sandbox/ensure.sock`), to start it again. The plugin runs the same launch as the hook, with all its checks, and the launcher retries once. If the plugin can't start it (for example the crash-loop guard holds it), the launcher prints why and exits 125. Agents opened before this release use their saved command without the socket until they are reopened.
+Paseo can start an agent's harness again with the command it saved, for example when you send a message to an agent whose process ended, without running the plugin's launch hook. If the sandbox is gone by then (stopped, replaced after a crash, or never started after a profile change), the launcher asks the plugin, over a socket only the daemon user can open (`$PASEO_HOME/.kubernetes-sandbox/ensure-*.sock`), to start it again. The plugin runs the same launch as the hook, with all its checks, and the launcher retries once. If the plugin can't start it (for example the crash-loop guard holds it), the launcher prints why and exits 125. Agents opened before this release use their saved command without the socket until they are reopened. After a daemon restart, Paseo reopens agents through the launch hook, which also makes the socket usable again. With `profileChange: immediate`, a respawned harness that finds a stale pod restarts it like a launch would, even while other commands run in it.

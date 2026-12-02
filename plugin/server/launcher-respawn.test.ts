@@ -113,6 +113,20 @@ test("the launch socket is private to the daemon user and rejects malformed requ
     assert.match(await ask("not json"), /Invalid request/);
     assert.match(await ask(JSON.stringify({ workspaceId: "w", cwd: "relative" })), /Invalid request/);
     assert.match(await ask(JSON.stringify({ workspaceId: "w", cwd: "/wt" })), /"ok":true/);
+    // One request per connection: a second line doesn't start a second launch.
+    let launches = 0;
+    const counting = (await serveEnsureSocket(join(dir, "plugin"), async () => { launches++; }, () => {}))!;
+    assert.notEqual(counting.path, socket.path, "each instance has its own socket");
+    const two = await new Promise<string>((resolve) => {
+      const client = connect(counting.path);
+      let answer = "";
+      client.on("data", (chunk) => { answer += chunk; });
+      client.on("end", () => resolve(answer));
+      client.write(JSON.stringify({ workspaceId: "w", cwd: "/wt" }) + "\n" + JSON.stringify({ workspaceId: "w", cwd: "/wt" }) + "\n");
+    });
+    assert.equal(two, JSON.stringify({ ok: true }));
+    assert.equal(launches, 1);
+    await counting.close();
     await socket.close();
     // A path too long for a socket: no socket, and wraps don't carry it.
     assert.equal(await serveEnsureSocket(join(dir, "x".repeat(120)), async () => {}, () => {}), undefined);
