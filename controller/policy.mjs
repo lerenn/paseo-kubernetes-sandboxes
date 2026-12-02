@@ -31,7 +31,7 @@ const home = "/home/paseo";
 const harnessRoots = [".claude", ".codex"];
 // Provider files that hold refresh tokens, and the plugin's redacted mirror of every provider file.
 // Mirrors plugin/server/provider-files.ts and the chart's sharedHome.providers preset.
-const credentialFiles = [".claude/.credentials.json", ".codex/auth.json"];
+export const credentialFiles = [".claude/.credentials.json", ".codex/auth.json"];
 const credentialMirror = ".paseo-sandbox";
 const mirroredFiles = [".claude/.credentials.json", ".claude/settings.json", ".codex/auth.json", ".codex/config.toml"]
   .map((file) => `${credentialMirror}/credentials/${file}`);
