@@ -216,8 +216,11 @@ test("SSH files in the shared home get their own group and names", async () => {
     image: "i", worktree: { claimName: "home", basePath: "/w" },
     sharedHome: { claimName: "home", mounts: ["id_ed25519", "known_hosts", "config", "allowed_signers"].map((file) => ({
       subPath: `.paseo-sandbox/ssh/${file}`, mountPath: `/home/paseo/.ssh/${file}`, access: "ro" })) },
-  }).filter(({ kind }) => kind === "home");
+    podSpec: { volumes: [{ name: "sandbox-git", configMap: { name: "sandbox-git" } }] },
+    container: { volumeMounts: [{ name: "sandbox-git", mountPath: "/home/paseo/.config/paseo-sandbox/git", readOnly: true }] },
+  }).filter(({ group }) => group === "SSH");
   assert.deepEqual(rows.map(({ group, name }) => [group, name]), [
+    ["SSH", "SSH git settings"],
     ["SSH", "SSH key (id_ed25519)"], ["SSH", "SSH known hosts"], ["SSH", "SSH config"], ["SSH", "SSH allowed_signers"],
   ]);
 });
