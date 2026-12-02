@@ -136,7 +136,7 @@ test("only Git LFS and git-crypt files may differ from their blob, never ident o
     git(main, "worktree", "add", "-q", "--detach", wt, commit);
     // A foreign $Id$ survives checkout, and the clean step collapses it back to the genuine blob.
     writeFileSync(join(wt, "s.sh"), 'echo "$Id: "; touch PWNED; " $"\n');
-    await assert.rejects(verifyCheckout({ worktree: wt, commit, commonDir: join(main, ".git") }), /differs from .*s\.sh/);
+    await assert.rejects(verifyCheckout({ worktree: wt, commit, commonDir: join(main, ".git") }), /differ from their blobs .*s\.sh.*end-of-line conversion/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

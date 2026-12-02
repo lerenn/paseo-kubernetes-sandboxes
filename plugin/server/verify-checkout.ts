@@ -119,6 +119,8 @@ export async function verifyCheckout({ worktree, commit, commonDir, timeoutMs = 
   const hashBlob = (body: Buffer) => createHash(format).update(`blob ${body.length}\0`, "latin1").update(body).digest("hex");
   const differs: string[] = [];
   const filtered: string[] = [];
+  // Files that differ from their blob in a way only ident or end-of-line conversion explains, or tampering.
+  const converted: string[] = [];
   const seen = new Set<string>();
   let bytes = 0;
   // Many files at once: the worktree is usually large and the disk fast.
@@ -187,7 +189,12 @@ export async function verifyCheckout({ worktree, commit, commonDir, timeoutMs = 
       return ["lfs", "git-crypt"].includes(attrs.filter ?? "") && ["unspecified", "unset"].includes(attrs.ident ?? "unspecified") &&
         ["unspecified", "unset"].includes(attrs.text ?? "unspecified") && (attrs.eol ?? "unspecified") === "unspecified";
     });
-    for (const path of filtered) if (!trusted.includes(path)) differs.push(path);
+    const converts = (path: string) => {
+      const attrs = values.get(path) ?? {};
+      return !["unspecified", "unset"].includes(attrs.ident ?? "unspecified") || !["unspecified", "unset"].includes(attrs.text ?? "unspecified") ||
+        (attrs.eol ?? "unspecified") !== "unspecified";
+    };
+    for (const path of filtered) if (!trusted.includes(path)) (converts(path) ? converted : differs).push(path);
     if (trusted.length) {
       const hashes = (await git(["hash-object", "--stdin-paths"], { input: trusted.join("\n") + "\n", maxBuffer: (trusted.length + 1) * 70 }))
         .split("\n");
@@ -195,6 +202,12 @@ export async function verifyCheckout({ worktree, commit, commonDir, timeoutMs = 
     }
   }
   for (const path of expected.keys()) if (!seen.has(path)) differs.push(path);
+  if (converted.length && !differs.length) {
+    throw new Error(`Files in the worktree differ from their blobs in ${commit} (${converted.slice(0, 5).join(", ")}` +
+      `${converted.length > 5 ? ", …" : ""}). Setup can't tell ident or end-of-line conversion (.gitattributes text, eol, ident, ` +
+      "core.autocrlf) from tampering, so it doesn't run on such files: drop the conversion for them, or run setup yourself.");
+  }
+  differs.push(...converted);
   if (differs.length) {
     throw new Error(`The worktree differs from ${commit} (${differs.slice(0, 5).join(", ")}${differs.length > 5 ? ", …" : ""}); setup did not run.`);
   }
