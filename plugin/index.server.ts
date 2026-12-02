@@ -83,7 +83,10 @@ export default function contribute(server: PluginServerContext) {
   // Hold launches until the settings write changes the revision or the client disappears.
   let save: { revision: string; expires: number } | undefined;
   let routingOperations = 0;
-  async function launch(input: LaunchInput, paseo: PaseoApi) {
+  async function launch(input: LaunchInput, paseo: PaseoApi, { gate = true } = {}) {
+    // A workspace adopted from a reserved checkout may still be moving to its base commit.
+    // Nothing starts in it, sandboxed or local, until that is done.
+    if (gate) await reservations.awaitReady(input.cwd, 20_000);
     if (!input.workspaceId) return undefined;
     routingOperations++;
     try {
@@ -252,7 +255,14 @@ export default function contribute(server: PluginServerContext) {
       }, paseo);
       return wrap ? { ...request, wrap } : undefined;
     }),
+    // Claim the warm pod as soon as the workspace exists, while its checkout finishes moving to
+    // the base; launches still wait for the checkout.
+    server.addHook("workspace.create.after", async ({ workspace }, { paseo }) => {
+      if (!reservations.pendingFor(workspace.cwd)) return;
+      await launch({ workspaceId: workspace.id, cwd: workspace.cwd, env: {} }, paseo, { gate: false }).catch(() => undefined);
+    }),
     server.addHook("workspace.archive.after", async ({ workspace }) => {
+      void reservations.forget(workspace.cwd).catch(() => undefined);
       const route = workspaceRoute(withWorkspaceExecution(await configuration(), [workspace]), workspace.id);
       if (!route || !isConfigured(route.connection)) return;
       await stopSandbox(route.connection, workspace.id).catch(() => {

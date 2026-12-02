@@ -38,6 +38,11 @@ export type Reservation = {
   failedTarget?: string;
   // The commit a persisted refresh is moving to, for recovery after a crash.
   target?: string;
+  // Claimed before reaching its base: the branch is moved there in the background, and every
+  // launch in the workspace waits for it.
+  pending?: { target: string; branch: string };
+  // Why that background update failed; launches report it instead of running on the old base.
+  pendingError?: string;
   // Claimed by a workspace whose Execution is not this reservation's pool: its warm pod is not wanted.
   released?: boolean;
 };
@@ -80,13 +85,24 @@ export async function qualifyBaseRef(repo: string, requested: string) {
 const resolveCommit = (repo: string, ref: string) =>
   git(repo, "rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`);
 
-export function createReservationStore(worktreesBase: string) {
+export class WorkspaceNotReady extends Error {}
+
+export function createReservationStore(worktreesBase: string, options: {
+  // Claim at the reserved commit and move to the base in the background (default true).
+  parallel?: boolean;
+  // Test hook: wait this long before starting a background update.
+  updateDelayMs?: number;
+} = {}) {
   const recordsDirectory = join(worktreesBase, ".sandbox-reservations");
   const reservations = new Map<string, Reservation>();
   const admin = (r: Reservation) => join(r.commonDir, "worktrees", r.id);
   const parked = (r: Reservation) => join(r.commonDir, parkDirectory, r.id);
   // Claim, refresh and retirement of one reservation never overlap.
   const locks = new Map<string, Promise<unknown>>();
+  // Background updates of claimed checkouts, by reservation ID.
+  const updates = new Map<string, Promise<void>>();
+  // Launch gates wait for the records to be loaded after a restart.
+  let loading: Promise<unknown> = Promise.resolve();
   function locked<T>(reservationId: string, operation: () => Promise<T>): Promise<T> {
     const previous = locks.get(reservationId) ?? Promise.resolve();
     const current = previous.catch(() => undefined).then(operation);
@@ -194,7 +210,8 @@ export function createReservationStore(worktreesBase: string) {
 
   // Removes an unclaimed checkout only while it is still exactly what was prepared.
   async function retire(r: Reservation) {
-    if (r.phase === "claimed") return drop(r);
+    // A claimed record is kept while its workspace still waits on, or failed, its base update.
+    if (r.phase === "claimed") return r.pending ? undefined : drop(r);
     // One retirement at a time, and claims skip a reservation being retired.
     if (r.phase === "retiring") return;
     r.phase = "retiring";
@@ -330,6 +347,57 @@ export function createReservationStore(worktreesBase: string) {
     return result;
   }
 
+  async function configUnchanged(r: Reservation, target: string) {
+    return git(r.repo, "diff", "--quiet", r.commit, target, "--", "paseo.json", ".paseo").then(() => true, () => false);
+  }
+
+  function startUpdate(r: Reservation) {
+    const run = locked(r.id, () => completeUpdate(r)).catch(() => undefined);
+    updates.set(r.id, run);
+    return run;
+  }
+
+  // Moves a claimed workspace's branch from the reserved commit to its base. Nothing has run in the
+  // workspace yet (every launch waits for this), so the tree must still be exactly the reserved
+  // commit: a change made meanwhile through Paseo (an edit or a commit) fails the update instead
+  // of being moved or overwritten.
+  async function completeUpdate(r: Reservation) {
+    const pending = r.pending;
+    if (!pending || r.pendingError) return;
+    if (options.updateDelayMs) await new Promise((resolve) => setTimeout(resolve, options.updateDelayMs));
+    let reason = "";
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const branch = await git(r.path, "symbolic-ref", "--short", "-q", "HEAD").catch(() => "");
+        const head = await git(r.path, "rev-parse", "HEAD");
+        if (head === pending.target && branch === pending.branch) break;
+        if (branch !== pending.branch || head !== r.commit) {
+          reason = "its branch changed before it reached its base";
+          throw new WorkspaceNotReady(reason);
+        }
+        if (await git(r.path, "status", "--porcelain", "--untracked-files=all") !== "") {
+          reason = "files were changed in it before it reached its base";
+          throw new WorkspaceNotReady(reason);
+        }
+        await git(r.path, "reset", "--keep", "--quiet", pending.target);
+        if (await git(r.path, "rev-parse", "HEAD") !== pending.target) throw new Error("The branch did not move.");
+        reason = "";
+        break;
+      } catch (error) {
+        if (error instanceof WorkspaceNotReady) break;
+        reason = error instanceof Error ? error.message.split("\n")[0]! : String(error);
+        await new Promise((resolve) => setTimeout(resolve, 300));
+      }
+    }
+    if (reason) {
+      r.pendingError = reason;
+    } else {
+      r.commit = pending.target;
+      delete r.pending;
+    }
+    await save(r).catch(() => undefined);
+  }
+
   // One claim attempt. Returns the adopted path, "fallback" when Paseo should check out normally
   // while the reservation and its warm pod are kept, or undefined to try the next candidate.
   async function claimOne(r: Reservation, request: PluginWorktreeCreateInput & { kind: "branch-off" }, prefer?: PoolKey | null) {
@@ -343,12 +411,20 @@ export function createReservationStore(worktreesBase: string) {
       // Paseo fetches the base just before creating the worktree; follow it in place so the
       // same checkout, and the same warm pod, serve the new base.
       const target = await resolveCommit(r.repo, r.ref);
-      if (target !== r.commit && !await moveTo(r, target, false)) throw new Error("The base could not be updated in place.");
+      // Move in the background, so the workspace and its warm pod are handed over right away,
+      // unless the project configuration Paseo reads for setup differs between the two commits.
+      const parallel = target !== r.commit && options.parallel !== false && await configUnchanged(r, target);
+      if (target !== r.commit && !parallel && !await moveTo(r, target, false)) {
+        throw new Error("The base could not be updated in place.");
+      }
       await git(r.path, "switch", "--quiet", "--no-track", "-c", request.branch);
       r.phase = "claimed";
       r.claimedAt = Date.now();
       r.released = prefer !== undefined && JSON.stringify(prefer) !== JSON.stringify(r.pool);
-      await save(r).catch(() => undefined);
+      if (parallel) r.pending = { target, branch: request.branch };
+      if (parallel) await save(r);
+      else await save(r).catch(() => undefined);
+      if (parallel) startUpdate(r);
       return { type: "created" as const, path: r.path };
     } catch {
       if (verified) {
@@ -380,7 +456,8 @@ export function createReservationStore(worktreesBase: string) {
     sweepLegacy: (repo: string, workspaceDirectories: readonly string[], stateRoots: readonly string[]) =>
       sweepLegacy(repo, workspaceDirectories, stateRoots),
 
-    async load() {
+    load() {
+      loading = (async () => {
       const names = await readdir(recordsDirectory).catch(() => [] as string[]);
       for (const name of names) {
         if (!name.endsWith(".json") || !id.test(name.slice(0, -5))) continue;
@@ -422,7 +499,49 @@ export function createReservationStore(worktreesBase: string) {
       for (const [commonDir, repo] of new Map([...reservations.values()].map((r) => [r.commonDir, r.repo]))) {
         await sweepOrphans(commonDir, repo);
       }
+      // Resume background updates of claimed workspaces interrupted by a restart.
+      for (const r of reservations.values()) {
+        if (r.phase === "claimed" && r.pending && !r.pendingError) startUpdate(r);
+      }
+      })();
+      return loading;
     },
+
+    // Launch gate: waits until the workspace containing `cwd` reached its base, if it is a claimed
+    // checkout still being moved. Throws instead of letting anything run on the old commit.
+    async awaitReady(cwd: string, timeoutMs: number) {
+      const deadline = Date.now() + timeoutMs;
+      await Promise.race([loading, new Promise((resolve) => setTimeout(resolve, timeoutMs))]);
+      const r = [...reservations.values()].find((entry) => entry.phase === "claimed" && entry.pending &&
+        (cwd === entry.path || cwd.startsWith(entry.path + "/")));
+      if (!r) return;
+      const failed = () => new WorkspaceNotReady(`This workspace could not be moved to its base commit (${r.pendingError}). ` +
+        `Recreate the workspace, or move its branch with git reset --keep ${r.pending!.target}.`);
+      if (r.pendingError) throw failed();
+      const run = updates.get(r.id) ?? startUpdate(r);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timedOut = await Promise.race([
+        run.then(() => false),
+        new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(true), Math.max(0, deadline - Date.now())); }),
+      ]);
+      clearTimeout(timer);
+      if (timedOut) throw new WorkspaceNotReady("Kubernetes Sandbox is still moving this workspace to its base commit. Retry in a moment.");
+      if (r.pendingError) throw failed();
+    },
+
+    // True while the workspace containing `cwd` is a claimed checkout still being moved to its base.
+    pendingFor: (cwd: string) => [...reservations.values()].some((entry) => entry.phase === "claimed" &&
+      entry.pending && !entry.pendingError && (cwd === entry.path || cwd.startsWith(entry.path + "/"))),
+
+    // The workspace was archived: its record is no longer needed.
+    forget: async (cwd: string) => {
+      for (const r of [...reservations.values()]) {
+        if (r.phase === "claimed" && (cwd === r.path || cwd.startsWith(r.path + "/"))) {
+          await locked(r.id, () => drop(r));
+        }
+      }
+    },
+
 
     async prepare(projectId: string, repo: string, ref: string, pool: PoolKey | null) {
       if (await realpath(repo) !== repo) {
