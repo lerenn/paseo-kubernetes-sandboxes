@@ -76,6 +76,8 @@ spec:
               value: /config/config.json
             - name: GATEWAY_STATE
               value: /state
+            - name: GATEWAY_DRAIN_GRACE_MS
+              value: {{ default 30000 $gateway.drainGraceMs | quote }}
           ports:
             - name: https
               containerPort: 8443

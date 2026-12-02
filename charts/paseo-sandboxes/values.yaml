@@ -22,6 +22,8 @@ gateway:
   clientIdentity: ""
   # Existing, dedicated PVC. Use ReadWriteOncePod and retain across deployment changes.
   stateClaimName: ""
+  # Maximum time to let existing Gateway requests and exec streams finish after SIGTERM.
+  drainGraceMs: 30000
   # The install helper generates this map from controllers in the shared installation values.
   # For a direct Gateway install, set one route per controller with its HTTPS origin (url).
   # The key defaults to the public alias and controller profile ID. Optional overrides:

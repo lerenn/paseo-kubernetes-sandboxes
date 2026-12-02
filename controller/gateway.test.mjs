@@ -165,7 +165,7 @@ async function fixture(t, { commandFixture = false, launchFailure, controllerApi
     });
   }
   return {
-    call, accesses, config, address: () => url, ca, start, stop,
+    call, accesses, config, address: () => url, ca, start, stop, gateway: () => gateway,
     useClient(material) {
       files.set("/credentials/tls.key", material.key);
       files.set("/credentials/tls.crt", material.cert);
@@ -173,6 +173,14 @@ async function fixture(t, { commandFixture = false, launchFailure, controllerApi
     rogue, renewed, legitimate, files, serverCert: tls.cert, state,
     cancelled: () => new Promise((resolve) => { onCancel = resolve; }),
   };
+
+test("gateway drain reports unready and refuses new requests", { timeout: 10000 }, async (t) => {
+  const { call, gateway } = await fixture(t);
+  assert.deepEqual(await call("GET", "/healthz", "X"), [200, { ok: true, type: "gateway" }]);
+  gateway().beginDrain();
+  assert.deepEqual(await call("GET", "/healthz", "X"), [503, { ok: false, type: "gateway" }]);
+  assert.deepEqual(await call("GET", "/v1/profiles", "A"), [503, { error: "Gateway is draining." }]);
+});
 }
 
 test("gateway filters discovery and routes colliding backend profile IDs with durable ownership", { timeout: 10000 }, async (t) => {

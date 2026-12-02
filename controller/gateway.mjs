@@ -235,6 +235,7 @@ function routeRecord(route) {
 export function createGateway({ config, state, tls, load = readFileSync }) {
   const authenticate = gatewayPolicy(config);
   const locks = new Map();
+  let draining = false;
 
   async function authorizedProfiles(route) {
     const { status, result } = await backendJson(load, route, "GET", "/v1/profiles");
@@ -249,11 +250,12 @@ export function createGateway({ config, state, tls, load = readFileSync }) {
   const listed = (profiles, route) => profiles.find((p) =>
     p?.id === route.profile && p.privileged === route.privileged && typeof p.label === "string");
 
-  return createSecureServer({ ...tls, allowHTTP1: true, minVersion: "TLSv1.2" }, async (request, response) => {
+  const server = createSecureServer({ ...tls, allowHTTP1: true, minVersion: "TLSv1.2" }, async (request, response) => {
     const { method } = request;
     const url = request.url?.replace(/^\/v1\/gateway(?=\/)/, "/v1");
     response.setHeader(sandboxApiSupportedHeader, sandboxApiSupported);
-    if (method === "GET" && (url === "/healthz" || request.url === "/v1/gateway/healthz")) return send(response, 200, { ok: true, type: "gateway" });
+    if (method === "GET" && (url === "/healthz" || request.url === "/v1/gateway/healthz")) return send(response, draining ? 503 : 200, { ok: !draining, type: "gateway" });
+    if (draining) return send(response, 503, { error: "Gateway is draining." });
     // Serve the level the plugin's request is written in, and refuse before acting otherwise.
     const served = negotiateSandboxApi(request.headers[sandboxApiHeader]);
     if (served === undefined) {
@@ -419,6 +421,8 @@ export function createGateway({ config, state, tls, load = readFileSync }) {
       return send(response, 503, { error: "Sandbox gateway operation failed. Check backend and storage availability." });
     }
   });
+  server.beginDrain = () => { draining = true; };
+  return server;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
@@ -437,5 +441,24 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const serving = () => readTLS("/tls");
   const server = createGateway({ config, state, tls: serving() });
   reloadTLS(server, serving);
+  const sessions = new Set();
+  server.on("session", (session) => {
+    sessions.add(session);
+    session.once("close", () => sessions.delete(session));
+  });
+  const graceMs = Math.max(0, Number(process.env.GATEWAY_DRAIN_GRACE_MS ?? 30000));
+  let stopping = false;
+  const shutdown = () => {
+    if (stopping) return;
+    stopping = true;
+    server.beginDrain();
+    const deadline = setTimeout(() => {
+      for (const session of sessions) session.destroy();
+      server.closeAllConnections?.();
+    }, graceMs).unref();
+    server.close(() => { clearTimeout(deadline); process.exitCode = 0; });
+  };
+  process.once("SIGTERM", shutdown);
+  process.once("SIGINT", shutdown);
   server.listen(8443);
 }
