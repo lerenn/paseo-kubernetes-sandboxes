@@ -37,6 +37,9 @@ sandbox:
     claimName: paseo-repositories
     basePath: /srv/paseo/repos
   idleMinutes: 120
+  # When a profile changes, a running sandbox is replaced at the first launch after its commands end
+  # (graceful), or at the next launch even while they run (immediate). See docs/setup-advanced.md#profile-change.
+  # profileChange: graceful
   # Warm pods per backend (0-64). Each one mounts exactly one checkout that New workspace prepared
   # on the daemon, and a matching launch claims it. A profile may set its own count. Omit or use 0
   # to start every sandbox cold. See docs/setup-advanced.md#warm-pods.
@@ -81,7 +84,7 @@ controllers:
       # nfsSyncExport: true
     # Only what differs from the root sandbox block: label, description, image, container.resources,
     # docker, podSpec scheduling (nodeSelector, tolerations, affinity, priorityClassName,
-    # imagePullSecrets, securityContext.supplementalGroups), warmPoolCount, idleMinutes, and extra
+    # imagePullSecrets, securityContext.supplementalGroups), warmPoolCount, idleMinutes, profileChange, and extra
     # optionalMounts or sidecars.
     profile:
       id: standard

@@ -216,3 +216,10 @@ test("the controller requires the MCP relay on every profile", () => {
   assert.throws(() => requireMcpRelay({ standard: { ...profile, mcpRelay: relay }, docker: profile }),
     /Profiles docker have no MCP relay\. Set controller\.sandbox\.mcpRelay/);
 });
+
+test("profileChange is graceful by default, immediate on request, and nothing else", () => {
+  const with_ = (value) => ({ ...config, profiles: { ...config.profiles, default: { ...profile, profileChange: value } } });
+  assert.equal(createPolicy(config).profileChange("default"), "graceful");
+  assert.equal(createPolicy(with_("immediate")).profileChange("default"), "immediate");
+  assert.throws(() => createPolicy(with_("sometimes")), /profileChange must be graceful or immediate/);
+});

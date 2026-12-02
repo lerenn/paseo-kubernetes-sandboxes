@@ -120,6 +120,9 @@ function validateProfile(name, profile) {
   if (profile.appendPrivilegedSuffix !== undefined && typeof profile.appendPrivilegedSuffix !== "boolean") {
     throw new Error("appendPrivilegedSuffix must be a boolean.");
   }
+  if (profile.profileChange !== undefined && !["graceful", "immediate"].includes(profile.profileChange)) {
+    throw new Error("profileChange must be graceful or immediate.");
+  }
   if (profile.idleMinutes !== undefined && !(Number.isSafeInteger(profile.idleMinutes) && profile.idleMinutes >= 0)) {
     throw new Error("idleMinutes must be a non-negative integer (0 disables the idle timeout).");
   }
@@ -318,6 +321,11 @@ export function createPolicy(config) {
     // Idle time in milliseconds after which an unused sandbox of this profile is deleted; 0 means never.
     canEditMounts(principal, name) {
       return principals.get(principal)?.mountEditors.has(name) === true;
+    },
+    // How a running sandbox meets a changed profile: graceful (default) waits until no command runs in it;
+    // immediate replaces it at the next launch even then.
+    profileChange(name) {
+      return profiles.get(name)?.profileChange ?? "graceful";
     },
     idleMs(name) {
       return (profiles.get(name)?.idleMinutes ?? 120) * 60_000;

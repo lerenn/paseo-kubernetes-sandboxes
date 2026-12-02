@@ -123,6 +123,10 @@ test("restarts and kept crashes come from what the daemon saw, in one record for
   assert.equal(recovery.recentRestarts().ws3?.kept, true);
   assert.equal(describeFailure({ reason: "Evicted", message: "The node was low on resource: memory." }),
     "Evicted: The node was low on resource: memory.");
+  assert.equal(continueMessage({ reason: "ProfileChanged" }),
+    "The sandbox was restarted because its profile changed. Running processes and Docker containers were lost. Continue where you left off.");
+  recovery.restarted("ws9", { reason: "ProfileChanged" });
+  assert.equal(recovery.recentRestarts().ws9?.short, "profile changed");
   assert.equal(describeFailure({ container: "main", reason: "Error", exitCode: 137, limit: "6Gi", likelyOOM: true }),
     "Killed in main (exit code 137, likely out of memory; limit 6Gi)");
 });

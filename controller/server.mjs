@@ -110,6 +110,25 @@ async function retireDead(pod, workspace) {
   return { failure, replaced: true };
 }
 const reportedFailures = new Set();
+
+// A workspace pod built from older profile settings (resources, env, mounts changed by its operator).
+// It is replaced through the normal delete path, like a dead pod, once nothing runs in it; with the
+// profile's profileChange: immediate, at once. Returns undefined while the pod is current.
+async function retireStale(pod, workspace, principal) {
+  if (!pod || pod.metadata.deletionTimestamp) return undefined;
+  const profileName = pod.metadata.annotations?.["paseo.dev/profile"];
+  const profile = policy.profileFor(principal, profileName);
+  if (!profile || pod.metadata.annotations?.["paseo.dev/profile-revision"] === podProfileRevision(profile)) return undefined;
+  const failure = { reason: "ProfileChanged" };
+  if (policy.profileChange(profileName) === "graceful" && activity.get(workspace)?.active > 0) return { failure, replaced: false };
+  try {
+    if (await kube.deletePod(pod) !== null) report.pod(pod, "profile-changed", undefined, "deleted");
+  } catch (error) {
+    if (!(error instanceof KubernetesError) || error.status !== 409) throw error;
+  }
+  crashes.replacing(workspace, pod.metadata.uid, failure);
+  return { failure, replaced: true };
+}
 const warmPool = createWarmPool({ kube, owner, selector, owns, storage, effectiveMounts: mounts.effective, report });
 const hasWarmPools = Object.values(config.profiles).some((profile) => profile.warmPoolCount > 0);
 
@@ -357,7 +376,10 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
           return send(response, 409, { error: "Sandbox profile privilege changed. Reopen the session in Paseo." });
         }
         if (pod.metadata.annotations["paseo.dev/profile-revision"] !== podProfileRevision(profile)) {
-          return send(response, 409, { error: "Profile settings changed. Stop the sandbox and launch again." });
+          // Graceful: commands keep starting in the old pod while one still runs in it; it is replaced
+          // at the first launch after they all end.
+          const graceful = policy.profileChange(sandbox.profile) === "graceful" && activity.get(name)?.active > 0;
+          if (!graceful) return send(response, 409, { error: "Profile settings changed. Launch again to restart the sandbox with them." });
         }
         if (response.destroyed) return;
         const mappings = sessionMappings(profile.sessionPersistence);
@@ -376,7 +398,9 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
       if (request.method === "GET") {
         // A dead pod is handled as soon as anyone looks, so the daemon can tell at once why an agent's
         // turn ended, and the next launch replaces it without waiting for the sweep.
-        if (pod && owns(pod, principal) && (await retireDead(pod, name))?.replaced) pod = await kube.getPod(pod.metadata.name);
+        if (pod && owns(pod, principal) && ((await retireDead(pod, name))?.replaced || (await retireStale(pod, name, principal))?.replaced)) {
+          pod = await kube.getPod(pod.metadata.name);
+        }
         const lastFailure = crashes.last(name);
         return send(response, 200, { sandbox: status(pod), ...(lastFailure && { lastFailure }) });
       }
@@ -403,6 +427,12 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
           return send(response, 200, { sandbox: { ...status(pod), deleting: true }, start: { replaced: dead.failure } });
         }
       }
+      // Built from older profile settings: replaced like a dead pod once nothing runs in it.
+      const stale = pod && owns(pod, principal) ? await retireStale(pod, name, principal) : undefined;
+      if (stale?.replaced) {
+        crashes.told(name);
+        return send(response, 200, { sandbox: { ...status(pod), deleting: true }, start: { replaced: stale.failure } });
+      }
       if (!pod) await storage.requireUnbound(name);
       if (!pod && desiredProfile.warmPoolCount > 0) {
         pod = await claimOrCold(warmPool, principal, body.profile, name, { root: body.root, gitDir: body.gitDir, git: body.git, ssh: body.ssh },
@@ -426,7 +456,9 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
       }
       // A claimed warm pod mounted its admin directory while it was parked; the directory is the same.
       // A running sandbox keeps the SSH files and submodule mounts it started with until it is relaunched.
+      // A pod kept for its running commands still has the older profile revision.
       const sameAnnotation = (key, value) => key === "paseo.dev/ssh-files" || key === "paseo.dev/git-submodules" ||
+        (key === "paseo.dev/profile-revision" && stale && !stale.replaced) ||
         (key === "paseo.dev/git-admin" ? sameGitAdmin(pod.metadata.annotations?.[key], value) : pod.metadata.annotations?.[key] === value);
       if (Object.entries(desired.metadata.annotations).some(([key, value]) => !sameAnnotation(key, value)) || !owns(pod, principal)) {
         return send(response, 409, { error: "Remove the existing sandbox before changing its profile or workspace paths." });

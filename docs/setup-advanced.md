@@ -791,3 +791,12 @@ An agent whose turn was cut short by the crash is reopened on the replacement an
 kubectl -n <namespace> get events --field-selector reason=SandboxFailed
 kubectl -n <namespace> logs deploy/<controller> | grep '"sandbox failed"'
 ```
+
+### When a profile changes
+<a name="profile-change"></a>
+
+Changing a profile (resources, environment, mounts, sidecars) restarts the controller with the new settings. Workspace pods built from the old settings are not refused any more. The next launch in such a workspace replaces its pod through the normal path: a `"sandbox deleted"` JSON line with reason `profile-changed`, a `SandboxDeleted` Event, and a replacement with the new settings. The daemon log and the workspace badge say `restarted (profile changed)`. An agent whose turn ended when the controller restarted is reopened on the new pod and told once: "The sandbox was restarted because its profile changed. Running processes and Docker containers were lost. Continue where you left off."
+
+By default (`profileChange: graceful`) a pod in which a command is still running keeps serving, new commands included, and is replaced at the first launch after they all end. Set `profileChange: immediate` on a profile (or in the sandbox-wide block) for settings that must apply at once, such as a removed mount or a tightened security context: its pods are replaced at the next launch even while commands run in them. Stop a sandbox in Paseo to apply a change to it right away. Profile-change replacements don't count toward the crash-loop guard.
+
+Today a controller restart also ends the commands it was streaming, so after a profile change no command is running and the next launch replaces the pod.
