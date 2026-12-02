@@ -287,3 +287,11 @@ test("a launch refused because the replacement crashed again reports the kept cr
     /crashed again/);
   assert.deepEqual(kept, [[launch.workspaceId, { ...failure, replaced: false }]]);
 });
+
+test("only a launch the controller served clears a kept crash; one still waiting for setup does not", async () => {
+  const served: string[] = [];
+  await wrapFor({ ...deps, ensured: (id: string) => { served.push(id); }, setup: async () => ({ stateFile: "/s", timeoutSeconds: 600 }) }, launch);
+  assert.equal(served.length, 0);
+  await wrapFor({ ...deps, ensured: (id: string) => { served.push(id); }, ensure: async () => ({ warm: true as const }) }, launch);
+  assert.equal(served.join(), String(launch.workspaceId));
+});

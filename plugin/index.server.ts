@@ -121,12 +121,8 @@ export default function contribute(server: PluginServerContext) {
   const crashKept = (workspaceId: string, failure: Parameters<typeof crashRecovery.crashKept>[1]) =>
     crashRecovery.crashKept(workspaceId, failure);
 
-  // A sandboxed launch that succeeded ends a kept crash shown on the badge.
-  async function launched<T>(input: LaunchInput, result: Promise<T>) {
-    const value = await result;
-    if (value && input.workspaceId && !input.reuseOnly) crashRecovery.launched(input.workspaceId);
-    return value;
-  }
+  // A launch the controller served ends a kept crash shown on the badge.
+  const ensured = (workspaceId: string) => crashRecovery.launched(workspaceId);
 
   async function launch(input: LaunchInput, paseo: PaseoApi,
     { gate = true, withSetup = true, timeoutMs = 25_000, replaceStale = false } = {}) {
@@ -153,12 +149,12 @@ export default function contribute(server: PluginServerContext) {
       const config = await configuration();
       const id = input.workspaceId;
       if (config.workspaces.some((workspace) => workspace.id === id) || config.localWorkspaces.includes(id)) {
-        return await launched(input, wrapFor({ configuration: async () => config, ...options, restarted, crashKept }, input));
+        return await wrapFor({ configuration: async () => config, ...options, restarted, crashKept, ensured }, input);
       }
       const workspace = await paseo.workspaces.ref(id).refresh();
       if (!workspace) throw new Error("Kubernetes Sandbox could not read the workspace execution route.");
       const effective = withWorkspaceExecution(config, [workspace]);
-      return await launched(input, wrapFor({ configuration: async () => effective, ...options, restarted, crashKept }, input));
+      return await wrapFor({ configuration: async () => effective, ...options, restarted, crashKept, ensured }, input);
     } finally {
       routingOperations--;
     }

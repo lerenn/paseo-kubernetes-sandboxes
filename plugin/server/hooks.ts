@@ -30,6 +30,8 @@ export type HookDeps = {
   restarted?: (workspaceId: string, failure: SandboxFailure) => void;
   // A launch was refused because the replacement pod crashed too and was kept.
   crashKept?: (workspaceId: string, failure: SandboxFailure) => void;
+  // The controller started (or confirmed) the sandbox for this launch.
+  ensured?: (workspaceId: string) => void;
 };
 
 export type LaunchInput = {
@@ -128,6 +130,7 @@ export async function wrapFor(deps: HookDeps, input: LaunchInput): Promise<Wrap 
         return mounted && repo.git.layout === "linked" ? (repo.git.submodules ?? []).filter(({ module }) => !mounted.includes(module)) : [];
       };
       let missing = missingFrom(logCold(await ensure()));
+      deps.ensured?.(input.workspaceId);
       if (missing.length && deps.replaceStale) {
         await (deps.stop ?? stopSandbox)(connection, input.workspaceId);
         missing = missingFrom(logCold(await ensure()));
