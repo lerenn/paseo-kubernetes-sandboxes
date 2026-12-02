@@ -351,6 +351,14 @@ whose claim holds the daemon's home; otherwise NOTES and the installation helper
   {{- $ssh := include "sandbox.ssh" (dict "values" $profile.ssh "sharedHome" $profile.sharedHome) | fromJson -}}
   {{- $_ := unset $profile "ssh" -}}
   {{- if $ssh.active -}}
+    {{- /* The SSH directory must not be reachable through another shared-home mount (controller/ssh.mjs). */ -}}
+    {{- $taken := list ".paseo" ".paseo-sandbox" ".claude" ".codex" -}}
+    {{- range (default list $profile.sharedHome.mounts) -}}{{- $taken = append $taken .subPath -}}{{- end -}}
+    {{- range $taken := $taken -}}
+      {{- if or (eq $taken $ssh.path) (hasPrefix (printf "%s/" $taken) $ssh.path) (hasPrefix (printf "%s/" $ssh.path) $taken) -}}
+        {{- fail (printf "sandbox.ssh.path %s overlaps %s on the shared home. Point it at a directory no other mount exposes." $ssh.path $taken) -}}
+      {{- end -}}
+    {{- end -}}
     {{- $_ := set $profile "ssh" (dict "path" $ssh.path "hosts" $ssh.hosts "gitConfigMap" (include "sandbox.gitConfigMap" $)) -}}
   {{- end -}}
   {{- if hasKey $profile "sessionPersistence" -}}

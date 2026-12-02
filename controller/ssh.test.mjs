@@ -58,6 +58,18 @@ test("the SSH profile setting needs the shared home, a relative path and host na
     assert.throws(() => validateSsh({ ...profile, ssh: bad }), /sandbox\.ssh/);
   }
   assert.throws(() => validateSsh({ ...profile, sharedHome: undefined }), /shared home/);
+  // The SSH directory can't be reachable through any other mount, or overlap Paseo's state.
+  for (const bad of [
+    { sharedHome: { ...sharedHome, mounts: [{ subPath: ".ssh", mountPath: "/home/paseo/.ssh-rw", access: "rw" }] } },
+    { sharedHome: { ...sharedHome, mounts: [{ subPath: ".config", mountPath: "/home/paseo/.config", access: "rw" }] }, ssh: { ...ssh, path: ".config/ssh" } },
+    { ssh: { ...ssh, path: ".paseo/keys" } },
+    { ssh: { ...ssh, path: ".claude" } },
+    { worktree: { claimName: "home", basePath: "/w" } },
+    { sharedHome: { ...sharedHome, mounts: [{ subPath: "keys", mountPath: "/home/paseo/.ssh/extra", access: "ro" }] } },
+    { container: { volumeMounts: [{ name: "x", mountPath: "/etc/paseo" }] } },
+  ]) {
+    assert.throws(() => validateSsh({ ...profile, ...bad }), /must not overlap|must stay clear/);
+  }
   const policy = createPolicy({
     profiles: { standard: profile }, principals: { p: { gatewayIdentity: "gateway.test", profiles: ["standard"] } },
   });

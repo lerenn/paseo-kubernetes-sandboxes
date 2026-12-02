@@ -114,11 +114,25 @@ Each file is mounted read-only, by itself, at `~/.ssh/<name>` in the main contai
 
 A `core.sshCommand` or `url.*.insteadOf` in a mounted `~/.gitconfig` takes precedence over it. Every https fetch from a configured host, including public dependencies, then uses the key.
 
-**Refused.** The plugin refuses the launch when any offered file is a symlink, isn't owned by the daemon user, or has other hard links. It also refuses when a private key can be read or written by group or others, or when `config` or `known_hosts` is writable by them. Run `chmod 600` on keys and `chmod go-w` on the rest. ssh in the sandbox runs as the daemon's UID, as the shared home requires, so 0600 keys work over the read-only mount.
+**Refused or skipped.** The plugin refuses the launch while a private key can be read or written by group or others: run `chmod 600` on it. It leaves out, with a warning, any file that is a symlink, isn't a regular file, isn't owned by the daemon user, or has other hard links, and a `config`, `known_hosts` or `.pub` writable by others (`chmod go-w`). A key is left out with its `.pub`. ssh in the sandbox runs as the daemon's UID, as the shared home requires, so 0600 keys work over the read-only mount.
 
 **Warned.** A configured host missing from `known_hosts` is named in a warning, with no key or fingerprint. Git over SSH to it fails in sandboxes until you add it on the daemon, for example `ssh-keyscan github.com >> ~/.ssh/known_hosts`, after checking the fingerprint.
 
-The admission policies allow these mounts only read-only, only in the main container, and only when the backend enables SSH. A running sandbox keeps the files it started with until it is relaunched. Unclaimed warm pods are replaced when the files change.
+The admission policies allow these mounts only read-only and only in the main container. The Docker guest guard also denies them, and every backend's session-claim policy denies the Git config, when the backend doesn't enable SSH. `sandbox.ssh.path` may not overlap another shared-home mount, worktree or repository storage, or Paseo's and the harnesses' directories, so nothing else exposes the SSH directory to a sandbox.
+
+The sandbox's Git config settings and `GIT_SSH_COMMAND` can't be overridden from the daemon's environment.
+
+The daemon's `config` is mounted as it is. Settings that refer to things a sandbox doesn't have don't work there:
+- an `IdentityFile` not named `id_*`;
+- `Include` files;
+- a `ControlPath` under `~/.ssh`;
+- a `ProxyCommand` the image lacks.
+
+Keep a dedicated directory with a simple `config`, or none, for sandboxes.
+
+A running sandbox keeps the files it started with until it is relaunched. Unclaimed warm pods are replaced when the files change. To rotate a key, replace it on the daemon and relaunch running sandboxes. Before deleting a key, stop sandboxes that mount it: a missing file at a mounted name makes the kubelet create an empty directory there, which the plugin then skips with a warning.
+
+**Upgrade.** Enabling SSH (the default when a shared home is configured) changes every profile's settings. Sandboxes running before the upgrade report "Profile settings changed" until they are stopped and launched again, and warm pods are replaced. Check key permissions (`chmod 600 ~/.ssh/id_*`) first: a launch is refused while a private key is readable by others. Other unusual files, such as a symlinked `config` or a group-writable `known_hosts`, are skipped with a warning.
 
 ### Optional shared daemon home
 

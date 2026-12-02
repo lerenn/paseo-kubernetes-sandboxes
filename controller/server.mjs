@@ -312,7 +312,7 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
           root: pod.metadata.annotations["paseo.dev/worktree"], namespace, pod: pod.metadata.name, open: openExec,
           // The sandbox's own values win over what the client forwards.
           keepEnvironment: [...(profile.docker?.enabled ? ["DOCKER_HOST", "DOCKER_CONTEXT"] : []),
-            ...(profile.ssh ? [sshShape.environment] : [])],
+            ...(profile.ssh ? sshShape.keptEnvironment : [])],
           sessions: { mappings, workspace: name },
         });
       }

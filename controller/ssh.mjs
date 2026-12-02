@@ -15,6 +15,9 @@ export const sshShape = Object.freeze({
   configPath: "/etc/paseo/gitconfig",
   configKey: "gitconfig",
   environment: "GIT_CONFIG_SYSTEM",
+  // Variables a client could forward to drop the generated config or its strict host key checking; the
+  // sandbox's own (unset) values win.
+  keptEnvironment: ["GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_SSH_COMMAND", "GIT_SSH", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"],
   maxFiles: 16,
 });
 const hostName = /^(?=.{1,253}$)[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/;
@@ -22,11 +25,29 @@ const configMapName = /^[a-z0-9]([-a-z0-9]{0,251}[a-z0-9])?$/;
 const relativePath = (value) => typeof value === "string" && value.length <= 4096 && !value.startsWith("/") &&
   value.split("/").every((part) => part && part !== "." && part !== "..");
 
+const overlap = (a, b) => a === b || a.startsWith(b + "/") || b.startsWith(a + "/");
+
 // profile.ssh as the chart resolves it: { path, hosts, gitConfigMap }.
 export function validateSsh(profile) {
   const { ssh } = profile;
   if (ssh === undefined) return;
   if (!profile.sharedHome) throw new Error("SSH keys in sandboxes require the shared home.");
+  // The SSH directory must be reachable from sandboxes only through these read-only files: no other
+  // shared-home mount, worktree or repository may expose it (a writable one would let a sandbox plant a
+  // config the daemon's own ssh runs, or swap a key for a link to another file), and it must stay clear
+  // of Paseo's and the harnesses' state.
+  const { sharedHome, worktree, repository } = profile;
+  const subPaths = [
+    ...(sharedHome.mounts ?? []).map(({ subPath }) => subPath), ".paseo", ".paseo-sandbox", ".claude", ".codex",
+    ...[worktree, repository].filter((mapping) => mapping?.claimName === sharedHome.claimName).map((mapping) => mapping.subPath ?? ""),
+  ];
+  if (typeof ssh?.path === "string" && subPaths.some((path) => path === "" || overlap(path, ssh.path))) {
+    throw new Error("sandbox.ssh.path must not overlap shared-home mounts, worktree or repository storage, or Paseo's and the harnesses' directories.");
+  }
+  const targets = [...(sharedHome.mounts ?? []), ...(profile.container?.volumeMounts ?? [])].map(({ mountPath }) => mountPath);
+  if (targets.some((path) => typeof path === "string" && (overlap(path, sshShape.home) || overlap(path, sshShape.configPath)))) {
+    throw new Error(`Other mounts must stay clear of ${sshShape.home} and ${sshShape.configPath} when sandbox.ssh is on.`);
+  }
   if (!ssh || typeof ssh !== "object" || Object.keys(ssh).some((key) => !["path", "hosts", "gitConfigMap"].includes(key)) ||
       !relativePath(ssh.path) || !Array.isArray(ssh.hosts) || !ssh.hosts.length || ssh.hosts.length > 16 ||
       !ssh.hosts.every((host) => typeof host === "string" && hostName.test(host)) ||

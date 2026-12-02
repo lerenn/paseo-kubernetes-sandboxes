@@ -44,4 +44,11 @@ fails_with "is not a host name" --set-json 'controller.sandbox.ssh.hosts=["git@g
 fails_with "sandbox.ssh.enabled must be true or false" --set-string controller.sandbox.ssh.enabled=yes
 fails_with "sandbox.ssh.keys is not a setting" --set controller.sandbox.ssh.keys=x
 fails_with "Profile standard sets ssh, which is sandbox-wide" --set controller.profile.ssh.enabled=false
+fails_with "sandbox.ssh.path .claude overlaps" --set controller.sandbox.ssh.path=.claude
+fails_with "sandbox.ssh.path .ssh overlaps .ssh/config" \
+  --set-json 'controller.sandbox.sharedHome.mounts=[{"subPath":".ssh/config","mountPath":"/home/paseo/.ssh-config","access":"rw"}]'
+# The rendered Git config is exactly what the controller documents (controller/ssh.mjs sandboxGitConfig).
+# (yq adds a final newline; compare the text itself.)
+diff <(printf '%s\n' "$(gitconfig --set-json 'controller.sandbox.ssh.hosts=["github.com","gitlab.example.com"]')") \
+  <(printf '%s\n' "$(node --input-type=module -e 'import { sandboxGitConfig } from "./controller/ssh.mjs"; process.stdout.write(sandboxGitConfig(["github.com", "gitlab.example.com"]))')")
 echo "SSH: on by default with a shared home, off when disabled or without one, validated, Git config per host."

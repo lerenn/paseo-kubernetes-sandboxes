@@ -20,10 +20,21 @@ function knownHost(file: string, host: string) {
   });
 }
 
+// A warning repeats at most every 10 minutes: the warm planner runs discovery every few seconds.
+const warned = new Map<string, number>();
+function once(warn: (message: string) => void, message: string) {
+  if ((warned.get(message) ?? 0) > Date.now() - 10 * 60_000) return;
+  warned.set(message, Date.now());
+  warn(message);
+}
+
 export async function discoverSshFiles(
   { path, hosts }: SshSetting,
   { home = homedir(), warn = console.error }: { home?: string; warn?: (message: string) => void } = {},
 ): Promise<string[]> {
+  if (!/^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/.test(path) || path.split("/").some((part) => part === "." || part === "..")) {
+    throw new Error(`The backend's sandbox.ssh.path "${path}" is not a relative path inside the daemon's home.`);
+  }
   const directory = join(home, path);
   const entry = await lstat(directory).catch(() => undefined);
   if (!entry) return [];
@@ -33,30 +44,28 @@ export async function discoverSshFiles(
   }
   const names = (await readdir(directory)).filter((name) => sshFileName.test(name)).sort();
   const uid = process.getuid?.();
-  const offered: string[] = [];
+  const usable = new Set<string>();
   for (const name of names) {
     const file = join(directory, name);
     const stats = await lstat(file);
     const isPrivate = name.startsWith("id_") && !name.endsWith(".pub");
-    if (isPrivate && !names.includes(`${name}.pub`)) continue;
-    if (name.endsWith(".pub") && !names.includes(name.slice(0, -4))) continue;
-    if (stats.isSymbolicLink() || !stats.isFile()) {
-      throw new Error(`${file} must be a regular file, not a symlink, to be mounted in sandboxes.`);
-    }
-    if (uid !== undefined && stats.uid !== uid) {
-      throw new Error(`${file} must be owned by the daemon user to be mounted in sandboxes.`);
-    }
+    // A file the mount could not safely expose is left out, with a warning, so one unusual file (a
+    // dotfile manager's symlink, a group-writable known_hosts, a backup's hard link) doesn't block launches.
+    const skip = (reason: string) => once(warn, `Kubernetes Sandbox does not mount ${file} in sandboxes: ${reason}`);
+    if (stats.isSymbolicLink() || !stats.isFile()) { skip("it is not a regular file."); continue; }
+    if (uid !== undefined && stats.uid !== uid) { skip("it is not owned by the daemon user."); continue; }
+    // A hard link from elsewhere would let whoever writes that other name change what sandboxes read here.
+    if (stats.nlink > 1) { skip("it has other hard links."); continue; }
+    // A private key others can read is exposed already; refuse rather than spread it further.
     if (isPrivate && (stats.mode & 0o077) !== 0) {
       throw new Error(`The SSH key ${file} is readable or writable by other users. Run chmod 600 on it before sandboxes mount it.`);
     }
-    if (!isPrivate && (stats.mode & 0o022) !== 0) {
-      throw new Error(`${file} is writable by other users. Run chmod go-w on it before sandboxes mount it.`);
-    }
-    // A hard link from elsewhere would let whoever writes that other name change what sandboxes, and
-    // ssh on the daemon, read here.
-    if (stats.nlink > 1) throw new Error(`${file} has other hard links. Replace it with a single copy before sandboxes mount it.`);
-    offered.push(name);
+    if (!isPrivate && (stats.mode & 0o022) !== 0) { skip("it is writable by other users (chmod go-w)."); continue; }
+    usable.add(name);
   }
+  // Keys only with their public half, and public halves only with their key.
+  const offered = [...usable].filter((name) => !name.startsWith("id_") ||
+    (name.endsWith(".pub") ? usable.has(name.slice(0, -4)) : usable.has(`${name}.pub`)));
   if (!offered.some((name) => name.startsWith("id_") && !name.endsWith(".pub"))) return [];
   if (offered.length > maxFiles) {
     throw new Error(`${directory} holds more than ${maxFiles} SSH files to mount. Point sandbox.ssh.path at a directory with only the keys sandboxes need.`);
@@ -64,7 +73,7 @@ export async function discoverSshFiles(
   // With strict host key checking, Git over SSH fails for a host missing from known_hosts. Name the host only.
   for (const host of hosts) {
     if (!offered.includes("known_hosts") || !await knownHost(join(directory, "known_hosts"), host)) {
-      warn(`Kubernetes Sandbox: ${host} is not in ${join(directory, "known_hosts")}, so Git over SSH to it fails in sandboxes.`);
+      once(warn, `Kubernetes Sandbox: ${host} is not in ${join(directory, "known_hosts")}, so Git over SSH to it fails in sandboxes.`);
     }
   }
   return offered;

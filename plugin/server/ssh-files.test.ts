@@ -46,24 +46,38 @@ test("SSH discovery offers paired keys, known_hosts and config, by name only", a
   }
 });
 
-test("SSH discovery refuses keys others can read or write, symlinks and hard links", async () => {
+test("SSH discovery refuses keys others can read, and skips other unsafe files with a warning", async () => {
   const setting = { path: ".ssh", hosts: ["github.com"] };
-  for (const [change, error] of [
-    [(ssh: string) => chmodSync(join(ssh, "id_ed25519"), 0o640), /readable or writable by other users/],
-    [(ssh: string) => chmodSync(join(ssh, "id_ed25519"), 0o602), /readable or writable by other users/],
-    [(ssh: string) => chmodSync(join(ssh, "config"), 0o666), /writable by other users/],
-    [(ssh: string) => { rmSync(join(ssh, "known_hosts")); symlinkSync(join(ssh, "config"), join(ssh, "known_hosts")); }, /not a symlink/],
-    [(ssh: string) => linkSync(join(ssh, "config"), join(ssh, "..", "config-copy")), /hard links/],
+  for (const mode of [0o640, 0o602, 0o604]) {
+    const { dir, ssh } = home();
+    try {
+      chmodSync(join(ssh, "id_ed25519"), mode);
+      await assert.rejects(discoverSshFiles(setting, { home: dir, warn: () => undefined }), (thrown: Error) => {
+        assert.match(thrown.message, /readable or writable by other users/);
+        assert.ok(!thrown.message.includes(secret));
+        return true;
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  for (const [change, left, reason] of [
+    [(ssh: string) => chmodSync(join(ssh, "config"), 0o666), "config", /writable by other users/],
+    [(ssh: string) => { rmSync(join(ssh, "config")); symlinkSync(join(ssh, "known_hosts"), join(ssh, "config")); }, "config", /not a regular file/],
+    [(ssh: string) => linkSync(join(ssh, "known_hosts"), join(ssh, "..", "known_hosts-copy")), "known_hosts", /other hard links/],
+    // A key without a usable public half is left out with it.
+    [(ssh: string) => chmodSync(join(ssh, "id_ed25519.pub"), 0o666), "id_ed25519", /writable by other users/],
+    // A directory where a key name was, as a kubelet leaves for a missing subPath.
+    [(ssh: string) => mkdirSync(join(ssh, "id_old")), "id_old", /not a regular file/],
   ] as const) {
     const { dir, ssh } = home();
     try {
       change(ssh);
       const warnings: string[] = [];
-      await assert.rejects(discoverSshFiles(setting, { home: dir, warn: (message) => warnings.push(message) }), (thrown: Error) => {
-        assert.match(thrown.message, error);
-        assert.ok(!thrown.message.includes(secret));
-        return true;
-      });
+      const files = await discoverSshFiles(setting, { home: dir, warn: (message) => warnings.push(message) });
+      assert.ok(!files.includes(left), `${left} is left out`);
+      assert.ok(warnings.some((message) => reason.test(message)), warnings.join("\n"));
+      assert.ok(warnings.every((message) => !message.includes(secret)));
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -74,6 +88,7 @@ test("SSH discovery refuses keys others can read or write, symlinks and hard lin
     mkdirSync(join(dir, "real-ssh"));
     symlinkSync(join(dir, "real-ssh"), ssh);
     await assert.rejects(discoverSshFiles(setting, { home: dir }), /must be a real directory/);
+    await assert.rejects(discoverSshFiles({ path: "../etc", hosts: ["github.com"] }, { home: dir }), /not a relative path/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
