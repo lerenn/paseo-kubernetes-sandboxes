@@ -1,7 +1,7 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { useRpc } from "@getpaseo/plugin/client";
-import { ScrollView, SettingsSelect } from "@getpaseo/plugin/client/ui";
+import { Icon, ScrollView, SettingsSelect } from "@getpaseo/plugin/client/ui";
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { readProfileMounts, setProfileMount, type SandboxProfile } from "../shared/contracts.js";
 import type { NamedConnection } from "../shared/settings.js";
@@ -53,10 +53,13 @@ export function ProfileMounts({ theme, rows, revision }: {
   );
 }
 
-function MountDetails({ theme, revision, target }: {
+// The selected profile's mounts. Embedded in the profile page (refreshToken given), it has no
+// refresh button of its own and refetches when the page refreshes.
+export function MountDetails({ theme, revision, target, refreshToken }: {
   theme: Theme;
   revision: string | null;
   target: { connectionId: string; profile: string };
+  refreshToken?: number;
 }) {
   const read = useRpc(readProfileMounts);
   const set = useRpc(setProfileMount);
@@ -73,6 +76,9 @@ function MountDetails({ theme, revision, target }: {
   });
   const mounts = query.data;
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
+  useEffect(() => {
+    if (refreshToken) { update.reset(); void query.refetch(); }
+  }, [refreshToken]);
   const [showInternal, setShowInternal] = useState(false);
   const text = { color: theme.colors.foregroundMuted, fontSize: 13 };
   const border = { borderColor: theme.colors.border };
@@ -114,18 +120,30 @@ function MountDetails({ theme, revision, target }: {
   ];
   const groups = groupMounts(items, showInternal);
   const showContainer = groups.some(([, members]) => members.some(({ container }) => container !== "main"));
+  // Actions only when some mount can be added or removed; locked mounts show the lock in Requirement.
+  const showActions = groups.some(([, members]) => members.some(({ locked, actions }) => !locked && actions));
   const columns = [["group", "Group"], ["name", "Mount"], ["daemon", "Daemon"], ["sandbox", "Sandbox"],
-    ...(showContainer ? [["container", "Container"] as const] : []), ["requirement", "Requirement"], ["actions", "Actions"]] as const;
+    ...(showContainer ? [["container", "Container"] as const] : []), ["requirement", "Requirement"],
+    ...(showActions ? [["actions", "Actions"] as const] : [])] as const;
   const path = (value: string, readOnly: boolean, key: string) => (
     <View key={key} role="cell" style={[styles.pathCell, styles[key as "daemon"]]}>
-      <Text style={[text, styles.path, { color: theme.colors.foreground }]}>{value}</Text>
+      {/* Wrap long paths only after a separator. */}
+      <Text style={[text, styles.path, { color: theme.colors.foreground }]}>{value.replace(/\//g, "/\u200b")}</Text>
       {readOnly && key === "sandbox" && <Text style={[styles.tag, { color: theme.colors.foregroundMuted, borderColor: theme.colors.border }]}>read-only</Text>}
     </View>
   );
-  const row = (item: Item, label: string) => (
+  // In a group whose summary already says "Required" (locked), a member repeats only what differs.
+  const row = (item: Item, label: string, underLockedGroup = false) => (
     <View key={item.key} role="row" style={[styles.row, styles.divider, border]}>
       {columns.map(([key]) => key === "actions" ? (
-        <View key={key} role="cell" style={styles.actions}>{item.actions}</View>
+        <View key={key} role="cell" style={styles.actions}>{underLockedGroup && item.locked ? null : item.actions}</View>
+      ) : key === "requirement" && underLockedGroup && item.locked ? (
+        <Text key={key} role="cell" style={[text, styles[key]]}>{item.requirement.replace(/^Required( · )?/, "")}</Text>
+      ) : key === "requirement" && item.locked ? (
+        <View key={key} role="cell" style={[styles.requirement, styles.lock]}>
+          <Icon name="Lock" size={13} color={theme.colors.foregroundMuted} />
+          <Text style={text}>{item.requirement}</Text>
+        </View>
       ) : key === "daemon" || key === "sandbox" ? path(item[key], item.readOnly, key) : (
         <Text key={key} role="cell" style={[text, styles[key], key === "name" && { color: theme.colors.foreground }]}>
           {key === "group" ? label : item[key]}
@@ -136,10 +154,10 @@ function MountDetails({ theme, revision, target }: {
 
   return (
     <View style={styles.section}>
-      <View style={styles.refresh}>
+      {refreshToken === undefined && <View style={styles.refresh}>
         <Button theme={theme} label="Refresh mounts" disabled={query.isFetching || update.isPending}
           onPress={() => { update.reset(); void query.refetch(); }} />
-      </View>
+      </View>}
       {query.isPending && <Text style={text}>Loading mounts…</Text>}
       {query.isError && <Text role="alert" style={text}>{query.error.message}</Text>}
       {update.isError && <Text role="alert" style={text}>{update.error.message}</Text>}
@@ -166,15 +184,20 @@ function MountDetails({ theme, revision, target }: {
                     accessibilityLabel={`${open ? "Collapse" : "Expand"} ${group} mounts`} onPress={toggle}
                     style={[styles.row, styles.divider, border, { backgroundColor: theme.colors.surface1 }]}>
                     {columns.map(([key]) => key === "actions" ? (
-                      <View key={key} role="cell" style={styles.actions}>{locked && members[0]!.actions}</View>
+                      <View key={key} role="cell" style={styles.actions} />
+                    ) : key === "requirement" && locked ? (
+                      <View key={key} role="cell" style={[styles.requirement, styles.lock]} accessibilityLabel={`${group} mounts are required and locked`}>
+                        <Icon name="Lock" size={13} color={theme.colors.foregroundMuted} />
+                        <Text style={text}>Required</Text>
+                      </View>
                     ) : (
                       <Text key={key} role="cell" style={[text, styles[key], key === "group" && { color: theme.colors.foreground, fontWeight: "600" }]}>
                         {key === "group" ? `${open ? "▾" : "▸"} ${group}` : key === "daemon" ? summary(members)
-                          : key === "requirement" ? (locked ? "Required · Locked" : `${members.filter(({ locked }) => locked).length} required · ${members.filter(({ locked }) => !locked).length} optional`) : ""}
+                          : key === "requirement" ? `${members.filter(({ locked }) => locked).length} required · ${members.filter(({ locked }) => !locked).length} optional` : ""}
                       </Text>
                     ))}
                   </Pressable>,
-                  ...(open ? members.map((member) => row(member, "")) : []),
+                  ...(open ? members.map((member) => row(member, "", locked)) : []),
                 ];
               })}
             </View>
@@ -208,9 +231,10 @@ const styles = StyleSheet.create({
   name: { width: 170 },
   daemon: { flex: 1.6, minWidth: 180 },
   sandbox: { flex: 1.6, minWidth: 180 },
+  lock: { flexDirection: "row", alignItems: "center", gap: 5 },
   pathCell: { flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 },
   // Paths have no spaces: let them wrap anywhere instead of overflowing the next column.
-  path: { flexShrink: 1, minWidth: 0, wordBreak: "break-all" } as object,
+  path: { flexShrink: 1, minWidth: 0 },
   tag: { fontSize: 11, borderWidth: 1, borderRadius: 4, paddingHorizontal: 4 },
   container: { width: 110 },
   requirement: { width: 120 },
