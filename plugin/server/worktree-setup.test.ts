@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -182,6 +182,21 @@ test("setup is done only once the sandbox started after it, and fails with it", 
       after: async () => { throw new Error("quota exceeded"); } });
     assert.equal(failed.state, "failed");
     assert.match(failed.message!, /sandbox could not start: quota exceeded/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("setup never runs its command when verifying the worktree fails", async () => {
+  const { dir, worktree } = scratch();
+  try {
+    const ran = join(dir, "ran");
+    const state = await runWorktreeSetup({ workspaceId: "w11", worktree, sourceCheckout: "/src", home: dir,
+      entry: { repository: "x", command: ["touch", ran], timeoutSeconds: 30 },
+      before: async () => { throw new Error("The worktree differs from abc (setup.sh); setup did not run."); } });
+    assert.equal(state.state, "failed");
+    assert.match(state.message!, /differs from abc.*Retry from Kubernetes Sandbox/);
+    assert.ok(!existsSync(ran));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

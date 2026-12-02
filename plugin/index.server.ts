@@ -18,6 +18,8 @@ import { checkRoutingChange } from "./server/routing.js";
 import { withDaemonPaths } from "./server/mount-view.js";
 import { createSetupGate, setupFor, shortWaitSeconds, type SetupJob } from "./server/worktree-setup.js";
 import { resolveRepo } from "./server/repo.js";
+import { verifyBaseOnOrigin, verifyCheckout } from "./server/verify-checkout.js";
+import { runSafeGit } from "./server/safe-git.js";
 
 function state(sandbox: SandboxStatus): SandboxState {
   if (!sandbox) return "absent";
@@ -52,7 +54,15 @@ export default function contribute(server: PluginServerContext) {
     const repo = await resolveRepo(cwd);
     const sourceCheckout = repo.gitDir ? dirname(repo.gitDir) : repo.root;
     const entry = await setupFor(config.worktreeSetup, { sourceCheckout, profile: `${route.workspace.connectionId}/${route.workspace.profile}` });
-    return entry && { worktree: repo.root, sourceCheckout, entry };
+    // Setup runs repository code on the daemon: only on a base origin's protected branch holds, and only
+    // on a worktree whose files are exactly that commit's (sandboxes can write refs and objects).
+    const before = async () => {
+      const commit = await runSafeGit(repo.root, ["rev-parse", "--verify", "HEAD^{commit}"], { timeoutMs: 10_000 });
+      await verifyBaseOnOrigin({ sourceCheckout, commit, ...(entry?.baseBranches && { branches: entry.baseBranches }) });
+      const { objects, ms } = await verifyCheckout({ worktree: repo.root, commit });
+      console.log(`Kubernetes Sandbox: verified ${objects} objects of ${commit} for workspace ${workspaceId} in ${ms} ms.`);
+    };
+    return entry && { worktree: repo.root, sourceCheckout, entry, before };
   }
   const planner = createWarmPlanner({
     configuration, store: reservations, stateDirectory: join(worktreesBase, ".sandbox-reservations"),

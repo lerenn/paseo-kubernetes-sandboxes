@@ -16,7 +16,9 @@ export const setupLabels: Record<WorkspaceSetup["state"], string> = {
 // The argv exactly as it runs: one quoted word per argument, no shell.
 export const argvText = (command: readonly string[]) => command.map((word) => JSON.stringify(word)).join(" ");
 
-function parseEntry(draft: { repository: string; command: string; profiles: string; timeout: string }) {
+type Draft = { repository: string; command: string; profiles: string; timeout: string; baseBranches: string };
+
+function parseEntry(draft: Draft) {
   let command: unknown;
   try {
     command = JSON.parse(draft.command);
@@ -24,10 +26,12 @@ function parseEntry(draft: { repository: string; command: string; profiles: stri
     return { error: 'Enter the command as a JSON list of arguments, such as ["asdev", "worktree", "adopt"].' };
   }
   const profiles = draft.profiles.split(",").map((value) => value.trim()).filter(Boolean);
+  const baseBranches = draft.baseBranches.split(",").map((value) => value.trim()).filter(Boolean);
   const parsed = entrySchema.safeParse({
     repository: draft.repository,
     command,
     ...(profiles.length && { profiles }),
+    ...(baseBranches.length && { baseBranches }),
     ...(draft.timeout.trim() && { timeoutSeconds: Number(draft.timeout) }),
   });
   return parsed.success ? { entry: parsed.data } : { error: parsed.error.issues.map(({ path, message }) => `${path.join(".") || "entry"}: ${message}`).join("; ") };
@@ -39,14 +43,14 @@ export function WorktreeSetupCard({ theme, entries, disabled, onSave }: {
   disabled: boolean;
   onSave(entries: Entry[]): Promise<void>;
 }) {
-  const [draft, setDraft] = useState<{ repository: string; command: string; profiles: string; timeout: string } | null>(null);
+  const [draft, setDraft] = useState<Draft | null>(null);
   const text = { color: theme.colors.foregroundMuted, fontSize: 14, lineHeight: 21 };
   const result = draft && parseEntry(draft);
   return (
     <Card theme={theme} icon="Terminal" title="Worktree setup"
       description="A command run once in each new workspace of a repository, before anything runs in its sandbox.">
       <Text accessibilityRole="alert" style={[text, { color: theme.colors.statusWarning }]}>
-        This runs repository code on the daemon, outside any sandbox, with the daemon user's Git credentials. Sandboxes of the same repository can move its branches, so it runs code they could have chosen: only add it for repositories whose sandboxes you trust like the daemon user, and prefer a command installed on the daemon over a script from the repository.
+        This runs repository code on the daemon, outside any sandbox, with the daemon user's Git credentials. It runs only on a base in the history of origin's base branches (protect them), after checking every file against that commit, because sandboxes can write the repository's branches and objects. "*" accepts any commit origin serves, including ones a sandbox pushed.
       </Text>
       {entries.length === 0 && !draft && <Text style={text}>No worktree setup is configured.</Text>}
       {entries.map((entry, index) => (
@@ -56,13 +60,15 @@ export function WorktreeSetupCard({ theme, entries, disabled, onSave }: {
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
             <Badge theme={theme} label={entry.profiles?.length ? `Profiles: ${entry.profiles.join(", ")}` : "All sandbox profiles"} />
             <Badge theme={theme} label={`Times out after ${entry.timeoutSeconds} s`} />
+            <Badge theme={theme} label={entry.baseBranches?.length ? `Bases from origin's ${entry.baseBranches.join(", ")}` : "Bases from origin's default branch"}
+              tone={entry.baseBranches?.includes("*") ? "warning" : "muted"} />
           </View>
           <Button theme={theme} label="Remove" accessibilityLabel={`Remove the worktree setup of ${entry.repository}`} disabled={disabled}
             onPress={() => void onSave(entries.filter((_, i) => i !== index))} />
         </View>
       ))}
       {!draft && <Button theme={theme} label="Add worktree setup" disabled={disabled || entries.length >= 50}
-        onPress={() => setDraft({ repository: "", command: "", profiles: "", timeout: "600" })} />}
+        onPress={() => setDraft({ repository: "", command: "", profiles: "", timeout: "600", baseBranches: "" })} />}
       {draft && (
         <View style={{ gap: 12 }}>
           <Field theme={theme} label="Repository" value={draft.repository} disabled={disabled}
@@ -77,6 +83,9 @@ export function WorktreeSetupCard({ theme, entries, disabled, onSave }: {
             onChange={(profiles) => setDraft({ ...draft, profiles })} />
           <Field theme={theme} label="Timeout (seconds)" value={draft.timeout} disabled={disabled}
             onChange={(timeout) => setDraft({ ...draft, timeout })} />
+          <Field theme={theme} label="Base branches" value={draft.baseBranches} disabled={disabled}
+            placeholder="main" hint={'Comma-separated branches of origin a workspace\'s base must be in the history of; empty for origin\'s default branch. "*" accepts any commit origin serves.'}
+            onChange={(baseBranches) => setDraft({ ...draft, baseBranches })} />
           {result?.entry && <Text selectable style={[text, { fontFamily: "monospace" }]}>Runs: {argvText(result.entry.command)}</Text>}
           {result?.error && draft.command && <Text style={[text, { color: theme.colors.statusDanger }]}>{result.error}</Text>}
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>

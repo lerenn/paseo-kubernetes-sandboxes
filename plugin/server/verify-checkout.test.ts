@@ -65,3 +65,51 @@ test("a tampered object, a changed or extra file, or another HEAD fails verifica
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("the base must be a commit origin publishes", async () => {
+  const { dir, main, wt, commit, git } = fixture();
+  try {
+    const origin = join(dir, "origin.git");
+    git(dir, "clone", "-q", "--bare", main, origin);
+    git(origin, "config", "uploadpack.allowFilter", "true");
+    git(origin, "config", "uploadpack.allowAnySHA1InWant", "true");
+    git(main, "remote", "add", "origin", origin);
+    const { pinToOrigin } = await import("./verify-checkout.js");
+    await pinToOrigin({ sourceCheckout: main, commit, allowProtocols: ["file"] });
+    // A commit only the shared repository has (a sandbox wrote it) is refused.
+    writeFileSync(join(wt, "src", "a.txt"), "sandbox\n");
+    git(wt, "commit", "-qam", "unpublished");
+    await assert.rejects(pinToOrigin({ sourceCheckout: main, commit: git(wt, "rev-parse", "HEAD"), allowProtocols: ["file"] }),
+      /could not be fetched from origin/);
+    // Local paths aren't allowed outside tests.
+    await assert.rejects(pinToOrigin({ sourceCheckout: main, commit }), /could not be fetched from origin/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the base must be in the history of origin's protected branch", async () => {
+  const { dir, main, wt, commit, git } = fixture();
+  try {
+    const origin = join(dir, "origin.git");
+    git(dir, "clone", "-q", "--bare", main, origin);
+    git(origin, "config", "uploadpack.allowFilter", "true");
+    git(main, "remote", "add", "origin", origin);
+    const { verifyBaseOnOrigin } = await import("./verify-checkout.js");
+    const opts = { sourceCheckout: main, home: dir, allowProtocols: ["file"] };
+    assert.equal(await verifyBaseOnOrigin({ ...opts, commit }), "main", "origin's default branch");
+    // Pushed to another branch of origin (as a sandbox with a push-capable key could): not trusted by default.
+    writeFileSync(join(wt, "src", "a.txt"), "pushed\n");
+    git(wt, "commit", "-qam", "pushed");
+    const pushed = git(wt, "rev-parse", "HEAD");
+    git(wt, "push", "-q", origin, `${pushed}:refs/heads/feature`);
+    await assert.rejects(verifyBaseOnOrigin({ ...opts, commit: pushed }), /isn't in the history of origin's main/);
+    assert.equal(await verifyBaseOnOrigin({ ...opts, commit: pushed, branches: ["main", "feature"] }), "feature");
+    // Once main advances past it, it's trusted (incremental mirror).
+    git(wt, "push", "-q", origin, `${pushed}:refs/heads/main`);
+    assert.equal(await verifyBaseOnOrigin({ ...opts, commit: pushed }), "main");
+    await assert.rejects(verifyBaseOnOrigin({ ...opts, commit, branches: ["../x"] }), /not a branch name/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
