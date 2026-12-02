@@ -145,6 +145,7 @@ for (const [make, change] of [
     (p) => { p.spec.containers[0].volumeMounts.splice(p.spec.containers[0].volumeMounts.indexOf(subMount(p, "sub/worktrees/example")), 1); },
     (p) => { p.spec.containers[0].volumeMounts.push({ name: "repository", mountPath: `${gitDir}/modules/sub/hooks`,
       subPath: subMount(p, "sub/objects").subPath.replace(/objects$/, "hooks") }); },
+    (p) => { subMount(p, "sub/logs").mountPath = `${gitDir}/modules/sub/../sub/logs`; },
   ]) {
     const pod = withSubmodules();
     change(pod);

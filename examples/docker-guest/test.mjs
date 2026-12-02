@@ -420,6 +420,7 @@ for (const change of [
     subPath: `${subMount(p, "sub/objects").subPath.slice(0, -"/objects".length)}/config` }); },
   (p) => { const m = subMount(p, "sub/logs"); m.name = "repository"; m.subPath = subMount(p, "sub/objects").subPath.replace(/objects$/, "logs"); },
   (p) => { p.metadata.annotations["paseo.dev/git-submodules"] = "sub:example"; },
+  (p) => { subMount(p, "sub/logs").mountPath = `${gitPath}/modules/sub/../sub/logs`; },
 ]) {
   const changed = withSubmodules();
   change(changed);

@@ -108,25 +108,52 @@ test("the setup gate holds launches while setup runs, passes the rest to the lau
     const gate = createSetupGate({ home: dir });
     // No setup configured or a workspace from before setup existed: launches are not held.
     assert.equal(await gate.check("old", { budgetMs: 10 }), undefined);
-    void gate.schedule("none", Promise.resolve(undefined), async () => {});
+    void gate.schedule("none", async () => undefined, async () => {});
     assert.equal(await gate.check("none", { budgetMs: 1_000 }), undefined);
 
     let moved!: () => void;
     const ready = new Promise<void>((resolve) => { moved = resolve; });
     const marker = join(dir, "go");
     const entry = { repository: "x", command: ["sh", "-c", `while [ ! -f "${marker}" ]; do sleep 0.1; done`], timeoutSeconds: 120 };
-    const done = gate.schedule("w4", Promise.resolve({ worktree, sourceCheckout: "/src", entry }), () => ready);
-    // Pending before the checkout moved and while the command runs: the launcher waits for the rest.
-    assert.deepEqual(await gate.check("w4", { budgetMs: 50 }), { stateFile: gate.stateFile("w4"), timeoutSeconds: 120 });
+    let started = 0;
+    const done = gate.schedule("w4", async () => ({ worktree, sourceCheckout: "/src", entry }), () => ready,
+      async () => { started++; });
+    // Before the checkout moved it isn't known whether setup applies: the launcher waits for the record,
+    // for setup and the sandbox started after it.
+    assert.deepEqual(await gate.check("w4", { budgetMs: 50 }), { stateFile: gate.stateFile("w4"), timeoutSeconds: 600 + 330 });
     moved();
+    assert.deepEqual(await gate.check("w4", { budgetMs: 200 }), { stateFile: gate.stateFile("w4"), timeoutSeconds: 120 + 330 });
     assert.deepEqual(await gate.check("w4", { budgetMs: 50, waitSeconds: 25 }), { stateFile: gate.stateFile("w4"), timeoutSeconds: 25 });
     writeFileSync(marker, "");
     assert.equal(await gate.check("w4", { budgetMs: 10_000 }), undefined, "done within the hook's budget");
     assert.equal((await done)?.state, "done");
+    assert.equal(started, 1);
 
-    // A checkout that never reached its base fails setup, and launches with it.
-    void gate.schedule("w5", Promise.resolve({ worktree, sourceCheckout: "/src", entry }), async () => { throw new Error("moved badly"); });
-    await assert.rejects(gate.check("w5", { budgetMs: 5_000 }), /could not start: moved badly/);
+    // Undecided when a launch came, then no setup applied: that launch's sandbox is started and released.
+    let decide!: () => void;
+    const undecided = new Promise<void>((resolve) => { decide = resolve; });
+    let released = 0;
+    const none = gate.schedule("w9", async () => { await undecided; return undefined; }, async () => {}, async () => { released++; });
+    const waiting = await gate.check("w9", { budgetMs: 20 });
+    assert.ok(waiting);
+    decide();
+    assert.equal((await none)?.state, "done");
+    assert.equal(released, 1);
+    assert.equal((await readSetupState(waiting.stateFile))?.state, "done", "the launcher proceeds");
+    assert.equal(await gate.status("w9"), undefined, "not shown as a setup");
+
+    // Not knowing whether setup applies fails closed.
+    void gate.schedule("w5", async () => { throw new Error("bad pointer"); }, async () => {});
+    await assert.rejects(gate.check("w5", { budgetMs: 5_000 }), /could not tell whether this workspace needs its worktree setup: bad pointer/);
+
+    // Archiving stops the command and records nothing more.
+    const slow = gate.schedule("w10", async () => ({ worktree, sourceCheckout: "/src",
+      entry: { repository: "x", command: ["sleep", "30"], timeoutSeconds: 60 } }), async () => {}, async () => { released++; });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await gate.forget("w10");
+    await slow;
+    assert.equal(await readSetupState(gate.stateFile("w10")), undefined);
+    assert.equal(released, 1);
 
     // Pending with nothing running (the daemon restarted): fails closed.
     const file = gate.stateFile("w6");

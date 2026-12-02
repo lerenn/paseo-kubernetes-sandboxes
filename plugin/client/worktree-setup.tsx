@@ -46,7 +46,7 @@ export function WorktreeSetupCard({ theme, entries, disabled, onSave }: {
     <Card theme={theme} icon="Terminal" title="Worktree setup"
       description="A command run once in each new workspace of a repository, before anything runs in its sandbox.">
       <Text accessibilityRole="alert" style={[text, { color: theme.colors.statusWarning }]}>
-        This runs repository code on the daemon, outside any sandbox, with the daemon user's Git credentials. Only add commands you would run yourself in a fresh checkout.
+        This runs repository code on the daemon, outside any sandbox, with the daemon user's Git credentials. Sandboxes of the same repository can move its branches, so it runs code they could have chosen: only add it for repositories whose sandboxes you trust like the daemon user, and prefer a command installed on the daemon over a script from the repository.
       </Text>
       {entries.length === 0 && !draft && <Text style={text}>No worktree setup is configured.</Text>}
       {entries.map((entry, index) => (

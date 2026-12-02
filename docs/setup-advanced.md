@@ -117,6 +117,8 @@ How it runs:
 - A setup still running when the daemon restarts is marked failed. Once anything ran in the worktree, setup never runs there again, even on retry; run it yourself on the daemon, or create a new workspace.
 - The record is removed when the workspace is archived.
 
+**What setup trusts.** A new workspace's files are committed content, but sandboxes of the same repository can write its `objects` and `refs`, including branches and remote-tracking branches. A sandbox could point the branch a new workspace is created from at a commit it wrote, and setup would then run that commit's scripts and config on the daemon. So configure setup only for repositories whose sandboxes you trust as much as the daemon user. Prefer a command installed on the daemon (`asdev`, an absolute path) over a script from the repository. Check the base commit of a new workspace if a sandbox of that repository may have been compromised.
+
 The command must be idempotent: a retry runs it again on a worktree it may have partly set up. For example, `asdev worktree adopt` must do nothing when the worktree is already adopted.
 
 Paseo's launch hooks have a fixed 30 s timeout, so a first agent may have to be sent again. [A proposal for Paseo](paseo-deferred-launch-hook.md) would let a launch wait for preparation.

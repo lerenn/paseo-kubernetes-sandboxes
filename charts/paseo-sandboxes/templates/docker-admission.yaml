@@ -367,7 +367,7 @@ spec:
           size(c.volumeMounts.filter(m, m.mountPath.startsWith((string(variables.repositoryPath) + '/modules/')))) == 7 * size(variables.submodules) &&
           ['/objects', '/refs', '/commondir', '/gitdir'].all(e, size(c.volumeMounts.filter(m, m.mountPath.startsWith((string(variables.repositoryPath) + '/modules/')) &&
             m.mountPath.endsWith(e))) == size(variables.submodules)) &&
-          c.volumeMounts.all(m, !m.mountPath.startsWith((string(variables.repositoryPath) + '/modules/')) || (m.mountPath.substring(size((string(variables.repositoryPath) + '/modules/'))).matches('^[A-Za-z0-9_][A-Za-z0-9._/-]*/(objects|refs|logs|worktrees/[A-Za-z0-9][A-Za-z0-9._-]{0,127}(/(commondir|gitdir|logs))?)$') &&
+          c.volumeMounts.all(m, !m.mountPath.startsWith((string(variables.repositoryPath) + '/modules/')) || (!m.mountPath.matches('/[.][.]?(/|$)') && m.mountPath.substring(size((string(variables.repositoryPath) + '/modules/'))).matches('^[A-Za-z0-9_][A-Za-z0-9._/-]*/(objects|refs|logs|worktrees/[A-Za-z0-9][A-Za-z0-9._-]{0,127}(/(commondir|gitdir|logs))?)$') &&
             (m.mountPath.endsWith('/logs') ? (m.name == 'git-submodule-logs' && variables.pod.volumes.exists(v, v.name == m.name && has(v.emptyDir))) :
               (m.name == 'repository' && has(m.subPath) && m.subPath == (string(variables.repositorySubPath) + '/modules/') + m.mountPath.substring(size((string(variables.repositoryPath) + '/modules/'))) &&
                 (has(m.readOnly) && m.readOnly) == (m.mountPath.endsWith('/commondir') || m.mountPath.endsWith('/gitdir')))))) &&

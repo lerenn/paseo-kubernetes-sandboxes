@@ -236,7 +236,11 @@ export default function contribute(server: PluginServerContext) {
     const cwd = workspace?.workspaceDirectory;
     if (!workspace || !cwd) throw new Error("Workspace is unavailable.");
     const job = await setupJob(withWorkspaceExecution(await configuration(), [workspace]), workspaceId, cwd);
-    if (!job) throw new Error("No worktree setup is configured for this workspace's repository and profile any more.");
+    // No setup applies any more (or it failed only because that couldn't be told): clear the failure.
+    if (!job) {
+      await setupGate.forget(workspaceId);
+      return { setup: { state: "done" as const, startedAt: recorded.startedAt, message: "No worktree setup applies to this workspace." } };
+    }
     // Holds launches while it runs again, like the first run. Answer once it started (or was refused).
     const run = setupGate.retry(workspaceId, job, startAfterSetup(paseo, workspaceId, cwd));
     await Promise.race([run.catch(() => undefined), new Promise((resolve) => setTimeout(resolve, 2_000))]);
@@ -313,16 +317,16 @@ export default function contribute(server: PluginServerContext) {
     // Claim the warm pod as soon as the workspace exists, while its checkout finishes moving to
     // the base; launches still wait for the checkout.
     server.addHook("workspace.create.after", async ({ workspace }, { paseo }) => {
-      // Start the configured setup now, without holding the hook: it runs once the checkout reached its
-      // base, before anything ran in it. Launches wait for it.
-      const job = (async () => {
-        const config = withWorkspaceExecution(await configuration(), [workspace]);
-        return setupJob(config, workspace.id, workspace.cwd);
-      })();
-      void setupGate.schedule(workspace.id, job, () => reservations.whenMoved(workspace.cwd),
-        startAfterSetup(paseo, workspace.id, workspace.cwd)).catch(() => undefined);
+      // Start the configured setup without holding the hook: once the checkout reached its base, before
+      // anything ran in it. Launches wait for it. Registered synchronously (see createSetupGate).
+      const config = configuration().then((values) => withWorkspaceExecution(values, [workspace]));
+      void setupGate.schedule(workspace.id, async () => setupJob(await config, workspace.id, workspace.cwd),
+        () => reservations.whenMoved(workspace.cwd), startAfterSetup(paseo, workspace.id, workspace.cwd)).catch(() => undefined);
       // With setup, the sandbox starts once it finished: a warm pod claimed now would lack its submodules.
-      if (await job.catch(() => undefined)) return;
+      // Whether setup applies is known only after the move, so don't claim early when it might.
+      const route = workspaceRoute(await config, workspace.id);
+      const profile = route?.workspace.profile && `${route.workspace.connectionId}/${route.workspace.profile}`;
+      if (profile && (await config).worktreeSetup.some(({ profiles }) => !profiles || profiles.includes(profile))) return;
       if (!await reservations.pendingFor(workspace.cwd)) return;
       await launch({ workspaceId: workspace.id, cwd: workspace.cwd, env: {} }, paseo, { gate: false }).catch(() => undefined);
     }),
