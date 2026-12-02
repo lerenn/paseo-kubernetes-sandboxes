@@ -268,18 +268,25 @@ export function buildPod(name, principal, profileName, profile, { root, gitDir, 
 }
 
 
+// Rows for the Mounts table. Besides the backend details (kept for older plugins), each row has a
+// kind and a group so the plugin can show daemon and sandbox paths, grouped: the workspace, one
+// group per harness (from its config directory), other storage, and backend internals.
 export function requiredProfileMounts(profile) {
-  const rows = mountMappings(profile).flatMap(([label, { claimName, subPath, basePath }]) =>
-    (label === "Worktree" && profile.docker?.enabled ? ["main", dockerShape.name] : ["main"]).map((container) => ({
-      label, source: pvcSource(claimName, subPath), destination: basePath,
-      access: "rw", container, mapping: true,
-    })));
+  const harnesses = Object.entries(profile.sessionPersistence?.harnesses ?? {})
+    .map(([harness, { configDir }]) => ({ group: harnessNames[harness] ?? harness[0].toUpperCase() + harness.slice(1), configDir }));
+  const groupFor = (path) => harnesses.find(({ configDir }) => path === configDir || path.startsWith(configDir + "/"))?.group ?? "Other";
+  const rows = mountMappings(profile).map(([label, { claimName, subPath, basePath }]) => ({
+    label, source: pvcSource(claimName, subPath), destination: basePath,
+    access: "rw", container: label === "Worktree" && profile.docker?.enabled ? `main, ${dockerShape.name}` : "main", mapping: true,
+    kind: label === "Worktree" ? "worktree" : "repository", group: "Workspace",
+    sandbox: label === "Worktree" ? `${basePath}/<workspace>` : `${basePath}/<repository>/.git`,
+  }));
   // Each linked worktree's source checkout, the directory holding its .git, is mounted read-only.
   if (profile.repository) {
     const { claimName, subPath, basePath } = profile.repository;
     rows.push({
       label: "Source checkout", source: pvcSource(claimName, subPath ? `${subPath}/…` : "…"), destination: `${basePath}/…`,
-      access: "ro", container: "main", mapping: true,
+      access: "ro", container: "main", mapping: true, kind: "source", group: "Workspace", sandbox: `${basePath}/<repository>`,
     });
   }
   // Use the pod builder for fixed volumes, omitting workspace-dependent mounts.
@@ -303,13 +310,19 @@ export function requiredProfileMounts(profile) {
         `${Object.keys(volume)[0] ?? "Volume"} ${sourceName}${subPath ? ":/" + subPath : ""}`;
       if (mount.name === sessionVolume) {
         rows.push({ label: "Session storage", source: pvcSource(claim.claimName, sessionSlotSubPath("<pod>")),
-          destination: mount.mountPath, access: "rw", container: container.name });
+          destination: mount.mountPath, access: "rw", container: container.name,
+          kind: "internal", group: "Internal", sandbox: mount.mountPath });
         continue;
       }
+      const access = mount.readOnly || claim?.readOnly || volume.secret || volume.configMap ||
+        volume.projected || volume.downwardAPI ? "ro" : "rw";
+      // The shared home is the daemon's home directory: its subpaths are daemon paths.
+      const home = mount.name === sharedHomeVolume && !mount.subPathExpr;
+      const kind = home ? "home" : claim ? "volume" : "internal";
       rows.push({
-        label: mount.name, source, destination: mount.mountPath, container: container.name,
-        access: mount.readOnly || claim?.readOnly || volume.secret || volume.configMap ||
-          volume.projected || volume.downwardAPI ? "ro" : "rw",
+        label: mount.name, source, destination: mount.mountPath, container: container.name, access, kind,
+        group: kind === "internal" ? "Internal" : groupFor(mount.mountPath), sandbox: mount.mountPath,
+        ...(home && { homePath: mount.subPath ?? "" }),
       });
     }
   }
@@ -317,7 +330,8 @@ export function requiredProfileMounts(profile) {
   if (profile.sessionPersistence) {
     for (const { harness, configDir, directory } of sessionMappings(profile.sessionPersistence)) {
       rows.push({ label: `${harnessNames[harness]} ${directory.replace("_", " ")}`, source: `Session storage:/<workspace>/${harness}/${directory}`,
-        destination: `${configDir}/${directory}`, access: "rw", container: "main", link: true });
+        destination: `${configDir}/${directory}`, access: "rw", container: "main", link: true,
+        kind: "session", group: groupFor(`${configDir}/${directory}`), sandbox: `${configDir}/${directory}` });
     }
   }
   return rows;

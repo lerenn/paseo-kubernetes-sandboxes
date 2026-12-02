@@ -14,6 +14,7 @@ import { prepareWorkspaceCreation, workspaceCreationExecution } from "./server/w
 import { createReservationStore } from "./server/prepared-worktree.js";
 import { configureSafeGit, trustFileName } from "./server/safe-git.js";
 import { checkRoutingChange } from "./server/routing.js";
+import { withDaemonPaths } from "./server/mount-view.js";
 
 function state(sandbox: SandboxStatus): SandboxState {
   if (!sandbox) return "absent";
@@ -164,8 +165,8 @@ export default function contribute(server: PluginServerContext) {
     const { connections } = await configuration();
     const connection = connections.find((candidate) => candidate.id === connectionId && isConfigured(candidate));
     if (!connection) throw new Error("The selected Gateway connection is unavailable.");
-    return profileMounts.parse(await call(connection, update ? "PUT" : "GET",
-      `/v1/profiles/${encodeURIComponent(profile)}/mounts`, update));
+    return withDaemonPaths(profileMounts.parse(await call(connection, update ? "PUT" : "GET",
+      `/v1/profiles/${encodeURIComponent(profile)}/mounts`, update)), homedir());
   }
   server.handle(readProfileMounts, ({ connectionId, profile }) => mountRequest(connectionId, profile));
   server.handle(setProfileMount, ({ connectionId, profile, id, enabled, revision }) =>

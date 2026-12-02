@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { StyleSheet, Text, View } from "react-native";
+import { useState, type ReactNode } from "react";
+import { Pressable, StyleSheet, Text, View } from "react-native";
 import { useRpc } from "@getpaseo/plugin/client";
 import { ScrollView, SettingsSelect } from "@getpaseo/plugin/client/ui";
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -7,17 +7,25 @@ import { readProfileMounts, setProfileMount, type SandboxProfile } from "../shar
 import type { NamedConnection } from "../shared/settings.js";
 import { Button, type Theme } from "./components.js";
 
-const columns = [
-  ["mount", "Mount"],
-  ["source", "Source"],
-  ["destination", "Destination"],
-  ["access", "Access"],
-  ["container", "Container"],
-  ["requirement", "Requirement"],
-  ["actions", "Actions"],
-] as const;
+// Daemon → sandbox paths, grouped: a group with more than one mount collapses into a summary row.
+type Item = {
+  key: string; group: string; daemon: string; sandbox: string; readOnly: boolean; container: string;
+  requirement: string; locked: boolean; actions: ReactNode;
+};
+const groupOrder = (group: string) => group === "Workspace" ? 0 : group === "Other" ? 2 : group === "Internal" ? 3 : 1;
+export function groupMounts(items: Item[], showInternal: boolean) {
+  const groups = new Map<string, Item[]>();
+  for (const item of items) {
+    if (item.group === "Internal" && !showInternal) continue;
+    groups.set(item.group, [...groups.get(item.group) ?? [], item]);
+  }
+  return [...groups].sort(([a], [b]) => groupOrder(a) - groupOrder(b) || a.localeCompare(b, "en"));
+}
+export const summary = (items: Item[]) => {
+  const readOnly = items.filter(({ readOnly }) => readOnly).length;
+  return `${items.length} mounts${readOnly ? ` · ${readOnly} read-only` : ""}`;
+};
 
-const accessLabel = (access: "ro" | "rw") => access === "ro" ? "Read-only" : "Read-write";
 const mountQueryKey = (revision: string | null, connectionId: string, profile: string) =>
   ["paseo-sandboxes.profile-mounts", revision, connectionId, profile];
 
@@ -64,18 +72,22 @@ function MountDetails({ theme, revision, target }: {
     },
   });
   const mounts = query.data;
+  const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
+  const [showInternal, setShowInternal] = useState(false);
   const text = { color: theme.colors.foregroundMuted, fontSize: 13 };
   const border = { borderColor: theme.colors.border };
 
-  const rows = [
+  const items: Item[] = [
     ...(mounts?.required.map((mount, index) => ({
       key: `required:${index}`,
-      mount: mount.label,
-      source: mount.source,
-      destination: mount.mapping ? `Base: ${mount.destination}` : mount.destination,
-      access: accessLabel(mount.access),
+      group: mount.group ?? "Other",
+      // Older controllers only send backend details.
+      daemon: mount.daemon ?? (mount.kind ? "" : mount.source),
+      sandbox: mount.sandbox ?? mount.destination,
+      readOnly: mount.access === "ro",
       container: mount.container,
       requirement: mount.link ? "Required · Linked" : "Required",
+      locked: true,
       actions: (
         <Button theme={theme} label="Locked" icon="Lock" disabled
           accessibilityLabel={`Mount ${mount.label} is required and locked`} onPress={() => {}} />
@@ -83,12 +95,13 @@ function MountDetails({ theme, revision, target }: {
     })) ?? []),
     ...(mounts?.optional.map((mount) => ({
       key: `optional:${mount.id}`,
-      mount: mount.id,
-      source: `PVC ${mount.claimName}:/${mount.subPath}`,
-      destination: mount.mountPath,
-      access: accessLabel(mount.access),
+      group: mount.group ?? "Other",
+      daemon: "Cluster storage",
+      sandbox: mount.mountPath,
+      readOnly: mount.access === "ro",
       container: "main",
       requirement: mount.enabled ? "Optional · Enabled" : "Optional · Available",
+      locked: false,
       actions: mounts.editable && (
         <Button theme={theme} label={mount.enabled ? "Remove mount" : "Add mount"}
           accessibilityLabel={`${mount.enabled ? "Remove" : "Add"} mount ${mount.id}`}
@@ -97,6 +110,25 @@ function MountDetails({ theme, revision, target }: {
       ),
     })) ?? []),
   ];
+  const groups = groupMounts(items, showInternal);
+  const showContainer = groups.some(([, members]) => members.some(({ container }) => container !== "main"));
+  const columns = [["group", "Group"], ["daemon", "Daemon"], ["sandbox", "Sandbox"],
+    ...(showContainer ? [["container", "Container"] as const] : []), ["requirement", "Requirement"], ["actions", "Actions"]] as const;
+  const path = (value: string, readOnly: boolean, key: string) => (
+    <View key={key} role="cell" style={[styles.pathCell, styles[key as "daemon"]]}>
+      <Text style={[text, { color: theme.colors.foreground }]}>{value}</Text>
+      {readOnly && key === "sandbox" && <Text style={[styles.tag, { color: theme.colors.foregroundMuted, borderColor: theme.colors.border }]}>read-only</Text>}
+    </View>
+  );
+  const row = (item: Item, label: string) => (
+    <View key={item.key} role="row" style={[styles.row, styles.divider, border]}>
+      {columns.map(([key]) => key === "actions" ? (
+        <View key={key} role="cell" style={styles.actions}>{item.actions}</View>
+      ) : key === "daemon" || key === "sandbox" ? path(item[key], item.readOnly, key) : (
+        <Text key={key} role="cell" style={[text, styles[key]]}>{key === "group" ? label : item[key]}</Text>
+      ))}
+    </View>
+  );
 
   return (
     <View style={styles.section}>
@@ -116,21 +148,40 @@ function MountDetails({ theme, revision, target }: {
                   <Text key={key} role="columnheader" style={[text, styles.heading, styles[key]]}>{label}</Text>
                 ))}
               </View>
-              {rows.map((row) => (
-                <View key={row.key} role="row" style={[styles.row, styles.divider, border]}>
-                  {columns.map(([key]) => key === "actions" ? (
-                    <View key={key} role="cell" style={styles.actions}>{row.actions}</View>
-                  ) : (
-                    <Text key={key} role="cell" style={[text, styles[key], key === "mount" && { color: theme.colors.foreground }]}>
-                      {row[key]}
-                    </Text>
-                  ))}
-                </View>
-              ))}
+              {groups.map(([group, members]) => {
+                if (members.length === 1) return row(members[0]!, group);
+                const open = expanded.has(group);
+                const locked = members.every(({ locked }) => locked);
+                const toggle = () => setExpanded((current) => {
+                  const next = new Set(current);
+                  if (open) next.delete(group); else next.add(group);
+                  return next;
+                });
+                return [
+                  <Pressable key={`group:${group}`} role="row" accessibilityRole="button" accessibilityState={{ expanded: open }}
+                    accessibilityLabel={`${open ? "Collapse" : "Expand"} ${group} mounts`} onPress={toggle}
+                    style={[styles.row, styles.divider, border, { backgroundColor: theme.colors.surface1 }]}>
+                    {columns.map(([key]) => key === "actions" ? (
+                      <View key={key} role="cell" style={styles.actions}>{locked && members[0]!.actions}</View>
+                    ) : (
+                      <Text key={key} role="cell" style={[text, styles[key], key === "group" && { color: theme.colors.foreground, fontWeight: "600" }]}>
+                        {key === "group" ? `${open ? "▾" : "▸"} ${group}` : key === "daemon" ? summary(members)
+                          : key === "requirement" ? (locked ? "Required · Locked" : `${members.filter(({ locked }) => locked).length} required · ${members.filter(({ locked }) => !locked).length} optional`) : ""}
+                      </Text>
+                    ))}
+                  </Pressable>,
+                  ...(open ? members.map((member) => row(member, "")) : []),
+                ];
+              })}
             </View>
           </ScrollView>
-          {mounts.required.some(({ mapping }) => mapping) &&
-            <Text style={text}>The controller resolves base destinations for each workspace or project.</Text>}
+          {items.some(({ group }) => group === "Internal") && (
+            <View style={styles.refresh}>
+              <Button theme={theme} label={showInternal ? "Hide internal mounts" : "Show internal mounts"}
+                onPress={() => setShowInternal(!showInternal)} />
+            </View>
+          )}
+          <Text style={text}>Paths are on the Paseo daemon and in the sandbox pod; &lt;workspace&gt; and &lt;repository&gt; are filled in for each workspace.</Text>
           {mounts.optional.length === 0 && <Text style={text}>No optional mounts are approved for this profile.</Text>}
           {mounts.editable && <Text style={text}>Mount edits apply to new pods. Assigned pods use their current mounts until recreation.
             {mounts.warm ? " The controller replaces unclaimed warm pods for this profile." : ""}</Text>}
@@ -149,11 +200,12 @@ const styles = StyleSheet.create({
   divider: { borderTopWidth: 1 },
   heading: { fontWeight: "600" },
   row: { flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 10, paddingVertical: 8 },
-  mount: { flex: 1, minWidth: 100 },
-  source: { flex: 1.5, minWidth: 145 },
-  destination: { flex: 1.5, minWidth: 160 },
-  access: { width: 82 },
-  container: { flex: 1, minWidth: 76 },
+  group: { width: 120 },
+  daemon: { flex: 1.6, minWidth: 180 },
+  sandbox: { flex: 1.6, minWidth: 180 },
+  pathCell: { flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 },
+  tag: { fontSize: 11, borderWidth: 1, borderRadius: 4, paddingHorizontal: 4 },
+  container: { width: 110 },
   requirement: { width: 120 },
   actions: { width: 136 },
 });
