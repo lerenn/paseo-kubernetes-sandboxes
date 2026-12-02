@@ -429,9 +429,9 @@ async function sshChecks(id, port, root, dockerPod) {
   const result = await exec(port, "ws", root, `set -u
     git ls-remote https://${sshServer.host}/repo.git >/dev/null 2>&1 && echo ssh-fetch-ok
     git ls-remote https://${sshServer.alias}/repo.git >/dev/null 2>&1 && echo unknown-host-accepted
-    (printf '' >> ~/.ssh/id_ed25519) 2>/dev/null && echo key-writable
-    test -r ~/.ssh/id_ed25519 && echo key-readable
-    ls ~/.ssh | tr '\n' ' '; echo`);
+    (printf '' >> /home/paseo/.ssh/id_ed25519) 2>/dev/null && echo key-writable
+    test -r /home/paseo/.ssh/id_ed25519 && echo key-readable
+    ls /home/paseo/.ssh | tr '\n' ' '; echo`);
   assert.equal(result.code, 0, result.stderr);
   assert.deepEqual(result.stdout.trim().split("\n"), ["ssh-fetch-ok", "key-readable", "id_ed25519 id_ed25519.pub known_hosts"],
     `${id}: Git reaches the SSH remote with the read-only key, and refuses an unknown host`);
