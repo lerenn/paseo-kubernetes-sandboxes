@@ -10,6 +10,8 @@
 //   --privileged BOOL  expected privilege level of the sandbox
 //   --cwd DIR          working directory in the sandbox
 //   --env NAME         forward this local environment variable (repeatable)
+//   --setup-state FILE wait for the workspace's daemon-side setup recorded in FILE before starting
+//   --setup-timeout S  give up waiting for it after S seconds
 //
 // Only Node built-ins are used. A terminal on stdin/stdout gets a real TTY in the sandbox, with window resizes.
 import { readFileSync } from "node:fs";
@@ -40,6 +42,8 @@ while (args.length) {
   else if (flag === "--privileged") options.privileged = value;
   else if (flag === "--cwd") options.cwd = value;
   else if (flag === "--env") options.env.push(value);
+  else if (flag === "--setup-state") options.setupState = value;
+  else if (flag === "--setup-timeout") options.setupTimeout = Number(value);
   else fail(`unknown option ${flag}`);
 }
 const command = args;
@@ -63,6 +67,27 @@ try {
   ca = options.caFile ? readFileSync(options.caFile) : undefined;
 } catch {
   fail("could not read the CA file");
+}
+
+// The workspace's setup (such as `asdev worktree adopt`) runs on the daemon and can take minutes, longer
+// than Paseo gives a launch hook. Wait for it here, outside that deadline, and say so.
+if (options.setupState) {
+  const started = Date.now();
+  const limit = (Number.isFinite(options.setupTimeout) && options.setupTimeout > 0 ? options.setupTimeout : 600) * 1000;
+  let said = 0;
+  for (;;) {
+    let record;
+    try { record = JSON.parse(readFileSync(options.setupState, "utf8")); } catch { record = undefined; }
+    if (record?.state === "done") break;
+    if (record?.state === "failed") fail(record.message || "workspace setup failed", 1);
+    const elapsed = Math.round((Date.now() - (Date.parse(record?.startedAt) || started)) / 1000);
+    if (Date.now() - started >= limit) fail(`workspace setup did not finish in ${Math.round(limit / 1000)} s`, 1);
+    if (Date.now() - said >= 15_000) {
+      said = Date.now();
+      process.stderr.write(`Kubernetes Sandbox: workspace setup in progress (${elapsed} s)… this starts when it finishes.\n`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
 }
 
 const tty = Boolean(process.stdin.isTTY && process.stdout.isTTY);
