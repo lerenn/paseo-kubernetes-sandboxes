@@ -480,3 +480,23 @@ test("replacements are reported to the daemon once, only when a new pod exists, 
   await pool.publish("daemon", "standard", standard, [reservation(3)], rev("b"));
   assert.equal(r.lines.length, count);
 });
+
+test("a launch whose SSH files differ from its warm pod's starts cold and says so", async () => {
+  const kube = fakeKube();
+  const r = recorder();
+  const pool = createWarmPool({ kube, owner, storage, selector: "instance", owns: () => true, report: r.report });
+  const profile = { ...standard,
+    sharedHome: { claimName: "data", mounts: [{ subPath: ".gitconfig", mountPath: "/home/paseo/.gitconfig", access: "ro" }] },
+    ssh: { path: ".ssh", hosts: ["github.com"], gitConfigMap: "standard-sandbox-git" } };
+  const one = reservation(1);
+  await pool.publish("daemon", "standard", profile, [one], rev("a"), ["id_ed25519", "known_hosts"]);
+  ready(kube, standbys(kube)[0]);
+  const summaries = [];
+  const paths = { root: one.root, gitDir: one.gitDir, git: one.git };
+  assert.equal(await pool.claim("daemon", "standard", "sbx-a", { ...paths, ssh: ["id_rsa", "known_hosts"] }, rev("a"),
+    (s) => summaries.push(s)), null);
+  assert.deepEqual(summaries, ["the warm pod was built with other SSH files"]);
+  assert.deepEqual(r.reasons("skipped"), ["checkout-mismatch: ssh-files"]);
+  // The same files claim it.
+  assert.ok(await pool.claim("daemon", "standard", "sbx-b", { ...paths, ssh: ["known_hosts", "id_ed25519"] }, rev("a")));
+});
