@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { deflateSync } from "node:zlib";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -29,24 +29,28 @@ test("a worktree at the verified commit, with its exact content, passes", async 
   const { dir, wt, commit } = fixture();
   try {
     const result = await verifyCheckout({ worktree: wt, commit });
-    assert.equal(result.objects, 5, "commit, two trees, two blobs");
+    assert.equal(result.objects, 3, "the commit and its two trees; blobs are hashed from the worktree");
+    assert.equal(result.files, 2);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("a tampered object, a changed or extra file, or another HEAD fails verification", async () => {
+test("a tampered tree, a planted commit-graph, a changed, extra or missing file, a mode change or another HEAD fails", async () => {
   const { dir, main, wt, commit, git } = fixture();
   try {
-    // A sandbox rewrites the loose blob of setup.sh under the same ID.
-    const blob = git(main, "rev-parse", `${commit}:setup.sh`);
-    const path = join(main, ".git", "objects", blob.slice(0, 2), blob.slice(2));
-    const original = execFileSync("cat", [path]);
+    // A sandbox rewrites the loose tree of src/ under the same ID, pointing a.txt at its own blob.
+    const subtree = git(main, "rev-parse", `${commit}:src`);
+    const path = join(main, ".git", "objects", subtree.slice(0, 2), subtree.slice(2));
+    const original = readFileSync(path);
     chmodSync(path, 0o644);
-    const evil = "#!/bin/sh\necho evil\n";
-    writeFileSync(path, deflateSync(Buffer.from(`blob ${evil.length}\0${evil}`)));
+    const entry = Buffer.concat([Buffer.from("100644 a.txt\0", "latin1"), Buffer.from(git(main, "hash-object", "-w", join(main, "setup.sh")), "hex")]);
+    writeFileSync(path, deflateSync(Buffer.concat([Buffer.from(`tree ${entry.length}\0`, "latin1"), entry])));
     await assert.rejects(verifyCheckout({ worktree: wt, commit }), /don't match their IDs/);
     writeFileSync(path, original);
+    // A commit-graph naming another root tree is ignored: the commit object itself is read and verified.
+    git(main, "commit-graph", "write", "--reachable");
+    assert.ok(existsSync(join(main, ".git", "objects", "info", "commit-graph")));
     await verifyCheckout({ worktree: wt, commit });
 
     writeFileSync(join(wt, "src", "a.txt"), "changed\n");
@@ -55,12 +59,18 @@ test("a tampered object, a changed or extra file, or another HEAD fails verifica
     writeFileSync(join(wt, ".envrc"), "evil\n");
     await assert.rejects(verifyCheckout({ worktree: wt, commit }), /differs from .*\.envrc/);
     rmSync(join(wt, ".envrc"));
+    rmSync(join(wt, "setup.sh"));
+    await assert.rejects(verifyCheckout({ worktree: wt, commit }), /differs from .*setup\.sh/);
+    git(wt, "checkout", "--", "setup.sh");
+    chmodSync(join(wt, "setup.sh"), 0o755);
+    await assert.rejects(verifyCheckout({ worktree: wt, commit }), /differs from .*setup\.sh/);
+    chmodSync(join(wt, "setup.sh"), 0o644);
+    await verifyCheckout({ worktree: wt, commit });
 
     writeFileSync(join(wt, "src", "a.txt"), "next\n");
     git(wt, "commit", "-qam", "next");
     await assert.rejects(verifyCheckout({ worktree: wt, commit }), /not at the verified base/);
     await assert.rejects(verifyCheckout({ worktree: wt, commit: "HEAD" }), /not a full commit ID/);
-    assert.ok(readdirSync(dir).length);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

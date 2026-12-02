@@ -1,96 +1,184 @@
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, readlink, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { runSafeGit } from "./safe-git.js";
 
 // Before daemon-side setup runs repository code in a new worktree, prove that the worktree holds exactly
-// the content of `commit`: sandboxes of the same repository can write its objects, so an object's ID
-// doesn't prove its content when Git reads it back (it doesn't re-hash on read). Every object of the
-// commit (the commit, its trees and blobs, not its history) is re-hashed here, and the checkout compared
-// with that tree. Replace refs are ignored by runSafeGit.
+// the content of `commit`. Sandboxes of the same repository can write its objects (and commit-graph), so
+// nothing Git reads from the object store is trusted: the commit and every tree under it are read once,
+// re-hashed here and parsed here, and the worktree's files are then hashed directly and compared with
+// those verified tree entries. Blobs are never read from the object store at all. Replace refs are
+// ignored by runSafeGit. Submodule checkouts (gitlinks) are other repositories and aren't covered.
 
-export type VerifyResult = { objects: number; bytes: number; ms: number };
+export type VerifyResult = { objects: number; files: number; bytes: number; ms: number };
+type Entry = { mode: string; oid: string };
 
-// Parses `git cat-file --batch` output incrementally and checks each object's ID against its content.
-function batchVerifier(algorithm: "sha1" | "sha256") {
+const fullId = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
+
+// Reads objects with `git cat-file --batch`, checking each one's ID against its content.
+async function readVerified(worktree: string, ids: string[], algorithm: "sha1" | "sha256", timeoutMs: number) {
+  const objects = new Map<string, { type: string; body: Buffer }>();
   let buffer: Buffer = Buffer.alloc(0);
-  let current: { oid: string; type: string; size: number; hash: ReturnType<typeof createHash>; left: number } | undefined;
-  let objects = 0;
-  let bytes = 0;
+  let current: { oid: string; type: string; size: number; parts: Buffer[]; left: number } | undefined;
   const failures: string[] = [];
-  function feed(chunk: Buffer) {
+  const feed = (chunk: Buffer) => {
     buffer = buffer.length ? Buffer.concat([buffer, chunk]) : chunk;
     for (;;) {
       if (!current) {
         const end = buffer.indexOf(0x0a);
         if (end < 0) return;
-        const header = buffer.subarray(0, end).toString("latin1");
+        const [oid, type, size] = buffer.subarray(0, end).toString("latin1").split(" ");
         buffer = buffer.subarray(end + 1);
-        const [oid, type, size] = header.split(" ");
-        if (type === "missing" || !oid || !type || size === undefined || !/^\d+$/.test(size)) {
-          failures.push(`${oid ?? header}: ${type === "missing" ? "missing" : "unreadable"}`);
+        if (!oid || !type || size === undefined || !/^\d+$/.test(size) || type === "missing") {
+          failures.push(`${oid ?? "?"}: ${type === "missing" ? "missing" : "unreadable"}`);
           continue;
         }
-        const hash = createHash(algorithm).update(`${type} ${size}\0`, "latin1");
-        current = { oid, type, size: Number(size), hash, left: Number(size) };
+        current = { oid, type, size: Number(size), parts: [], left: Number(size) };
       }
-      // Content, then a newline.
       if (current.left > 0) {
         const take = Math.min(current.left, buffer.length);
-        current.hash.update(buffer.subarray(0, take));
+        current.parts.push(buffer.subarray(0, take));
         buffer = buffer.subarray(take);
         current.left -= take;
         if (current.left > 0) return;
       }
       if (buffer.length < 1) return;
       buffer = buffer.subarray(1);
-      if (current.hash.digest("hex") !== current.oid) failures.push(`${current.oid}: content doesn't match its ID`);
-      objects++;
-      bytes += current.size;
+      const body = Buffer.concat(current.parts);
+      const hash = createHash(algorithm).update(`${current.type} ${current.size}\0`, "latin1").update(body).digest("hex");
+      if (hash !== current.oid) failures.push(`${current.oid}: content doesn't match its ID`);
+      else objects.set(current.oid, { type: current.type, body });
       current = undefined;
     }
-  }
-  return { feed, done: () => ({ objects, bytes, failures, incomplete: current !== undefined || buffer.length > 0 }) };
-}
-
-export async function verifyCheckout({ worktree, commit, timeoutMs = 10 * 60_000 }:
-  { worktree: string; commit: string; timeoutMs?: number }): Promise<VerifyResult> {
-  const started = Date.now();
-  const git = (args: string[], options: Parameters<typeof runSafeGit>[2] = {}) => runSafeGit(worktree, args, { timeoutMs, ...options });
-  if (!/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(commit)) throw new Error(`${commit} is not a full commit ID.`);
-  const format = await git(["rev-parse", "--show-object-format"]);
-  if (format !== "sha1" && format !== "sha256") throw new Error(`Unsupported object format ${format}.`);
-  // The commit and every tree and blob it holds. Gitlinks (submodule commits) live in other repositories.
-  const list = await git(["rev-list", "--objects", "--no-walk", commit], { maxBuffer: 1024 * 1024 * 1024 });
-  const ids = list.split("\n").filter(Boolean).map((line) => line.slice(0, line.indexOf(" ") < 0 ? undefined : line.indexOf(" ")));
-  const verifier = batchVerifier(format);
-  await git(["cat-file", "--batch"], { input: ids.join("\n") + "\n", onData: (chunk) => verifier.feed(chunk) });
-  const { objects, bytes, failures, incomplete } = verifier.done();
-  if (failures.length || incomplete || objects !== ids.length) {
-    throw new Error(`The objects of ${commit} don't match their IDs (${failures.slice(0, 3).join("; ") || "incomplete read"}). ` +
+  };
+  await runSafeGit(worktree, ["cat-file", "--batch"], { timeoutMs, input: ids.join("\n") + "\n", onData: feed });
+  if (failures.length || current || ids.some((id) => !objects.has(id))) {
+    throw new Error(`Objects of the workspace's base don't match their IDs (${failures.slice(0, 3).join("; ") || "incomplete read"}). ` +
       "A sandbox may have tampered with the repository's objects; setup did not run.");
   }
-  // The checkout: HEAD is the commit, and the files are its tree, compared through a scratch index
-  // (the worktree's own index could say anything). No other files.
+  return objects;
+}
+
+// A tree object's entries: "<mode> <name>\0<raw id>".
+function parseTree(body: Buffer, idBytes: number) {
+  const entries: { mode: string; name: string; oid: string }[] = [];
+  let at = 0;
+  while (at < body.length) {
+    const space = body.indexOf(0x20, at);
+    const nul = body.indexOf(0, space + 1);
+    if (space < 0 || nul < 0 || nul + 1 + idBytes > body.length) throw new Error("A tree of the workspace's base is malformed; setup did not run.");
+    const mode = body.subarray(at, space).toString("latin1");
+    const name = body.subarray(space + 1, nul).toString("utf8");
+    if (!name || name === "." || name === ".." || name.includes("/") || name === ".git") {
+      throw new Error(`The workspace's base names a path Git refuses (${JSON.stringify(name)}); setup did not run.`);
+    }
+    entries.push({ mode, name, oid: body.subarray(nul + 1, nul + 1 + idBytes).toString("hex") });
+    at = nul + 1 + idBytes;
+  }
+  return entries;
+}
+
+export async function verifyCheckout({ worktree, commit, commonDir, timeoutMs = 10 * 60_000 }:
+  { worktree: string; commit: string; commonDir?: string; timeoutMs?: number }): Promise<VerifyResult> {
+  const started = Date.now();
+  if (!fullId.test(commit)) throw new Error(`${commit} is not a full commit ID.`);
+  const git = (args: string[], options: Parameters<typeof runSafeGit>[2] = {}) =>
+    runSafeGit(worktree, args, { timeoutMs, ...(commonDir && { commonDir }), ...options });
+  const format = await git(["rev-parse", "--show-object-format"]);
+  if (format !== "sha1" && format !== "sha256") throw new Error(`Unsupported object format ${format}.`);
   const head = await git(["rev-parse", "--verify", "HEAD^{commit}"]);
   if (head !== commit) throw new Error(`The worktree is at ${head}, not at the verified base ${commit}; setup did not run.`);
-  const scratch = await mkdtemp(join(tmpdir(), "paseo-verify-"));
-  try {
-    const env = { GIT_INDEX_FILE: join(scratch, "index") };
-    await git(["read-tree", commit], { env });
-    await git(["update-index", "-q", "--really-refresh"], { env }).catch(() => undefined);
-    // Submodule checkouts are other repositories (setup creates them); untracked files include ignored ones.
-    const changed = await git(["diff-files", "--name-only", "--ignore-submodules=all"], { env, maxBuffer: 1024 * 1024 });
-    const extra = await git(["ls-files", "--others"], { env, maxBuffer: 1024 * 1024 });
-    if (changed || extra) {
-      const files = [...changed.split("\n"), ...extra.split("\n")].filter(Boolean);
-      throw new Error(`The worktree differs from ${commit} (${files.slice(0, 5).join(", ")}${files.length > 5 ? ", …" : ""}); setup did not run.`);
+  const idBytes = format === "sha1" ? 20 : 32;
+  // The commit, then its trees level by level, each read and verified here.
+  const [commitObject] = (await readVerified(worktree, [commit], format, timeoutMs)).values();
+  const tree = commitObject?.type === "commit" ? /^tree ([0-9a-f]+)$/m.exec(commitObject.body.toString("latin1"))?.[1] : undefined;
+  if (!tree) throw new Error(`${commit} isn't a commit with a tree; setup did not run.`);
+  const expected = new Map<string, Entry>();
+  let objects = 1;
+  let level: { path: string; oid: string }[] = [{ path: "", oid: tree }];
+  while (level.length) {
+    const read = await readVerified(worktree, [...new Set(level.map(({ oid }) => oid))], format, timeoutMs);
+    objects += read.size;
+    const next: { path: string; oid: string }[] = [];
+    for (const { path, oid } of level) {
+      const object = read.get(oid)!;
+      if (object.type !== "tree") throw new Error(`${path || "/"} in ${commit} isn't a tree; setup did not run.`);
+      for (const entry of parseTree(object.body, idBytes)) {
+        const child = path ? `${path}/${entry.name}` : entry.name;
+        if (entry.mode === "40000") next.push({ path: child, oid: entry.oid });
+        else if (["100644", "100755", "120000", "160000"].includes(entry.mode)) expected.set(child, { mode: entry.mode, oid: entry.oid });
+        else throw new Error(`${child} in ${commit} has an unknown mode ${entry.mode}; setup did not run.`);
+      }
     }
-  } finally {
-    await rm(scratch, { recursive: true, force: true });
+    level = next;
   }
-  return { objects, bytes, ms: Date.now() - started };
+  // The worktree, read directly: every file and link must be an entry with the same content and mode.
+  const hashBlob = (body: Buffer) => createHash(format).update(`blob ${body.length}\0`, "latin1").update(body).digest("hex");
+  const differs: string[] = [];
+  const filtered: string[] = [];
+  const seen = new Set<string>();
+  let bytes = 0;
+  // Many files at once: the worktree is usually large and the disk fast.
+  const pending: Promise<void>[] = [];
+  const files: { path: string; name: string; entry: Entry }[] = [];
+  let active = 0;
+  const queue: (() => Promise<void>)[] = [];
+  const schedule = (task: () => Promise<void>) => new Promise<void>((resolve, reject) => {
+    const run = () => { active++; task().then(resolve, reject).finally(() => { active--; queue.shift()?.(); }); };
+    if (active < 64) run(); else queue.push(async () => run());
+  });
+  const check = async (full: string, path: string, name: string, entry: Entry) => {
+    const stats = await lstat(full);
+    if (stats.isSymbolicLink()) {
+      if (entry.mode !== "120000" || hashBlob(Buffer.from(await readlink(full), "utf8")) !== entry.oid) differs.push(path);
+      return;
+    }
+    if (!stats.isFile() || entry.mode === "120000" || (entry.mode === "100755") !== ((stats.mode & 0o100) !== 0)) {
+      differs.push(path);
+      return;
+    }
+    bytes += stats.size;
+    files.push({ path, name, entry });
+  };
+  const walk = async (dir: string, prefix: string): Promise<void> => {
+    for (const dirent of await readdir(dir, { withFileTypes: true })) {
+      const name = dirent.name;
+      const path = prefix ? `${prefix}/${name}` : name;
+      if (!prefix && name === ".git") continue;
+      const full = join(dir, name);
+      const entry = expected.get(path);
+      if (entry?.mode === "160000") { seen.add(path); continue; }
+      if (dirent.isDirectory()) { await walk(full, path); continue; }
+      if (!entry) { differs.push(path); continue; }
+      seen.add(path);
+      pending.push(schedule(() => check(full, path, name, entry)));
+    }
+  };
+  await walk(worktree, "");
+  await Promise.all(pending);
+  // Raw content hashes by Git's own hasher, without filters (they read only these worktree files).
+  if (files.length) {
+    const raw = (await git(["hash-object", "--no-filters", "--stdin-paths"],
+      { input: files.map(({ path }) => path).join("\n") + "\n", maxBuffer: (files.length + 1) * 70 })).split("\n");
+    files.forEach(({ path, name, entry }, index) => {
+      if (raw[index] === entry.oid) return;
+      // Content a trusted clean filter or end-of-line conversion maps to the blob (Git LFS, git-crypt).
+      // Attribute files themselves must match exactly, so a planted one can't change the others' check.
+      if (name === ".gitattributes") differs.push(path);
+      else filtered.push(path);
+    });
+  }
+  if (filtered.length && !differs.length) {
+    const hashes = (await git(["hash-object", "--stdin-paths"], { input: filtered.join("\n") + "\n", maxBuffer: 64 * 1024 * 1024 }))
+      .split("\n");
+    filtered.forEach((path, index) => { if (hashes[index] !== expected.get(path)!.oid) differs.push(path); });
+  }
+  for (const path of expected.keys()) if (!seen.has(path)) differs.push(path);
+  if (differs.length) {
+    throw new Error(`The worktree differs from ${commit} (${differs.slice(0, 5).join(", ")}${differs.length > 5 ? ", …" : ""}); setup did not run.`);
+  }
+  return { objects, files: seen.size, bytes, ms: Date.now() - started };
 }
 
 // The worktree's base must be a commit its origin publishes: refs and objects in the shared repository
@@ -135,7 +223,8 @@ export async function verifyBaseOnOrigin({ sourceCheckout, commit, branches, hom
   const previous = mirrorLocks.get(mirror) ?? Promise.resolve();
   const run = previous.catch(() => undefined).then(async () => {
     await mkdir(mirror, { recursive: true, mode: 0o700 });
-    if (!await runSafeGit(mirror, ["rev-parse", "--git-dir"], { timeoutMs: 10_000 }).then(() => true, () => false) ||
+    // Its own repository, not one enclosing it (a home directory under version control).
+    if (await runSafeGit(mirror, ["rev-parse", "--absolute-git-dir"], { timeoutMs: 10_000 }).catch(() => "") !== join(mirror, ".git") ||
         await runSafeGit(mirror, ["config", "--get", "remote.origin.url"], { timeoutMs: 10_000 }).catch(() => "") !== origin) {
       await rm(mirror, { recursive: true, force: true });
       await mkdir(mirror, { recursive: true, mode: 0o700 });

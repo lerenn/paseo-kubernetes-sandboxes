@@ -18,6 +18,7 @@ import { checkRoutingChange } from "./server/routing.js";
 import { withDaemonPaths } from "./server/mount-view.js";
 import { createSetupGate, setupFor, shortWaitSeconds, type SetupJob } from "./server/worktree-setup.js";
 import { resolveRepo } from "./server/repo.js";
+import { prepareGitProtection } from "./server/git.js";
 import { verifyBaseOnOrigin, verifyCheckout } from "./server/verify-checkout.js";
 import { runSafeGit } from "./server/safe-git.js";
 
@@ -59,7 +60,10 @@ export default function contribute(server: PluginServerContext) {
     const before = async () => {
       const commit = await runSafeGit(repo.root, ["rev-parse", "--verify", "HEAD^{commit}"], { timeoutMs: 10_000 });
       const branch = await verifyBaseOnOrigin({ sourceCheckout, commit, ...(entry?.baseBranches && { branches: entry.baseBranches }) });
-      const { objects, ms } = await verifyCheckout({ worktree: repo.root, commit });
+      // A sandbox started before refs/replace was read-only could still plant replace refs; refuse them here too.
+      await prepareGitProtection({ root: repo.root, commonDir: repo.gitDir ?? join(repo.root, ".git"), layout: repo.git.layout,
+        ...(repo.git.layout === "linked" && { admin: repo.git.admin }) });
+      const { objects, ms } = await verifyCheckout({ worktree: repo.root, commit, ...(repo.gitDir && { commonDir: repo.gitDir }) });
       // Which guarantee applied: in a protected branch's history (level 2), or only served by origin (level 1, "*").
       const level = typeof branch === "string" ? `level 2, in the history of origin's ${branch}` : "level 1, fetchable from origin (baseBranches \"*\")";
       console.log(`Kubernetes Sandbox: workspace ${workspaceId} setup base ${commit} verified (${level}); ` +

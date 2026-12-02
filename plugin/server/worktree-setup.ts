@@ -128,7 +128,10 @@ export function runWorktreeSetup(
       const [executable, ...args] = entry.command;
       const child = spawn(executable!, args, {
         cwd: worktree, detached: true, stdio: ["ignore", "ignore", "pipe"],
-        env: { ...process.env, PASEO_SOURCE_CHECKOUT_PATH: sourceCheckout, PASEO_WORKTREE_PATH: worktree },
+        // Its Git ignores replace refs sandboxes could have written, and never fetches
+        // objects lazily from a promisor remote a repository names.
+        env: { ...process.env, PASEO_SOURCE_CHECKOUT_PATH: sourceCheckout, PASEO_WORKTREE_PATH: worktree,
+          GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1" },
       });
       let stderr = "";
       child.stderr.on("data", (chunk) => { stderr = (stderr + chunk).slice(-64 * 1024); });

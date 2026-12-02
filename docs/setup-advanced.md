@@ -122,11 +122,13 @@ How it runs:
 
 **What setup verifies first.** Sandboxes of the same repository can write its `objects` and `refs`: they could move the branch a new workspace is created from, or store other content under an existing object ID (Git doesn't re-hash objects it reads). So before the command runs, the plugin:
 1. checks that the worktree's commit is in the history of origin's base branches: origin's default branch, or the entry's **Base branches**. It keeps a commit-only copy of those branches (no files) in `~/.paseo-sandbox/verified/` on the daemon, fetched only from origin with the daemon's credentials, which sandboxes never see. Protect those branches: anyone who can push to them, including a sandbox with a push-capable SSH key, chooses what setup runs. `*` accepts any commit origin serves, which a sandbox holding a push-capable key can add;
-2. re-hashes every object of that commit (the commit, its trees and files, not its history), and compares the worktree's files with it, refusing changed or extra files. This takes about 3 s for 100,000 objects.
+2. reads the commit and every tree under it once, re-hashing each and parsing them itself (nothing else Git reads from the shared objects, such as a commit-graph, is trusted), then hashes every file and link in the worktree and compares them with those entries, refusing changed, missing or extra files and changed modes. Files that a trusted clean filter (Git LFS, git-crypt) maps to their blob are accepted; `.gitattributes` files must match exactly. This takes about 3 s for 100,000 files.
 
 For example, workspaces based on pull-request branches that aren't on the default branch yet need `"baseBranches": ["*"]` in their entry. Setup then accepts any commit origin serves by ID, never one only the shared repository has, and still checks the files. The daemon log names the guarantee each setup ran with: level 2 for a base branch's history, level 1 for `*`.
 
-A failure leaves setup failed, with Retry, and names what didn't match. Origin must be reachable over https or SSH. Submodules that the command itself fetches come from wherever the command fetches them; the plugin doesn't check them.
+A failure leaves setup failed, with Retry, and names what didn't match. Origin must be reachable over https or SSH.
+
+Not covered: submodule content. The check stops at gitlinks, and the setup command checks submodules out itself, from `.git/modules/<path>`, whose objects and refs sandboxes can write (a fetch doesn't replace objects it already has). So setup may run submodule content a sandbox tampered with. For repositories whose submodules hold code the command runs, prefer a command that fetches submodule commits fresh from their origin into a new location, or treat setup as trusting those sandboxes.
 
 The command must be idempotent: a retry runs it again on a worktree it may have partly set up. For example, `asdev worktree adopt` must do nothing when the worktree is already adopted.
 

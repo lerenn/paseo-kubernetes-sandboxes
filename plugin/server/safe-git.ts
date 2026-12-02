@@ -109,6 +109,8 @@ const fixed = [
   "-c", "protocol.git.allow=never", "-c", "protocol.ext.allow=never", "-c", "protocol.fd.allow=never",
   "-c", "fetch.recurseSubmodules=false", "-c", "submodule.recurse=false", "-c", "safe.bareRepository=explicit",
   "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-c", "http.sslVerify=true",
+  // Sandboxes can write objects/info/commit-graph, which Git trusts for a commit's tree and parents.
+  "-c", "core.commitGraph=false",
   "-c", "fetch.bundleURI=", "-c", "transfer.bundleURI=false",
 ];
 
