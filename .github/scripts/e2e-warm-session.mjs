@@ -615,13 +615,89 @@ async function steps(id, port, stops) {
     replacement.metadata.uid, "a controller restart keeps the workspace pod");
 
   await call(port, "DELETE", "/v1/sandboxes/ws");
+  await submoduleChecks(id, port, privileged);
   console.log(`${id}: warm claim kept UID ${warm.metadata.uid}; Claude ${claudeSession} and Codex ${codexSession} resumed in ${replacement.metadata.uid}; pool replenished with ${replenished.metadata.uid}.`);
+}
+
+// A superproject whose submodules (one nested) are shared repositories in its .git/modules, and a
+// workspace worktree whose submodules are linked worktrees of them, as a daemon-side worktree setup
+// such as `asdev worktree adopt` creates before the first sandbox. Built once, used by both backends.
+const superRoot = "/home/paseo/src/super";
+const superGitDir = `${superRoot}/.git`;
+const submoduleCount = Number(process.env.E2E_SUBMODULES ?? 50);
+function submoduleFixture() {
+  git(`set -e
+    mkdir -p /home/paseo/src/subs && cd /home/paseo/src/subs
+    git init -q -b main nest && git -C nest commit -q --allow-empty -m nest
+    for i in $(seq 0 ${submoduleCount - 2}); do
+      git init -q -b main s$i && git -C s$i commit -q --allow-empty -m s$i
+    done
+    git -C s0 -c protocol.file.allow=always submodule add -q /home/paseo/src/subs/nest nest && git -C s0 commit -q -m nested
+    git init -q -b main ${superRoot} && cd ${superRoot}
+    for i in $(seq 0 ${submoduleCount - 2}); do git -c protocol.file.allow=always submodule add -q /home/paseo/src/subs/s$i s$i; done
+    git commit -q -m super
+    git -c protocol.file.allow=always submodule update -q --init --recursive
+    mkdir -p .git/hooks .git/info .git/worktrees .git/paseo-sandbox-reserved`);
+}
+// The worktree setup a daemon runs before a workspace's first sandbox: each submodule path becomes a
+// worktree of its shared repository. Returns the submodule list a launch reports.
+function adoptedWorktree(name) {
+  const root = `${worktrees}/abcd1234/${name}`;
+  git(`set -e; cd ${superRoot}
+    git worktree add -q --detach ${root}
+    for i in $(seq 0 ${submoduleCount - 2}); do
+      git --git-dir .git/modules/s$i worktree add -q --detach ${root}/s$i $(git -C ${root} rev-parse HEAD:s$i)
+    done
+    git --git-dir .git/modules/s0/modules/nest worktree add -q --detach ${root}/s0/nest $(git -C ${root}/s0 rev-parse HEAD:nest)`);
+  return [...Array.from({ length: submoduleCount - 1 }, (_, i) => ({ module: `s${i}`, admin: `s${i}` })),
+    { module: "s0/modules/nest", admin: "nest" }];
+}
+
+// Agents work inside submodules: status, commit, fetch and branch in a nested submodule, while the
+// submodule repositories' config, hooks and info stay read-only and in-pod `git worktree add` is refused.
+// Also times the pod start with the submodules' mounts against one without.
+async function submoduleChecks(id, port, privileged) {
+  const launchAs = (workspace, root, submodules) => call(port, "PUT", `/v1/sandboxes/${workspace}`, {
+    profile: id, privileged, root, gitDir: superGitDir,
+    git: { layout: "linked", admin: root.split("/").at(-1), ...(submodules && { submodules }) },
+  });
+  const timed = async (workspace, root, submodules) => {
+    const started = Date.now();
+    await eventually(`${id} ${workspace} ready`, async () => (await launchAs(workspace, root, submodules)).sandbox?.ready);
+    return Date.now() - started;
+  };
+  const plainRoot = `${worktrees}/abcd1234/plain-${id}`;
+  git(`cd ${superRoot} && git worktree add -q --detach ${plainRoot}`);
+  const root = `${worktrees}/abcd1234/sub-${id}`;
+  const submodules = adoptedWorktree(`sub-${id}`);
+  const plainMs = await timed("plain", plainRoot);
+  const subMs = await timed("sub", root, submodules);
+  const nest = `${root}/s0/nest`;
+  const result = await exec(port, "sub", nest, `set -u
+    git status --porcelain >/dev/null && echo status-ok
+    echo x > file && git add file && git -c user.email=s@e.invalid -c user.name=s commit -qm sandbox && echo committed
+    git fetch -q ${superRoot}/s0/nest HEAD && echo fetched
+    git branch "sandbox-$(date +%s%N)" && echo branched
+    for path in ${superGitDir}/modules/s0/config ${superGitDir}/modules/s0/hooks/post-checkout ${superGitDir}/modules/s0/info/attributes \
+        ${superGitDir}/modules/s0/modules/nest/config ${superGitDir}/modules/s0/modules/nest/hooks/pre-commit \
+        ${superGitDir}/modules/s0/modules/nest/worktrees/nest/commondir ${superGitDir}/modules/s0/modules/nest/worktrees/nest/gitdir; do
+      if (printf '' >> "$path") 2>/dev/null || touch "$path" 2>/dev/null; then echo "writable $path"; fi
+    done
+    git worktree add -q --detach /tmp/extra 2>/dev/null && echo worktree-add-allowed
+    true`);
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(result.stdout.trim().split("\n"), ["status-ok", "committed", "fetched", "branched"],
+    `${id}: agents work in a nested submodule, whose repository config and hooks stay read-only`);
+  await call(port, "DELETE", "/v1/sandboxes/sub");
+  await call(port, "DELETE", "/v1/sandboxes/plain");
+  console.log(`${id}: submodules work in the sandbox; ${submodules.length} submodules started in ${subMs} ms, none in ${plainMs} ms`);
 }
 
 let relay;
 try {
   relay = mcpUpstream();
   await gitFixture();
+  submoduleFixture();
   sshFixture();
   await install("standard", 18443);
   await install("docker", 18444);
