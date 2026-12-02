@@ -17,7 +17,11 @@ import { dirname, join } from "node:path";
 // saw it. This is defence in depth: the configuration can change between the read and the run, so
 // the sandbox's read-only view of .git (config, hooks, refs) remains the primary protection.
 
-type Options = { timeoutMs?: number; maxBuffer?: number; env?: NodeJS.ProcessEnv };
+type Options = { timeoutMs?: number; maxBuffer?: number; env?: NodeJS.ProcessEnv;
+  // Written to Git's stdin, which is otherwise closed.
+  input?: string;
+  // Receives stdout as it comes instead of buffering it (the result is then empty).
+  onData?: (chunk: Buffer) => void };
 type Entry = { scope: string; key: string; lower: string; value: string };
 
 // Keys a repository may set that make Git (or git-lfs) execute something.
@@ -42,17 +46,24 @@ const httpPins: Record<string, string> = {
   sslverify: "true", proxy: "", sslcert: "", sslkey: "", cookiefile: "", extraheader: "", curloptresolve: "",
 };
 
-function run(cwd: string, args: string[], { timeoutMs = 60_000, maxBuffer = 16 * 1024 * 1024, env }: Options = {}) {
+function run(cwd: string, args: string[], { timeoutMs = 60_000, maxBuffer = 16 * 1024 * 1024, env, input, onData }: Options = {}) {
   return new Promise<string>((resolve, reject) => {
     // Its own session, so no prompt can reach the daemon's terminal; a timeout ends the group.
     const child = spawn("git", ["-C", cwd, ...args], {
       detached: true,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
       env: { ...baseEnv(), ...env },
     });
+    if (input !== undefined) {
+      child.stdin!.on("error", () => { /* Git exited early; its status says why */ });
+      child.stdin!.end(input);
+    }
     let stdout = "";
     let stderr = "";
-    child.stdout.on("data", (chunk) => { if (stdout.length < maxBuffer) stdout += chunk; });
+    child.stdout.on("data", (chunk: Buffer) => {
+      if (onData) onData(chunk);
+      else if (stdout.length < maxBuffer) stdout += chunk;
+    });
     child.stderr.on("data", (chunk) => { if (stderr.length < 64 * 1024) stderr += chunk; });
     let timedOut = false;
     const timer = setTimeout(() => {
