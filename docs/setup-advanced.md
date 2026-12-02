@@ -669,6 +669,22 @@ It also removes leftover Git metadata of prepared checkouts whose directory is g
 
 **Upgrading from trusted shared-project standbys.** `trustedSharedProjects` and the image-warmer Deployment were removed. Rendering a profile that still sets `trustedSharedProjects` fails with a migration message. Delete the setting and keep `warmPoolCount`. Unassigned standbys from the old pool have no reservation, and the controller deletes them on its first reconcile. Assigned pods keep running until their workspace stops. The daemon variables `PASEO_SANDBOX_PROJECT_CLI` and `PASEO_SANDBOX_PROJECT_DAEMON` are no longer read. Image pre-pulling was dropped, so a miss (a target outside the recent list, or a profile mismatch) is a normal cold start, including any image pull on a new node.
 
+Paseo 0.18 has no API for adopting a reserved worktree. Parking the metadata is how the plugin works within that limit. [The proposed native API](paseo-worktree-reservations.md) would replace parking.
+
+Warm pods are replaced whenever a provider file in the daemon home changes, and each launch sends the plugin's current provider revision. The controller claims only a warm pod built for that revision and otherwise starts the workspace cold. To track additional daemon-side files, set `PASEO_SANDBOX_PROVIDER_FILES` on the daemon to a JSON array of their canonical paths.
+
+Grant Git credential access per profile with explicit read-only
+`sandbox.sharedHome.mounts` entries for only the helper
+configuration and credential files required by that profile. The installation
+supplies the files and configures its Git transport. Set
+`PASEO_SANDBOX_GIT_CREDENTIAL_FILES` on the daemon to a JSON object keyed by
+Gateway connection ID and profile ID, for example
+`{"standard":{"standard":["/home/paseo/.config/git-credentials/sandbox"]}}`.
+Use the canonical daemon paths of the mounted files. The publisher includes
+their file metadata in that profile's pool revision, causing the controller
+to replace unclaimed warm pods when the files change. The plugin does not
+read credential contents.
+
 ### Why did my workspace start cold?
 <a name="cold-start-reasons"></a>
 
@@ -686,9 +702,9 @@ Each warm pod the launch skipped is a `"warm pod skipped"` line with its reason.
 | `inventory-expired` | The daemon stopped refreshing its pool for over 30 seconds (daemon down, Gateway unreachable). | Check the daemon and the Gateway connection. |
 | `inventory-invalid` | The daemon published a pool the controller rejected; the detail has the validation error. | Fix what the error names, often `warmPoolCount` or volume paths. |
 | `no-inventory-after-restart` | The controller restarted and the daemon has not published since (pods are kept for 30 seconds). | Nothing if the daemon is running. |
-| `pod-not-live` | The pod failed or was evicted; the detail has its phase and reason. | Check node pressure and the pod's events. |
+| `pod-not-live` | The pod failed or was evicted (the detail has its phase and reason), or it is being deleted (`deleting`). | Check node pressure and the pod's events. |
 | `checkout-mismatch` | The pod was built for another checkout. The detail names the field: `worktree`, `repository`, `git-layout` or `git-admin`. | Nothing; a launch outside the recent targets is a normal cold start. |
-| `revision-mismatch` | The pod was built from older settings. The detail names what changed: `profile`, `credentials/provider files`, `optional mounts` or `pod shape`. | Nothing; the pod is replaced on the next publish. |
+| `revision-mismatch` | The pod was built from older settings. The detail names what changed: `profile`, `credentials/provider files`, `optional mounts` or `pod shape`, or says `built by an older controller` for pods built before controllers recorded the components. | Nothing; the pod is replaced on the next publish. |
 | `idle-timeout` | A workspace pod ran nothing for the profile's idle time. | Raise the profile's idle time if needed. |
 | `stranded-claim` | A warm pod's claim landed after the workspace's own cold pod started. | Nothing. |
 | `deleted-by-request` | Paseo stopped the sandbox. | Nothing. |
@@ -700,23 +716,7 @@ kubectl -n <namespace> logs deploy/<controller> | grep -E '"warm pod (discarded|
 kubectl -n <namespace> get events --field-selector reason=ColdStart
 kubectl -n <namespace> get events --field-selector reason=WarmPodDiscarded
 # The daemon's side
-grep 'Kubernetes Sandbox' ~/.paseo/daemon.log | grep -E 'started cold|replaced the warm pod|publish'
+grep 'Kubernetes Sandbox' "${PASEO_HOME:-$HOME/.paseo}/daemon.log" | grep -E 'started cold|replaced the warm pod|publish'
 ```
 
 Records carry the pod name, profile, principal, reservation id and reason only. The revision components are short digests stored as pod annotations (`paseo.dev/rev-profile`, `paseo.dev/rev-credentials`, `paseo.dev/rev-mounts` and `paseo.dev/rev-shape`), never the settings or credentials themselves.
-
-Paseo 0.18 has no API for adopting a reserved worktree. Parking the metadata is how the plugin works within that limit. [The proposed native API](paseo-worktree-reservations.md) would replace parking.
-
-Warm pods are replaced whenever a provider file in the daemon home changes, and each launch sends the plugin's current provider revision. The controller claims only a warm pod built for that revision and otherwise starts the workspace cold. To track additional daemon-side files, set `PASEO_SANDBOX_PROVIDER_FILES` on the daemon to a JSON array of their canonical paths.
-
-Grant Git credential access per profile with explicit read-only
-`sandbox.sharedHome.mounts` entries for only the helper
-configuration and credential files required by that profile. The installation
-supplies the files and configures its Git transport. Set
-`PASEO_SANDBOX_GIT_CREDENTIAL_FILES` on the daemon to a JSON object keyed by
-Gateway connection ID and profile ID, for example
-`{"standard":{"standard":["/home/paseo/.config/git-credentials/sandbox"]}}`.
-Use the canonical daemon paths of the mounted files. The publisher includes
-their file metadata in that profile's pool revision, causing the controller
-to replace unclaimed warm pods when the files change. The plugin does not
-read credential contents.

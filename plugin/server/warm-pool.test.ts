@@ -310,7 +310,7 @@ test("the daemon log says when the controller replaced a warm pod and when publi
     await planner.reconcileNow();
     await planner.reconcileNow();
     assert.deepEqual(logs.slice(1), [
-      "Kubernetes Sandbox: could not publish the warm pool for standard (lab); its warm pods are dropped until it succeeds: " +
+      "Kubernetes Sandbox: could not publish the warm pool for standard (lab); launches may start cold until it succeeds: " +
         "More unclaimed reservations than the profile's warmPoolCount.",
       "Kubernetes Sandbox: warm pool for standard (lab) published again.",
     ]);

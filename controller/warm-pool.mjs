@@ -37,7 +37,11 @@ export async function claimOrCold(pool, principal, profileName, workspace, paths
   } catch (error) {
     log("Warm claim failed; starting a cold sandbox.", error.message);
     const pod = await pool.assigned(principal, workspace);
-    if (!pod) onCold(`the warm claim failed (${error.message})`);
+    if (!pod) {
+      const summary = `the warm claim failed (${String(error.message).slice(0, 200)})`;
+      pool.reportCold?.(principal, profileName, workspace, summary);
+      onCold(summary);
+    }
     return pod;
   }
 }
@@ -174,11 +178,16 @@ export function createWarmPool({ kube, owner, selector, owns, storage, effective
     return null;
   }
 
+  // Returns whether this call deleted the pod; one already gone (404) or changed (409) is not reported.
   async function removeStandby(pod, reason, detail) {
     try {
-      await kube.deletePod(pod, true);
+      if (await kube.deletePod(pod, true) === null) return false;
       report.pod(pod, reason, detail);
-    } catch (error) { if (!conflict(error)) throw error; }
+      return true;
+    } catch (error) {
+      if (!conflict(error)) throw error;
+      return false;
+    }
   }
 
   function components(current, principal, profileName, credentialRevision) {
@@ -192,7 +201,8 @@ export function createWarmPool({ kube, owner, selector, owns, storage, effective
   // Why a pod doesn't fit a launch or reservation, or undefined when it does.
   function mismatch(pod, current, reservation, revision, wanted, sshFiles) {
     if (!live(pod)) {
-      return { reason: "pod-not-live", detail: [pod.status?.phase, pod.status?.reason].filter(Boolean).join("/") || "deleting" };
+      return { reason: "pod-not-live",
+        detail: pod.metadata.deletionTimestamp ? "deleting" : [pod.status?.phase, pod.status?.reason].filter(Boolean).join("/") };
     }
     const fields = checkoutMismatch(pod, reservation, sshFiles);
     if (fields.length) return { reason: "checkout-mismatch", detail: fields.join(", ") };
@@ -254,8 +264,8 @@ export function createWarmPool({ kube, owner, selector, owns, storage, effective
         states.set(id, podReady(pod) ? "ready" : "starting");
         pending.delete(id);
       } else {
-        await removeStandby(pod, problem.reason, problem.detail);
-        if (reservation) current.replaced.set(id, problem);
+        // A reservation whose pod was discarded is reported as replaced once its new pod exists.
+        if (await removeStandby(pod, problem.reason, problem.detail) && reservation) current.discarded.set(id, problem);
       }
     }
     current.states = states;
@@ -271,12 +281,17 @@ export function createWarmPool({ kube, owner, selector, owns, storage, effective
       for (const [key, annotation] of Object.entries(component)) pod.metadata.annotations[annotation] = wanted[key];
       await createWithSlot(kube, storage, pod);
       states.set(reservation.id, "starting");
+      if (current.discarded.has(reservation.id)) {
+        current.replaced.set(reservation.id, current.discarded.get(reservation.id));
+        current.discarded.delete(reservation.id);
+      }
     }
   }
 
   return {
     assigned,
     withProfile: locked,
+    reportCold: (principal, profileName, workspace, summary) => report.cold(principal, profileName, workspace, summary),
     async publish(principal, profileName, profile, input, credentialRevision, ssh) {
       return locked(principal, profileName, async () => {
         const id = key(principal, profileName);
@@ -293,7 +308,7 @@ export function createWarmPool({ kube, owner, selector, owns, storage, effective
         } catch (error) {
           // An invalid inventory stops claims and retires this profile's unassigned pods.
           inventory.set(id, { reservations: [], validUntil: 0, principal, profileName, profile, states: new Map(),
-            replaced: new Map(), invalid: String(error.message).slice(0, 200) });
+            replaced: new Map(), discarded: new Map(), invalid: String(error.message).slice(0, 200) });
           await reconcile(principal, profileName).catch(() => undefined);
           throw error;
         }
@@ -302,16 +317,23 @@ export function createWarmPool({ kube, owner, selector, owns, storage, effective
           inventory.set(id, {
             reservations, profile, principal, profileName, ssh: sshFiles, states: previous?.states ?? new Map(), credentialRevision,
             revision: profileRevision([podProfileRevision(profile), credentialRevision]),
-            validUntil: Date.now() + inventoryTtlMs, replaced: new Map(),
+            validUntil: Date.now() + inventoryTtlMs,
+            // Kept across publishes until reported: the tick also discards and replaces pods.
+            replaced: previous?.replaced ?? new Map(), discarded: previous?.discarded ?? new Map(),
           });
           // A Kubernetes failure (quota, admission) keeps the valid inventory and the pods already created.
           await reconcile(principal, profileName);
-          const { states, replaced } = inventory.get(id);
-          // A reservation whose pod was replaced says why, for the daemon's log.
-          return reservations.map(({ id: reservation }) => ({
+          const { states, replaced, discarded } = inventory.get(id);
+          // A reservation whose pod was replaced says why, once, for the daemon's log.
+          const result = reservations.map(({ id: reservation }) => ({
             id: reservation, state: states.get(reservation) ?? "absent",
             ...(replaced.has(reservation) && { replaced: replaced.get(reservation) }),
           }));
+          const published = new Set(reservations.map(({ id: reservation }) => reservation));
+          for (const map of [replaced, discarded]) for (const reservation of [...map.keys()]) {
+            if (!published.has(reservation) || map === replaced) map.delete(reservation);
+          }
+          return result;
         }
       });
     },
@@ -337,7 +359,11 @@ export function createWarmPool({ kube, owner, selector, owns, storage, effective
       return locked(principal, profileName, async () => {
         const existing = await assigned(principal, workspace);
         if (existing) return existing;
+        // Candidates are logged only if the launch ends up cold (or the claim fails).
+        const skipped = [];
+        const logSkipped = () => { for (const { pod, reason, detail } of skipped) report.pod(pod, reason, detail, "skipped"); };
         const cold = (summary) => {
+          logSkipped();
           report.cold(principal, profileName, workspace, summary);
           onCold(summary);
           return null;
@@ -348,29 +374,35 @@ export function createWarmPool({ kube, owner, selector, owns, storage, effective
         if (current.validUntil <= Date.now()) return cold(describeDiscard({ reason: "inventory-expired" }));
         const revision = desiredRevision(current, principal, profileName, credentialRevision);
         const wanted = components(current, principal, profileName, credentialRevision);
-        const skipped = [];
-        for await (const pod of list(principal, `${label.pool}=${profileName},!${label.assignment}`)) {
-          if (!owns(pod, principal)) continue;
-          const problem = !current.reservations.some(({ id }) => id === pod.metadata.labels?.[label.reservation])
-            ? { reason: "reservation-gone" } : mismatch(pod, current, paths, revision, wanted, sshMounts(current.profile, paths.ssh).join(","));
-          if (problem) {
-            skipped.push(problem);
-            report.pod(pod, problem.reason, problem.detail, "skipped");
-            continue;
+        let own;
+        try {
+          for await (const pod of list(principal, `${label.pool}=${profileName},!${label.assignment}`)) {
+            if (!owns(pod, principal)) continue;
+            const sshFiles = sshMounts(current.profile, paths.ssh).join(",");
+            // Built for this checkout, whatever its SSH files.
+            const forThisCheckout = checkoutMismatch(pod, paths, sshFiles).every((field) => field === "ssh-files");
+            const problem = !current.reservations.some(({ id }) => id === pod.metadata.labels?.[label.reservation])
+              ? { reason: "reservation-gone" } : mismatch(pod, current, paths, revision, wanted, sshFiles);
+            if (problem) {
+              skipped.push({ pod, ...problem });
+              if (forThisCheckout) own ??= problem;
+              continue;
+            }
+            try {
+              return await kube.claimPod(pod, { [label.assignment]: workspace });
+            } catch (error) {
+              if (!conflict(error)) throw error;
+              own = { reason: "claimed-concurrently" };
+            }
           }
-          try {
-            return await kube.claimPod(pod, { [label.assignment]: workspace });
-          } catch (error) {
-            if (!conflict(error)) throw error;
-            skipped.push({ reason: "claimed-concurrently" });
-          }
+        } catch (error) {
+          logSkipped();
+          throw error;
         }
-        if (!skipped.length) return cold("no warm pod was available for this profile");
-        // The pod built for this checkout, if any, explains the miss best; else the first one skipped.
-        const own = skipped.find(({ reason }) => reason !== "checkout-mismatch" && reason !== "reservation-gone") ??
-          skipped.find(({ reason }) => reason !== "checkout-mismatch") ?? skipped[0];
-        return cold(own.reason === "checkout-mismatch" ? "no warm pod was built for this checkout"
-          : own.reason === "claimed-concurrently" ? "another launch claimed the warm pod"
+        // The pod built for this checkout explains the miss; without one, the checkout had no warm pod.
+        if (!own) return cold(skipped.length ? "no warm pod was built for this checkout" : "no warm pod was available for this profile");
+        return cold(own.reason === "claimed-concurrently" ? "another launch claimed the warm pod"
+          : own.reason === "checkout-mismatch" ? "the warm pod was built with other SSH files"
           : own.reason === "revision-mismatch" ? `the warm pod was ${own.detail === olderController ? olderController : `built before its ${own.detail}`}`
           : describeDiscard(own));
       });

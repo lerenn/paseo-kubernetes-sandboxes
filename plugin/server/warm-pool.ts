@@ -222,7 +222,7 @@ export function createWarmPlanner(options: {
         if (publishFailures.get(poolName) !== message) {
           publishFailures.set(poolName, message);
           log(`Kubernetes Sandbox: could not publish the warm pool for ${pool.profile} (${pool.connectionId}); ` +
-            `its warm pods are dropped until it succeeds: ${message}`);
+            `launches may start cold until it succeeds: ${message}`);
         }
       }
       for (const r of store.list()) {

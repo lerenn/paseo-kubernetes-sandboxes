@@ -106,8 +106,8 @@ async function sweep() {
       const assignment = pod.metadata.labels[label.assignment];
       await withSandbox(assignment, async () => {
         if (!owns(pod, pod.metadata.labels?.[label.principal])) return;
-        await kube.deletePod(pod);
-        report.pod(pod, "stranded-claim", `workspace pod ${assignment}`, "deleted");
+        // A pod already gone (404) was deleted by someone else: not reported.
+        if (await kube.deletePod(pod) !== null) report.pod(pod, "stranded-claim", `workspace pod ${assignment}`, "deleted");
       });
       continue;
     }
@@ -119,8 +119,7 @@ async function sweep() {
       const idle = policy.idleMs(pod.metadata.annotations?.["paseo.dev/profile"]);
       const entry = activity.get(name);
       if (idle && !pod.metadata.deletionTimestamp && !entry.active && Date.now() - entry.last >= idle) {
-        await kube.deletePod(pod);
-        report.pod(pod, "idle-timeout", `${Math.round(idle / 60_000)} min`, "deleted");
+        if (await kube.deletePod(pod) !== null) report.pod(pod, "idle-timeout", `${Math.round(idle / 60_000)} min`, "deleted");
         activity.delete(name);
       }
     });
@@ -329,8 +328,9 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
       if (request.method === "GET") return send(response, 200, { sandbox: status(pod) });
       if (request.method === "DELETE") {
         if (pod) {
-          await kube.deletePod(pod);
-          report.pod(pod, "deleted-by-request", undefined, "deleted");
+          // Stopping a pod that is already terminating (a second stop, or after the idle sweep) is not a new delete.
+          const deleted = await kube.deletePod(pod);
+          if (deleted !== null && !pod.metadata.deletionTimestamp) report.pod(pod, "deleted-by-request", undefined, "deleted");
         }
         return send(response, 202, { sandbox: null });
       }

@@ -558,7 +558,8 @@ async function steps(id, port, stops) {
   const replacement = JSON.parse(kubectl("-n", namespace, "get", "pod", sandbox, "-o", "json"));
   assert.ok(ready(replacement), "the relaunch starts a Ready cold pod for the workspace");
   // The cold start says why, to the daemon and in kubectl get events, as does the stop that preceded it.
-  assert.deepEqual(starts.at(-1), { cold: "no warm pod was built for this checkout" });
+  // A retried PUT after a client timeout carries no start, so look for the cold start rather than the last one.
+  assert.deepEqual(starts.filter((start) => start.cold), [{ cold: "no warm pod was built for this checkout" }]);
   await eventually(`${id} cold start event`, () => events("ColdStart").some(({ involvedObject, message }) =>
     involvedObject.kind === "Deployment" && involvedObject.name === service && /started cold: no warm pod was built for this checkout/.test(message)));
   await eventually(`${id} stop event`, () => events("SandboxDeleted").some(({ involvedObject, message }) =>

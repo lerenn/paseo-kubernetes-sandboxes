@@ -411,3 +411,72 @@ test("controller deletes say why, and no record or annotation carries a secret o
   assert.match(annotations["paseo.dev/rev-credentials"], /^[0-9a-f]{16}$/);
   assert.ok(!secret.startsWith(annotations["paseo.dev/rev-credentials"]));
 });
+
+test("a warm claim logs no skipped candidates; a cold one names this checkout's own pod", async () => {
+  const kube = fakeKube();
+  const r = recorder();
+  const pool = createWarmPool({ kube, owner, storage, selector: "instance", owns: () => true, report: r.report });
+  const profile = { ...standard, warmPoolCount: 3 };
+  const [a, b, c] = [reservation(1), reservation(2), reservation(3)];
+  await pool.publish("daemon", "standard", profile, [a, b, c], rev("a"));
+  for (const pod of standbys(kube)) ready(kube, pod);
+  const paths = (x) => ({ root: x.root, gitDir: x.gitDir, git: x.git });
+  // C is listed after A and B: claiming it is warm, with nothing skipped.
+  assert.ok(await pool.claim("daemon", "standard", "sbx-c", paths(c)));
+  assert.deepEqual(r.lines.filter(({ action }) => action === "skipped" || action === "cold-start"), []);
+
+  // A's pod is terminating: its own pod explains the miss, whatever other pods are listed.
+  const summaries = [];
+  const [podA] = standbys(kube).filter((pod) => pod.metadata.labels[label.reservation] === a.id);
+  kube.pods.get(podA.metadata.name).metadata.deletionTimestamp = "now";
+  assert.equal(await pool.claim("daemon", "standard", "sbx-a", paths(a), undefined, (s) => summaries.push(s)), null);
+  assert.deepEqual(summaries, ["the pod is not running (deleting)"]);
+  // A checkout without a pod: no warm pod was built for it, even though B's pod is listed.
+  kube.pods.get(podA.metadata.name).metadata.deletionTimestamp = undefined;
+  delete kube.pods.get(podA.metadata.name).metadata.deletionTimestamp;
+  assert.equal(await pool.claim("daemon", "standard", "sbx-x", paths(reservation(4)), undefined, (s) => summaries.push(s)), null);
+  assert.equal(summaries.at(-1), "no warm pod was built for this checkout");
+
+  // Another launch took the pod between the list and the claim.
+  const claimPod = kube.claimPod;
+  kube.claimPod = async () => { throw new KubernetesError("PATCH", 409); };
+  assert.equal(await pool.claim("daemon", "standard", "sbx-b", paths(b), undefined, (s) => summaries.push(s)), null);
+  assert.equal(summaries.at(-1), "another launch claimed the warm pod");
+  // A claim that fails is a cold start on the controller too, with the candidates it skipped.
+  kube.claimPod = async () => { throw new KubernetesError("PATCH", 403); };
+  const before = r.lines.length;
+  const failed = [];
+  assert.equal(await claimOrCold(pool, "daemon", "standard", "sbx-b", paths(b), () => {}, undefined, (s) => failed.push(s)), null);
+  assert.equal(failed.length, 1);
+  const added = r.lines.slice(before);
+  assert.equal(added.at(-1).action, "cold-start");
+  assert.match(added.at(-1).summary, /^the warm claim failed/);
+  assert.ok(added.some(({ action }) => action === "skipped"), "skipped candidates are logged before the failure");
+  assert.equal(r.events.at(-1).reason, "ColdStart");
+  kube.claimPod = claimPod;
+});
+
+test("replacements are reported to the daemon once, only when a new pod exists, and a pod already gone is not reported", async () => {
+  const kube = fakeKube();
+  const r = recorder();
+  let optional = [];
+  const pool = createWarmPool({ kube, owner, storage, selector: "instance", owns: () => true, effectiveMounts: () => optional, report: r.report });
+  const one = reservation(1);
+  await pool.publish("daemon", "standard", standard, [one], rev("a"));
+  // Discarded and rebuilt by the tick: reported on the next publish, then not again.
+  optional = [{ claimName: "datasets", subPath: "fixtures", mountPath: "/home/paseo/mounts/fixtures", access: "ro" }];
+  await pool.tick();
+  assert.deepEqual((await pool.publish("daemon", "standard", standard, [one], rev("a")))[0].replaced,
+    { reason: "revision-mismatch", detail: "optional mounts changed" });
+  assert.equal((await pool.publish("daemon", "standard", standard, [one], rev("a")))[0].replaced, undefined);
+  // A claimed reservation's unassigned pod is discarded without a replacement: not "replaced".
+  const states = await pool.publish("daemon", "standard", standard, [{ ...one, claimed: true }], rev("b"));
+  assert.equal(states[0].replaced, undefined);
+  assert.equal(r.reasons().at(-1), "revision-mismatch: credentials/provider files changed");
+  // A pod someone else deleted between the list and the delete (404) is not reported.
+  await pool.publish("daemon", "standard", standard, [reservation(2)], rev("b"));
+  const count = r.lines.length;
+  kube.deletePod = async () => null;
+  await pool.publish("daemon", "standard", standard, [reservation(3)], rev("b"));
+  assert.equal(r.lines.length, count);
+});

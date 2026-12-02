@@ -103,8 +103,8 @@ export function kubeClient({ namespace, connection }) {
       data,
     }, "application/merge-patch+json"),
     getService: (name) => call("GET", `/services/${encodeURIComponent(name)}`),
-    // A Warning Event on a pod, as `kubectl describe` and `kubectl get events` show it.
-    // An Event on a pod, or on another object given as { apiVersion, kind, metadata: { name } }.
+    // An Event on a pod, or on another object given as { apiVersion, kind, metadata: { name } }, as
+    // `kubectl get events` shows it (and `kubectl describe` for objects given with their uid).
     createEvent: (target, reason, message, type = "Warning") => {
       const now = new Date().toISOString();
       const { apiVersion = "v1", kind = "Pod", metadata: { name, uid } } = target;
