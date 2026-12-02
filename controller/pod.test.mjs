@@ -135,6 +135,8 @@ test("the Git directory is read-only, with only objects, refs, logs and the work
     { name: "repository", mountPath: "/home/paseo/src/repo", subPath: "src/repo", readOnly: true },
     { name: "repository", mountPath: git, subPath: "src/repo/.git", readOnly: true },
     ...["objects", "refs"].map((entry) => ({ name: "repository", mountPath: `${git}/${entry}`, subPath: `src/repo/.git/${entry}` })),
+    // Replace refs would swap objects the daemon's Git reads: read-only inside the writable refs.
+    { name: "repository", mountPath: `${git}/refs/replace`, subPath: "src/repo/.git/refs/replace", readOnly: true },
     // Reflogs are pod-local: the daemon's Git would append through a symlink planted there.
     { name: "git-logs", mountPath: `${git}/logs` },
     { name: "git-worktrees", mountPath: `${git}/worktrees` },
@@ -157,6 +159,7 @@ test("the Git directory is read-only, with only objects, refs, logs and the work
     { name: "worktree", mountPath: "/w/a", subPath: "trees/a" },
     { name: "worktree", mountPath: "/w/a/.git", subPath: "trees/a/.git", readOnly: true },
     ...["objects", "refs"].map((entry) => ({ name: "worktree", mountPath: `/w/a/.git/${entry}`, subPath: `trees/a/.git/${entry}` })),
+    { name: "worktree", mountPath: "/w/a/.git/refs/replace", subPath: "trees/a/.git/refs/replace", readOnly: true },
     { name: "git-logs", mountPath: "/w/a/.git/logs" },
   ]);
   assert.deepEqual(mounts({ root: "/w/a", git: { layout: "none" } }), [{ name: "worktree", mountPath: "/w/a", subPath: "trees/a" }]);
@@ -285,6 +288,7 @@ test("submodule repositories get objects and refs writable, pod-local reflogs an
     return [
       { name: "repository", mountPath: `${base}/objects`, subPath: `${sub}/objects` },
       { name: "repository", mountPath: `${base}/refs`, subPath: `${sub}/refs` },
+      { name: "repository", mountPath: `${base}/refs/replace`, subPath: `${sub}/refs/replace`, readOnly: true },
       { name: "git-submodule-logs", mountPath: `${base}/logs`, subPath: `${index}/logs` },
       { name: "repository", mountPath: `${base}/worktrees/a`, subPath: `${sub}/worktrees/a` },
       { name: "repository", mountPath: `${base}/worktrees/a/commondir`, subPath: `${sub}/worktrees/a/commondir`, readOnly: true },

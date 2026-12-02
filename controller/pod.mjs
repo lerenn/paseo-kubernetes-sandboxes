@@ -90,6 +90,8 @@ function addMcpRelay(relay, sidecars, volumes) {
 // sandbox must never be able to place one there. Other worktrees' admin directories are hidden behind
 // a pod-local empty directory.
 export const writableGitPaths = ["objects", "refs"];
+// Replace refs swap any object the daemon's Git (and Paseo's) reads: read-only inside the writable refs.
+export const replaceRefs = "refs/replace";
 export const gitWorktreesVolume = "git-worktrees";
 // Git settings for every sandbox with Git metadata, from the environment, which takes precedence over
 // every config file: no automatic gc or maintenance, which would try to pack refs in the read-only Git
@@ -225,6 +227,7 @@ export function buildPod(name, principal, profileName, profile, { root, gitDir, 
     // HEAD and index live there too, so Git in the sandbox is read-mostly: no commits or fetches.
     below(worktreeMount, ".git", true);
     for (const entry of writableGitPaths) below(worktreeMount, `.git/${entry}`, false);
+    below(worktreeMount, `.git/${replaceRefs}`, true);
     volumes.push({ name: gitLogsVolume, emptyDir: {} });
     volumeMounts.push({ name: gitLogsVolume, mountPath: `${root}/.git/logs` });
   }
@@ -264,6 +267,7 @@ export function buildPod(name, principal, profileName, profile, { root, gitDir, 
     }
     volumeMounts.push({ ...gitMount, readOnly: true });
     for (const entry of writableGitPaths) below(gitMount, entry, false);
+    below(gitMount, replaceRefs, true);
     volumes.push({ name: gitLogsVolume, emptyDir: {} });
     volumeMounts.push({ name: gitLogsVolume, mountPath: `${gitDir}/logs` });
     // Other worktrees' admin directories stay out of sight, behind a pod-local empty directory, which
@@ -287,6 +291,7 @@ export function buildPod(name, principal, profileName, profile, { root, gitDir, 
     for (const [index, { module, admin }] of (layout.submodules ?? []).entries()) {
       const base = { name: "repository", mountPath: `${gitDir}/modules/${module}`, subPath: `${gitMount.subPath}/modules/${module}` };
       for (const entry of writableGitPaths) below(base, entry, false);
+      below(base, replaceRefs, true);
       volumeMounts.push({ name: gitSubmoduleLogsVolume, mountPath: `${base.mountPath}/logs`, subPath: `${index}/logs` });
       const moduleAdmin = { name: "repository", mountPath: `${base.mountPath}/worktrees/${admin}`, subPath: `${base.subPath}/worktrees/${admin}` };
       volumeMounts.push({ ...moduleAdmin });

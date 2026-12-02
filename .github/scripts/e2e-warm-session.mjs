@@ -324,7 +324,7 @@ async function gitFixture() {
     git clone -q --bare . .remote.git && echo .remote.git >> .git/info/exclude
     git remote add origin ${gitDir.slice(0, -5)}/.remote.git && git fetch -q origin
     # What the plugin creates before a launch, so the kubelet never creates them as root.
-    mkdir -p .git/hooks .git/info .git/modules .git/worktrees .git/paseo-sandbox-reserved`);
+    mkdir -p .git/hooks .git/info .git/modules .git/worktrees .git/paseo-sandbox-reserved .git/refs/replace`);
 }
 // A prepared checkout, parked the way the plugin reserves it; unpark() is the plugin's claim.
 function preparedCheckout(name) {
@@ -343,6 +343,8 @@ async function gitChecks(id, port, root, name) {
     `${gitDir}/config`, `${gitDir}/hooks/post-checkout`, `${gitDir}/info/attributes`, `${gitDir}/modules/x`,
     `${gitDir}/commondir`, `${gitDir}/HEAD`, `${gitDir}/packed-refs`, `${gitDir}/paseo-sandbox-reserved/other`,
     `${gitDir}/worktrees/${name}/commondir`, `${gitDir}/worktrees/${name}/gitdir`, `${root}/.git`,
+    // Replace refs would swap the objects the daemon's Git reads.
+    `${gitDir}/refs/replace/${"0".repeat(40)}`,
   ];
   const planted = `planted-${randomBytes(4).toString("hex")}`;
   const result = await exec(port, "ws", root, `set -u
@@ -641,7 +643,8 @@ function submoduleFixture() {
     for i in $(seq 0 ${submoduleCount - 2}); do git -c protocol.file.allow=always submodule add -q /home/paseo/src/subs/s$i s$i; done
     git commit -q -m super
     git -c protocol.file.allow=always submodule update -q --init --recursive
-    mkdir -p .git/hooks .git/info .git/worktrees .git/paseo-sandbox-reserved`);
+    mkdir -p .git/hooks .git/info .git/worktrees .git/paseo-sandbox-reserved .git/refs/replace
+    for module in .git/modules/s* .git/modules/s0/modules/nest; do mkdir -p $module/refs/replace; done`);
 }
 // The worktree setup a daemon runs before a workspace's first sandbox: each submodule path becomes a
 // worktree of its shared repository. Returns the submodule list a launch reports.
@@ -686,7 +689,8 @@ async function submoduleChecks(id, port, privileged) {
     git branch "sandbox-$(date +%s%N)" && echo branched
     for path in ${superGitDir}/modules/s0/config ${superGitDir}/modules/s0/hooks/post-checkout ${superGitDir}/modules/s0/info/attributes \
         ${superGitDir}/modules/s0/modules/nest/config ${superGitDir}/modules/s0/modules/nest/hooks/pre-commit \
-        ${superGitDir}/modules/s0/modules/nest/worktrees/nest/commondir ${superGitDir}/modules/s0/modules/nest/worktrees/nest/gitdir; do
+        ${superGitDir}/modules/s0/modules/nest/worktrees/nest/commondir ${superGitDir}/modules/s0/modules/nest/worktrees/nest/gitdir \
+        ${superGitDir}/modules/s0/refs/replace/x ${superGitDir}/modules/s0/modules/nest/refs/replace/x; do
       if (printf '' >> "$path") 2>/dev/null || touch "$path" 2>/dev/null; then echo "writable $path"; fi
     done
     git worktree add -q --detach /tmp/extra 2>/dev/null && echo worktree-add-allowed

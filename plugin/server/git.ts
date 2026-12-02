@@ -142,6 +142,17 @@ export async function prepareGitProtection(
   for (const name of [...writableGitDirectories, ...(layout === "linked" ? ["worktrees"] : [])]) {
     await expect(join(commonDir, name), "directory");
   }
+  // Replace refs swap any object Git reads, for Paseo's own Git too: pods mount refs/replace read-only,
+  // so it must exist as a real directory, and hold none (a sandbox from before v0.8.16 could have planted some).
+  const replace = join(commonDir, "refs", "replace");
+  await mkdir(replace, { recursive: true, mode: 0o700 });
+  await expect(replace, "directory");
+  const packed = await readFile(join(commonDir, "packed-refs"), "utf8").catch(() => "");
+  if ((await readdir(replace, { recursive: true })).length || /^[0-9a-f]+ refs\/replace\//m.test(packed)) {
+    throw new Error(`${commonDir} has replace refs (refs/replace), which make Git, including Paseo's, read other objects ` +
+      "than those named. A sandbox could have planted them. Review them with git replace -l and delete them with " +
+      "git replace -d on the daemon to launch sandboxes.");
+  }
   // Directories Git reads programs or attributes from: they may be links (dotfile managers make them),
   // but not into sandbox-writable storage.
   for (const name of ["hooks", "info", "modules", parkDirectory]) {
