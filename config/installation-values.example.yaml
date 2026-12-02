@@ -22,11 +22,37 @@ principals:
       standard: paseo-daemon
       docker: paseo-daemon
 
-# Every sandbox, on every backend, reaches Paseo's MCP tools through this relay. Create the CA Secret
-# in each backend namespace. See docs/setup-advanced.md#paseo-mcp-tools-in-sandboxes.
-mcpRelay:
-  upstreamURL: https://paseo-mcp.example.internal/mcp/agents
-  caSecretName: paseo-mcp-ca
+# Sandbox-wide settings, shared by every backend's sandboxes. Each controllers.<id>.profile below adds
+# only what makes that backend different. See docs/setup-advanced.md#sandbox-wide-settings-and-profiles.
+sandbox:
+  # Every sandbox reaches Paseo's MCP tools through this relay. Create the CA Secret in each backend
+  # namespace. See docs/setup-advanced.md#paseo-mcp-tools-in-sandboxes.
+  mcpRelay:
+    upstreamURL: https://paseo-mcp.example.internal/mcp/agents
+    caSecretName: paseo-mcp-ca
+  worktree:
+    claimName: paseo-worktrees
+    basePath: /srv/paseo/worktrees
+  repository:
+    claimName: paseo-repositories
+    basePath: /srv/paseo/repos
+  idleMinutes: 120
+  # Warm pods per backend (0-64). Each one mounts exactly one checkout that New workspace prepared
+  # on the daemon, and a matching launch claims it. A profile may set its own count. Omit or use 0
+  # to start every sandbox cold. See docs/setup-advanced.md#warm-pods.
+  warmPoolCount: 0
+  # Optional mounts use a dedicated PVC and exact pre-approved subpaths. Access defaults to ro.
+  # A profile may add its own, but can't replace these.
+  # optionalMounts:
+  #   sample-data:
+  #     claimName: approved-datasets
+  #     subPath: samples/v1
+  #     mountPath: /home/paseo/mounts/sample-data
+  container:
+    securityContext:
+      runAsNonRoot: true
+      runAsUser: 1000
+      runAsGroup: 1000
 
 controllers:
   standard:
@@ -47,31 +73,15 @@ controllers:
       # Set only for a hard NFS mount of an export verified to use `sync`. The controller
       # then skips directory fsync, which some NFS servers reject. Otherwise leave unset.
       # nfsSyncExport: true
+    # Only what differs from the root sandbox block: label, description, image, container.resources,
+    # docker, podSpec scheduling (nodeSelector, tolerations, affinity, priorityClassName,
+    # imagePullSecrets, securityContext.supplementalGroups), warmPoolCount, idleMinutes, and extra
+    # optionalMounts or sidecars.
     profile:
       id: standard
-      worktree:
-        claimName: paseo-worktrees
-        basePath: /srv/paseo/worktrees
-      repository:
-        claimName: paseo-repositories
-        basePath: /srv/paseo/repos
-      idleMinutes: 120
-      # Warm pods for this controller (0-64). Each one mounts exactly one checkout that
-      # New workspace prepared on the daemon, and a matching launch claims it. Omit or use 0
-      # to start every sandbox cold. See docs/setup-advanced.md#warm-pods.
-      warmPoolCount: 0
-      # Optional mounts use a dedicated PVC and exact pre-approved subpaths.
-      # Access defaults to ro.
-      # optionalMounts:
-      #   sample-data:
-      #     claimName: approved-datasets
-      #     subPath: samples/v1
-      #     mountPath: /home/paseo/mounts/sample-data
+      label: Pod
+      description: A plain workspace pod
       container:
-        securityContext:
-          runAsNonRoot: true
-          runAsUser: 1000
-          runAsGroup: 1000
         # Requests and limits for each workspace's main container.
         resources:
           requests:
@@ -105,14 +115,10 @@ controllers:
       # nfsSyncExport: true
     profile:
       id: docker
+      label: Docker
+      description: A workspace pod with its own Docker daemon
       # admission:
       #   enabled: true
-      worktree:
-        claimName: paseo-worktrees
-        basePath: /srv/paseo/worktrees
-      repository:
-        claimName: paseo-repositories
-        basePath: /srv/paseo/repos
       docker:
         enabled: true
         image: docker:28.5.2-dind
@@ -123,10 +129,6 @@ controllers:
             cpu: 500m
             memory: 512Mi
       container:
-        securityContext:
-          runAsNonRoot: true
-          runAsUser: 1000
-          runAsGroup: 1000
         resources:
           requests:
             cpu: 500m

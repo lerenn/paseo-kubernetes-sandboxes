@@ -33,7 +33,8 @@ for invalid in -1 1.5 65 true null '"1"'; do
     echo "Unexpectedly accepted warmPoolCount=$invalid" >&2
     exit 1
   fi
-  grep -Fq 'warmPoolCount must be an integer' "$dir/invalid"
+  # A null can't unset the shared warmPoolCount either.
+  grep -Eq 'warmPoolCount must be an integer|warmPoolCount is null' "$dir/invalid"
 done
 
 if render --set controller.profile.warmPoolCount=1 \

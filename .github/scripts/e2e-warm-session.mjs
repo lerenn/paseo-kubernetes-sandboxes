@@ -167,14 +167,18 @@ async function install(id, port) {
       gatewayClientCASecretName: "client-ca",
       allowDirectMigration: true,
       sessionStorage: { claimName: "sessions", claudeConfigDir: `${home}/.claude`, codexConfigDir: `${home}/.codex` },
-      mcpRelay: { upstreamURL: relay.upstreamURL, caSecretName: "mcp-ca" },
-      profile: {
-        id,
+      // Sandbox-wide settings, shared by both backends; each profile adds only what differs.
+      sandbox: {
+        mcpRelay: { upstreamURL: relay.upstreamURL, caSecretName: "mcp-ca" },
         worktree: { claimName: "worktrees", basePath: worktrees, subPath: "worktrees", pathDepth: 2 },
         repository: { claimName: "repositories", basePath: "/home/paseo/src", subPath: "src" },
         warmPoolCount: 1,
         idleMinutes: 0,
         container: { securityContext: security },
+      },
+      profile: {
+        id,
+        description: `E2E ${id} sandbox`,
         ...(id === "docker" && {
           docker: { enabled: true, image: dockerImage, socketGroup: 1000 },
           podSpec: { securityContext: { supplementalGroups: [1000] } },
@@ -337,14 +341,17 @@ async function steps(id, port, stops) {
   assert.match(write.stdout, new RegExp(`^/var/run/paseo-sessions/${sandbox}/codex/sessions$`, "m"));
   // Every sandbox, Standard and Docker, reaches Paseo's MCP tools through its relay.
   assert.ok(claimed.spec.containers.some((c) => c.name === "mcp-relay"), `${id} pods carry the MCP relay`);
-  const mcpCall = (auth) => exec(port, "ws", first.root, `bash -c 'exec 3<>/dev/tcp/127.0.0.1/6767
-    printf "GET /mcp/agents HTTP/1.1\\r\\nHost: relay\\r\\n${auth}Connection: close\\r\\n\\r\\n" >&3; cat <&3'`);
+  const mcpCall = (auth, host = "127.0.0.1:6767") => exec(port, "ws", first.root, `bash -c 'exec 3<>/dev/tcp/127.0.0.1/6767
+    printf "GET /mcp/agents HTTP/1.1\\r\\nHost: ${host}\\r\\n${auth}Connection: close\\r\\n\\r\\n" >&3; cat <&3'`);
+  const rebound = await mcpCall("Authorization: Bearer e2e-agent\\r\\n", "relay.attacker.example");
+  assert.match(rebound.stdout, /^HTTP\/1\.1 421/, `${id}: the relay refuses a foreign Host (DNS rebinding)`);
   const anonymous = await mcpCall("");
   assert.equal(anonymous.code, 0, anonymous.stderr);
   assert.match(anonymous.stdout, /^HTTP\/1\.1 401/, `${id}: the relay passes the upstream's 401`);
   const authorized = await mcpCall("Authorization: Bearer e2e-agent\\r\\n");
   assert.match(authorized.stdout, /^HTTP\/1\.1 200/);
   assert.match(authorized.stdout, /mcp-ok Bearer e2e-agent/, `${id}: an agent reaches the MCP endpoint through the relay`);
+  console.log(`${id}: agent reached the MCP endpoint through the relay`);
   if (privileged) {
     const sidecar = kubectl("-n", namespace, "exec", claimed.metadata.name, "-c", "docker", "--", "cat", `${first.root}/README`);
     assert.equal(sidecar.trim(), first.id, "the Docker sidecar sees the workspace's exact mount");

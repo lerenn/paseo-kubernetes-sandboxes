@@ -111,6 +111,10 @@ function validateProfile(name, profile) {
   if (profile.label !== undefined && (typeof profile.label !== "string" || !profile.label.trim() || profile.label.length > 80)) {
     throw new Error("A profile label must contain 1 to 80 characters.");
   }
+  if (profile.description !== undefined && (typeof profile.description !== "string" || !profile.description.trim() ||
+      profile.description.length > 200 || /[\u0000-\u001f\u007f]/.test(profile.description))) {
+    throw new Error("A profile description must be one line of 1 to 200 characters.");
+  }
   if (profile.appendPrivilegedSuffix !== undefined && typeof profile.appendPrivilegedSuffix !== "boolean") {
     throw new Error("appendPrivilegedSuffix must be a boolean.");
   }
@@ -206,6 +210,7 @@ function profileInfo(id, profile) {
     id,
     label: privileged && profile.appendPrivilegedSuffix !== false ? `${label} (privileged)` : label,
     privileged,
+    ...(profile.description && { description: profile.description.trim() }),
     ...(profile.warmPoolCount > 0 && { warmPoolCount: profile.warmPoolCount }),
     resources: [
       containerResources("main", "main", profile.container?.resources),
@@ -215,6 +220,15 @@ function profileInfo(id, profile) {
       ...(profile.podSpec?.initContainers ?? []).map(({ name, resources }) => containerResources("init", name, resources)),
     ],
   };
+}
+
+// Every sandbox reaches Paseo's MCP tools through its relay, so a profile without one is a configuration
+// error. The controller refuses to start rather than launch sandboxes without Paseo's tools.
+export function requireMcpRelay(profiles) {
+  const unrelayed = Object.entries(profiles ?? {}).filter(([, profile]) => !profile?.mcpRelay).map(([name]) => name);
+  if (unrelayed.length) {
+    throw new Error(`Profiles ${unrelayed.join(", ")} have no MCP relay. Set controller.sandbox.mcpRelay so every sandbox reaches Paseo's tools.`);
+  }
 }
 
 export function profileRevision(profile) {

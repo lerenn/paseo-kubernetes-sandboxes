@@ -17,6 +17,7 @@ const quantities = z.object({
 export const sandboxProfile = z.object({
   id: z.string(),
   label: z.string(),
+  description: z.string().trim().min(1).max(200).regex(/^[^\p{Cc}]*$/u).optional().catch(undefined),
   privileged: z.boolean(),
   warmPoolCount: z.number().int().positive().optional(),
   resources: z.array(z.object({

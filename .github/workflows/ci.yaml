@@ -87,7 +87,7 @@ jobs:
           fi
           yq eval '.controller as $controller | .profiles.standard = ($controller.profile | del(.id)) |
             .profiles.standard.image = $controller.image |
-            .principals = $controller.principals | .controller = {"sessionStorage": $controller.sessionStorage, "mcpRelay": $controller.mcpRelay} |
+            .principals = $controller.principals | .controller = {"sessionStorage": $controller.sessionStorage, "sandbox": $controller.sandbox} |
             .tlsSecretName = "legacy-serving" | .resources.requests.cpu = "123m"' \
             "$RUNNER_TEMP/standard-values.yaml" > "$RUNNER_TEMP/legacy-values.yaml"
           helm template standard "$chart" -n standard -f "$RUNNER_TEMP/legacy-values.yaml" > "$RUNNER_TEMP/legacy-render.yaml"
@@ -105,14 +105,15 @@ jobs:
           node examples/docker-guest/test.mjs --render-only
           bash .github/scripts/check-warm-pool.sh "$RUNNER_TEMP/standard-values.yaml"
           bash .github/scripts/check-mcp-relay.sh
+          bash .github/scripts/check-sandbox-defaults.sh
           helm package charts/paseo-sandboxes --destination "$RUNNER_TEMP"
       - name: Render and validate opt-in shared home for both backend profiles
         run: |
           for profile in standard docker; do
             helm template "$profile" charts/paseo-sandboxes -n "$profile" -f "$RUNNER_TEMP/$profile-values.yaml" \
-              --set "controller.profile.worktree.pathDepth=1" \
+              --set "controller.sandbox.worktree.pathDepth=1" \
               --set "controller.profile.warmPoolCount=1" \
-              --set-json "controller.profile.sharedHome={\"claimName\":\"paseo-home\",\"mounts\":[{\"subPath\":\".paseo-sandbox/credentials/.codex/auth.json\",\"mountPath\":\"/home/paseo/.codex/auth.json\",\"access\":\"ro\"}]}" \
+              --set-json "controller.sandbox.sharedHome={\"claimName\":\"paseo-home\",\"mounts\":[{\"subPath\":\".paseo-sandbox/credentials/.codex/auth.json\",\"mountPath\":\"/home/paseo/.codex/auth.json\",\"access\":\"ro\"}]}" \
               > "$RUNNER_TEMP/$profile-home.yaml"
             yq -r 'select(.kind == "ConfigMap") | .data."config.json"' "$RUNNER_TEMP/$profile-home.yaml" |
               node --input-type=module -e '
@@ -167,6 +168,8 @@ jobs:
           node .github/scripts/e2e-warm-session.mjs "$RUNNER_TEMP/e2e.kubeconfig" e2e-control-plane paseo-controller:e2e | tee "$RUNNER_TEMP/e2e.log"
           grep -q '^standard: warm claim kept UID' "$RUNNER_TEMP/e2e.log"
           grep -q '^docker: warm claim kept UID' "$RUNNER_TEMP/e2e.log"
+          grep -q '^standard: agent reached the MCP endpoint through the relay$' "$RUNNER_TEMP/e2e.log"
+          grep -q '^docker: agent reached the MCP endpoint through the relay$' "$RUNNER_TEMP/e2e.log"
           grep -q '^Warm pod session persistence end-to-end checks passed.$' "$RUNNER_TEMP/e2e.log"
   version:
     runs-on: ubuntu-latest

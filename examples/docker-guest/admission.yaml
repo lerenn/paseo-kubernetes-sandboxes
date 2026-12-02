@@ -166,16 +166,21 @@ spec:
               has(c.securityContext.capabilities) && c.securityContext.capabilities.drop == ['ALL'] &&
               (!has(c.securityContext.capabilities.add) || size(c.securityContext.capabilities.add) == 0) &&
               has(c.securityContext.seccompProfile) && c.securityContext.seccompProfile.type == 'RuntimeDefault' &&
+              !has(c.securityContext.seLinuxOptions) && !has(c.securityContext.appArmorProfile) &&
+              !has(c.securityContext.windowsOptions) && !has(c.securityContext.runAsGroup) &&
+              (!has(c.securityContext.procMount) || c.securityContext.procMount == 'Default') &&
+              !has(c.restartPolicy) && !has(c.resizePolicy) &&
               has(c.volumeMounts) && size(c.volumeMounts) == 1 &&
               c.volumeMounts.all(m, m.name == 'mcp-relay' && m.mountPath == '/mcp-trust' && has(m.readOnly) && m.readOnly &&
-                !has(m.subPath) && !has(m.subPathExpr) && (!has(m.mountPropagation) || m.mountPropagation == 'None')) &&
+                !has(m.subPath) && !has(m.subPathExpr) && !has(m.recursiveReadOnly) &&
+                (!has(m.mountPropagation) || m.mountPropagation == 'None')) &&
               has(c.readinessProbe) && has(c.readinessProbe.exec) &&
               c.readinessProbe.exec.command == ['/usr/local/bin/node', '/controller/mcp-relay.mjs', '--probe'] &&
               c.readinessProbe.periodSeconds == 5 && c.readinessProbe.timeoutSeconds == 4) ||
             (c.name != 'mcp-relay' &&
             has(c.volumeMounts) &&
             c.volumeMounts.all(m, (!has(m.mountPropagation) || m.mountPropagation == 'None') &&
-              !has(m.subPathExpr)) &&
+              !has(m.subPathExpr) && !has(m.recursiveReadOnly)) &&
             c.volumeMounts.exists(m, m.name == 'worktree' && m.mountPath == variables.workspacePath &&
               has(m.subPath) && m.subPath == variables.workspacePath.substring(size('/shared/'))) &&
             c.volumeMounts.exists(m, m.name == 'docker-socket' && m.mountPath == '/run/paseo-docker' && !has(m.subPath)) &&
