@@ -308,7 +308,7 @@ async function gitFixture() {
     mkdir .paseo
     printf '%s\\n' 'set -eu' 'cat "$PASEO_SOURCE_CHECKOUT_PATH/marker"' \\
       'if touch "$PASEO_SOURCE_CHECKOUT_PATH/written" 2>/dev/null; then echo source-writable; else echo source-read-only; fi' \\
-      'touch "$PASEO_SOURCE_CHECKOUT_PATH/.git/written" && echo git-writable' \\
+      'if touch "$PASEO_SOURCE_CHECKOUT_PATH/.git/written" 2>/dev/null; then echo git-writable; else echo git-read-only; fi' \\
       'cd "$PASEO_WORKTREE_PATH" && cat README' > .paseo/setup.sh
     echo source-checkout > marker
     printf 'README\\n' > .gitignore
@@ -432,12 +432,12 @@ async function steps(id, port, stops) {
   }
 
   // 3b. Paseo's setup runs `bash "$PASEO_SOURCE_CHECKOUT_PATH/.paseo/setup.sh"` in the pod: the source
-  // checkout is mounted read-only, its .git stays writable.
+  // checkout is mounted read-only, and so is its Git directory.
   const setup = await exec(port, "ws", first.root, 'bash "$PASEO_SOURCE_CHECKOUT_PATH/.paseo/setup.sh"', {
     PASEO_SOURCE_CHECKOUT_PATH: gitDir.slice(0, -"/.git".length), PASEO_WORKTREE_PATH: first.root,
   });
   assert.equal(setup.code, 0, setup.stderr);
-  assert.deepEqual(setup.stdout.trim().split("\n"), ["source-checkout", "source-read-only", "git-writable", first.id]);
+  assert.deepEqual(setup.stdout.trim().split("\n"), ["source-checkout", "source-read-only", "git-read-only", first.id]);
   // 3c. The warm pod mounted the admin directory where it was parked; the claim moved it, and Git works.
   await gitChecks(id, port, first.root, first.id);
 
