@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { gitLayout, prepareGitProtection } from "./git.js";
 import { resolveRepo } from "./repo.js";
 import { runSafeGit } from "./safe-git.js";
@@ -120,13 +120,13 @@ test("launch preparation refuses symlinked Git metadata and hooks linking out, a
     await prepare();
     // A hook linking into a sandbox-writable worktree.
     symlinkSync(join(wt, "file"), join(git, "hooks", "pre-push"));
-    await assert.rejects(prepare(), /links outside the hooks directory/);
+    await assert.rejects(prepare(), /links into storage a sandbox can write/);
     rmSync(join(git, "hooks", "pre-push"));
     // Protected paths replaced by symlinks into the sandbox's own writable admin directory.
     for (const name of ["info", "logs"]) {
       renameSync(join(git, name), join(dir, `${name}.saved`));
       symlinkSync(join(git, "worktrees", "wt"), join(git, name));
-      await assert.rejects(prepare(), /must be a real directory, not a symlink/);
+      await assert.rejects(prepare(), /must be a real directory, not a symlink|links into storage a sandbox can write/);
       rmSync(join(git, name));
       renameSync(join(dir, `${name}.saved`), join(git, name));
     }
@@ -138,13 +138,25 @@ test("launch preparation refuses symlinked Git metadata and hooks linking out, a
     renameSync(join(dir, "commondir"), commondir);
     await prepare();
     assert.deepEqual(warnings, []);
+    // A hooks directory linked outside the sandbox's reach, as dotfile managers do, is fine.
+    const shared = join(dir, "shared-hooks");
+    mkdirSync(shared);
+    renameSync(join(git, "hooks"), join(dir, "hooks.saved"));
+    symlinkSync(shared, join(git, "hooks"));
+    await prepare();
+    rmSync(join(git, "hooks"));
+    renameSync(join(dir, "hooks.saved"), join(git, "hooks"));
+    // A reftable repository can't be updated from a sandbox.
+    plain(dir, "config", "--file", join(git, "config"), "extensions.refStorage", "reftable");
+    await assert.rejects(prepare(), /reftable/);
+    plain(dir, "config", "--file", join(git, "config"), "--unset", "extensions.refStorage");
     // husky-style hooks inside the checkout don't block a launch: the plugin's Git ignores them.
     plain(main, "config", "core.hooksPath", ".husky");
     await prepare();
     plain(main, "config", "core.hooksPath", join(wt, "hooks"));
     await prepare();
     assert.equal(warnings.length, 2);
-    assert.match(warnings[0]!, /core\.hooksPath "\.husky"/);
+    assert.match(warnings[0]!, /core\.hooksPath to "\.husky"/);
     // An absolute hooksPath outside the checkout, like a repository's own .git/hooks, is fine.
     plain(main, "config", "core.hooksPath", join(git, "hooks"));
     await prepare();
@@ -182,6 +194,12 @@ test("launch preparation refuses hardlinked protected files and includes a sandb
     plain(main, "config", "includeIf.onbranch:main.path", "logs/evil.cfg");
     await assert.rejects(prepare(), /includes/);
     plain(main, "config", "--unset-all", "includeIf.onbranch:main.path");
+    // An include in another workspace of the same repository, or written with ~.
+    const other = join(dir, "other");
+    plain(main, "worktree", "add", "-q", "--detach", other);
+    plain(main, "config", "include.path", join(other, "evil.cfg"));
+    await assert.rejects(prepare(), /includes/);
+    plain(main, "config", "--unset-all", "include.path");
     plain(main, "config", "include.path", join(dir, "outside.cfg"));
     await prepare();
     // A commondir planted in the main Git directory.
@@ -193,6 +211,40 @@ test("launch preparation refuses hardlinked protected files and includes a sandb
     renameSync(join(git, "worktrees", "wt"), join(git, "paseo-sandbox-reserved", "wt"));
     await assert.rejects(prepare(), /worktrees\/wt must be a real directory/);
     await prepare({ parked: true });
+  } finally {
+    process.env.HOME = home;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the daemon's Git refuses to run while a sandbox-planted symlink sits in metadata it writes in place", async () => {
+  const { dir, main, wt } = fixture();
+  const home = process.env.HOME;
+  process.env.HOME = dir;
+  try {
+    const git = join(main, ".git");
+    const target = join(dir, "bashrc");
+    writeFileSync(target, "# daemon file\n");
+    await runSafeGit(wt, ["status", "--porcelain"]);
+    for (const planted of [
+      join(git, "worktrees", "wt", "COMMIT_EDITMSG"), join(git, "worktrees", "wt", "FETCH_HEAD"),
+      join(git, "logs", "HEAD"), join(git, "logs", "refs", "heads", "feat"), join(git, "refs", "heads", "planted"),
+      join(git, "objects", "info", "alternates"),
+    ]) {
+      const saved = existsSync(planted) ? readFileSync(planted) : undefined;
+      rmSync(planted, { force: true });
+      mkdirSync(dirname(planted), { recursive: true });
+      symlinkSync(target, planted);
+      await assert.rejects(runSafeGit(wt, ["status", "--porcelain"]), /is a symlink in Git metadata/);
+      rmSync(planted);
+      if (saved) writeFileSync(planted, saved);
+    }
+    // A linked refs directory too.
+    symlinkSync(dir, join(git, "refs", "heads", "linked"));
+    await assert.rejects(runSafeGit(main, ["status", "--porcelain"]), /is a symlink in Git metadata/);
+    rmSync(join(git, "refs", "heads", "linked"));
+    await runSafeGit(wt, ["status", "--porcelain"]);
+    assert.equal(readFileSync(target, "utf8"), "# daemon file\n");
   } finally {
     process.env.HOME = home;
     rmSync(dir, { recursive: true, force: true });

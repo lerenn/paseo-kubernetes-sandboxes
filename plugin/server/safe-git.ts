@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, realpath, rename, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, realpath, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
 // Git run by the daemon in repositories a sandbox can write.
@@ -124,6 +124,45 @@ async function trustedPrograms(commonDir: string, local: Entry[]) {
   return all[id]!;
 }
 
+// Git writes some files in place, following symlinks: reflogs (appended), FETCH_HEAD, COMMIT_EDITMSG,
+// MERGE_MSG and the sequencer's files (truncated), and it creates ref and object files inside linked
+// directories. A sandbox can write a worktree's admin directory, refs and objects, so a symlink there
+// would make the daemon's Git write into any file the daemon can write. Refuse to run Git while one is
+// present; Git itself never creates them.
+async function plantedLink(gitDir: string, commonDir: string): Promise<string | undefined> {
+  const entries = async (directory: string) => (await readdir(directory).catch(() => [] as string[])).map((name) => join(directory, name));
+  const isLink = async (path: string) => (await lstat(path).catch(() => undefined))?.isSymbolicLink() ?? false;
+  // Directories Git never writes through in place (hooks, attributes, submodule and other worktrees'
+  // metadata) may legitimately be links, as dotfile managers make them.
+  const skipped = new Set(["hooks", "info", "modules", "worktrees"].map((name) => join(gitDir, name)));
+  const flat = [
+    ...(await entries(gitDir)).filter((path) => !skipped.has(path)),
+    ...(await Promise.all(["rebase-merge", "rebase-apply", "sequencer"].map((name) => entries(join(gitDir, name))))).flat(),
+    ...await entries(join(commonDir, "objects")),
+    ...await entries(join(commonDir, "objects", "pack")),
+    ...await entries(join(commonDir, "objects", "info")),
+  ];
+  for (const path of flat) if (await isLink(path)) return path;
+  // Every level of the reflog and ref trees.
+  const walk = async (directory: string): Promise<string | undefined> => {
+    for (const path of await entries(directory)) {
+      const entry = await lstat(path).catch(() => undefined);
+      if (entry?.isSymbolicLink()) return path;
+      if (entry?.isDirectory()) {
+        const found = await walk(path);
+        if (found) return found;
+      }
+    }
+    return undefined;
+  };
+  for (const directory of new Set([join(gitDir, "logs"), join(commonDir, "logs"), join(commonDir, "refs")])) {
+    if (await isLink(directory)) return directory;
+    const found = await walk(directory);
+    if (found) return found;
+  }
+  return undefined;
+}
+
 // Command-line overrides for this repository, from one read of its effective configuration.
 async function overrides(cwd: string, location: string[], allowProtocols: readonly string[], expectedCommonDir?: string) {
   const listing = await run(cwd, [...fixed, ...location, "config", "--list", "--show-scope", "--includes", "-z"], { timeoutMs: 10_000 });
@@ -141,6 +180,13 @@ async function overrides(cwd: string, location: string[], allowProtocols: readon
   // Programs are trusted only for a repository the caller identified itself: Git's own answer comes
   // from metadata files (commondir, .git) a sandbox can rewrite to point at a repository it planted.
   let known: Record<string, string[]> = {};
+  const dirs = await run(cwd, [...fixed, ...location, "rev-parse", "--absolute-git-dir", "--path-format=absolute", "--git-common-dir"],
+    { timeoutMs: 10_000 }).catch(() => "");
+  const [gitDir, commonDirectory] = dirs.split("\n");
+  if (gitDir && commonDirectory) {
+    const planted = await plantedLink(gitDir, commonDirectory);
+    if (planted) throw new Error(`${planted} is a symlink in Git metadata a sandbox can write; not running Git there. Check it and remove it on the daemon.`);
+  }
   if (expectedCommonDir) {
     const commonDir = await run(cwd, [...fixed, ...location, "rev-parse", "--path-format=absolute", "--git-common-dir"], { timeoutMs: 10_000 });
     if (await realpath(commonDir).catch(() => commonDir) !== expectedCommonDir) {

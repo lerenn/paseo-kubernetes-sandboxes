@@ -372,7 +372,12 @@ const root = profile.worktree.basePath + "/example";
 for (const [git, change] of [
   [undefined, (p) => { delete at(p, gitPath).readOnly; }],
   [undefined, (p) => { at(p, gitPath + "/objects").readOnly = true; }],
-  [undefined, (p) => { mainMounts(p).splice(mainMounts(p).indexOf(at(p, gitPath + "/logs")), 1); }],
+  [undefined, (p) => { mainMounts(p).splice(mainMounts(p).indexOf(at(p, gitPath + "/logs")), 1);
+    p.spec.volumes = p.spec.volumes.filter((v) => v.name !== "git-logs"); }],
+  [undefined, (p) => { const m = at(p, gitPath + "/logs"); m.name = "repository"; m.subPath = at(p, gitPath).subPath + "/logs";
+    p.spec.volumes = p.spec.volumes.filter((v) => v.name !== "git-logs"); }],
+  [undefined, (p) => { mainMounts(p).splice(mainMounts(p).indexOf(at(p, gitPath + "/worktrees/example/logs")), 1);
+    p.spec.volumes = p.spec.volumes.filter((v) => v.name !== "git-admin-logs"); }],
   [undefined, (p) => { at(p, gitPath + "/refs").subPath += "-elsewhere"; }],
   [undefined, (p) => { mainMounts(p).push({ name: "repository", mountPath: gitPath + "/hooks", subPath: at(p, gitPath).subPath + "/hooks" }); }],
   [undefined, (p) => { mainMounts(p).splice(mainMounts(p).indexOf(at(p, gitPath + "/worktrees")), 1);

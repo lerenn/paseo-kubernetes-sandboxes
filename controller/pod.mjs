@@ -84,10 +84,14 @@ function addMcpRelay(relay, sidecars, volumes) {
 // info/attributes, submodule repositories, a planted commondir file, other worktrees' admin
 // directories and the parked admin directories of prepared checkouts would all let a sandbox run code
 // as the daemon. So the Git directory is mounted read-only as a whole, and only what ordinary Git work
-// writes is mounted read-write over it: objects, refs and logs, and the workspace's own admin
-// directory. Other worktrees' admin directories are hidden behind a pod-local empty directory.
-export const writableGitPaths = ["objects", "refs", "logs"];
+// writes is mounted read-write over it: objects and refs, and the workspace's own admin directory.
+// Reflogs are pod-local: the daemon's Git appends to a reflog through any symlink in its path, so a
+// sandbox must never be able to place one there. Other worktrees' admin directories are hidden behind
+// a pod-local empty directory.
+export const writableGitPaths = ["objects", "refs"];
 export const gitWorktreesVolume = "git-worktrees";
+export const gitLogsVolume = "git-logs";
+export const gitAdminLogsVolume = "git-admin-logs";
 // Whether two git-admin annotations name the same admin directory: a warm pod records where it was
 // parked, a launch where it is now.
 export const sameGitAdmin = (a, b) =>
@@ -110,7 +114,7 @@ export function parseGitLayout(git, gitDir) {
       Object.keys(git).every((key) => ["layout", "admin", "parked"].includes(key))) {
     return { layout, admin: git.admin, ...(git.parked && { parked: true }) };
   }
-  throw new Error("This controller requires the workspace's Git layout. Upgrade the Paseo Kubernetes Sandbox plugin.");
+  throw new Error("This controller requires the workspace's Git layout. Upgrade the Paseo Kubernetes Sandbox plugin and the Gateway to v0.8.10 or later.");
 }
 
 export function buildPod(name, principal, profileName, profile, { root, gitDir, git }, owner, trustedMounts, optionalMounts = []) {
@@ -140,6 +144,8 @@ export function buildPod(name, principal, profileName, profile, { root, gitDir, 
     // HEAD and index live there too, so Git in the sandbox is read-mostly: no commits or fetches.
     below(worktreeMount, ".git", true);
     for (const entry of writableGitPaths) below(worktreeMount, `.git/${entry}`, false);
+    volumes.push({ name: gitLogsVolume, emptyDir: {} });
+    volumeMounts.push({ name: gitLogsVolume, mountPath: `${root}/.git/logs` });
   }
   if (!trustedMounts && gitDir !== undefined) {
     if (!profile.repository) throw new Error("This profile requires a repository volume for linked worktrees.");
@@ -177,6 +183,8 @@ export function buildPod(name, principal, profileName, profile, { root, gitDir, 
     }
     volumeMounts.push({ ...gitMount, readOnly: true });
     for (const entry of writableGitPaths) below(gitMount, entry, false);
+    volumes.push({ name: gitLogsVolume, emptyDir: {} });
+    volumeMounts.push({ name: gitLogsVolume, mountPath: `${gitDir}/logs` });
     // Other worktrees' admin directories stay out of sight, behind a pod-local empty directory, which
     // also gives the runtime somewhere to create this workspace's mount point.
     volumes.push({ name: gitWorktreesVolume, emptyDir: {} });
@@ -190,6 +198,8 @@ export function buildPod(name, principal, profileName, profile, { root, gitDir, 
     for (const file of ["commondir", "gitdir"]) {
       volumeMounts.push({ name: "repository", mountPath: `${adminPath}/${file}`, subPath: `${adminSubPath}/${file}`, readOnly: true });
     }
+    volumes.push({ name: gitAdminLogsVolume, emptyDir: {} });
+    volumeMounts.push({ name: gitAdminLogsVolume, mountPath: `${adminPath}/logs` });
     // The checkout's .git file, which would otherwise redirect the daemon's Git to any directory.
     below(worktreeMount, ".git", true);
   }

@@ -1,5 +1,5 @@
 import { lstat, mkdir, readFile, readdir, realpath, stat } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { runSafeGit } from "./safe-git.js";
 
@@ -59,13 +59,16 @@ const inside = (parent: string, path: string) => {
 // about what only Paseo's own (not yet hardened) Git could run, and creates the mounted directories
 // as the daemon user.
 // - extensions.worktreeConfig makes the sandbox's own config.worktree a writable config source.
-// - A symlink or a hardlink among the protected files and directories: the pod's read-only mount
-//   covers one name, but the daemon reaches the same file through another, possibly writable one.
-//   Likewise a hook that links outside the hooks directory.
+// - reftable repositories keep their refs in reftable/, which sandboxes can't write.
+// - A commondir file in the main Git directory sends Git in the main checkout elsewhere.
+// - A symlink or a hardlink among the protected files and directories that leads into sandbox-writable
+//   storage: the pod's read-only mount covers one name, but the daemon reaches the same file through
+//   another. Sandbox-writable storage is every checkout of the repository and the Git directory's
+//   objects, refs, logs and admin directories.
 // - An include that resolves into sandbox-writable storage.
-// - A core.hooksPath inside the checkout (relative, as husky's .husky, or absolute below the workspace)
-//   is only reported: the plugin's Git never runs hooks and the sandbox keeps using them in the pod,
-//   but Paseo's own Git would run them (see docs/git-hardening-proposal.md).
+// - core.hooksPath or core.fsmonitor in sandbox-writable storage (such as husky's .husky) is only
+//   reported: the plugin's Git never runs them and the sandbox keeps using its hooks in the pod, but
+//   Paseo's own Git would run them (see docs/git-hardening-proposal.md).
 export async function prepareGitProtection(
   { root, commonDir, layout, admin, parked = false, warn = console.error }:
   { root: string; commonDir: string; layout: GitLayout["layout"]; admin?: string; parked?: boolean; warn?: (message: string) => void },
@@ -73,31 +76,49 @@ export async function prepareGitProtection(
   if (layout === "none") return;
   // The repository's own config file and what it includes, not the hardened command line's pins.
   const config = (args: string[]) =>
-    runSafeGit(tmpdir(), ["config", "--file", join(commonDir, "config"), "--includes", ...args], { timeoutMs: 10_000 }).catch(() => "");
-  if (await config(["--bool", "--get", "extensions.worktreeConfig"]) === "true") {
+    runSafeGit(tmpdir(), ["config", "--file", join(commonDir, "config"), ...args], { timeoutMs: 10_000 }).catch(() => "");
+  if (await config(["--includes", "--bool", "--get", "extensions.worktreeConfig"]) === "true") {
     throw new Error("This repository sets extensions.worktreeConfig, which lets a sandbox write Git config the daemon " +
       "would run. Unset it (git config --unset extensions.worktreeConfig) to launch sandboxes.");
   }
-  // The checkout itself is writable from the sandbox, except a standalone checkout's read-only .git.
-  const inCheckout = (path: string) => inside(root, path) && !inside(commonDir, path);
-  const writable = [...writableGitDirectories, "worktrees", parkDirectory].map((name) => join(commonDir, name));
-  const includes = await runSafeGit(tmpdir(), ["config", "--file", join(commonDir, "config"), "--get-regexp", "^include(if\\..*)?\\.path$"],
-    { timeoutMs: 10_000 }).catch(() => "");
+  if (await config(["--includes", "--get", "extensions.refStorage"]) === "reftable") {
+    throw new Error("This repository stores refs in reftable, which sandboxes can't update. Sandboxes support the files ref storage.");
+  }
+  // Every checkout of this repository, from the admin directories' back-pointers, and the Git directory's
+  // writable parts. A standalone checkout's own .git is read-only in its pod.
+  const checkouts = new Set([root]);
+  for (const parent of ["worktrees", parkDirectory]) {
+    for (const name of await readdir(join(commonDir, parent)).catch(() => [] as string[])) {
+      const back = (await readFile(join(commonDir, parent, name, "gitdir"), "utf8").catch(() => "")).trim();
+      if (isAbsolute(back)) checkouts.add(dirname(back));
+    }
+  }
+  const gitWritable = [...writableGitDirectories, "worktrees", parkDirectory].map((name) => join(commonDir, name));
+  const expand = (path: string) => path.startsWith("~/") ? join(homedir(), path.slice(2)) : path;
+  const sandboxWritable = (path: string) => {
+    const target = expand(path);
+    return [...checkouts].some((checkout) => inside(checkout, target) && !inside(commonDir, target)) ||
+      gitWritable.some((directory) => inside(directory, target));
+  };
+  const resolved = async (path: string) => realpath(path).catch(() => path);
+  const includes = await config(["--get-regexp", "^include(if\\..*)?\\.path$"]);
   for (const line of includes.split("\n").filter(Boolean)) {
     const value = line.slice(line.indexOf(" ") + 1);
-    const target = isAbsolute(value) ? value : join(commonDir, value);
-    if (value.startsWith("~")) continue;
-    if (inCheckout(target) || writable.some((directory) => inside(directory, target))) {
+    const target = value.startsWith("~") || isAbsolute(value) ? expand(value) : join(commonDir, value);
+    if (sandboxWritable(target) || sandboxWritable(await resolved(target))) {
       throw new Error(`This repository's config includes ${value}, which a sandbox can write. Move the included file ` +
         "out of the checkouts and the Git directory's objects, refs and logs to launch sandboxes.");
     }
   }
-  const hooksPath = await config(["--get", "core.hooksPath"]);
-  if (hooksPath && !hooksPath.startsWith("~") && (!isAbsolute(hooksPath) || inCheckout(hooksPath))) {
-    warn(`Kubernetes Sandbox: ${root} uses core.hooksPath "${hooksPath}", inside the checkout a sandbox can write. ` +
-      "The plugin's Git never runs these hooks; Paseo's own Git still may, so review them before working in this " +
-      "workspace on the daemon.");
+  for (const key of ["core.hooksPath", "core.fsmonitor"]) {
+    const value = await config(["--includes", "--get", key]);
+    if (!value || value === "true" || value === "false") continue;
+    if ((!isAbsolute(value) && !value.startsWith("~")) || sandboxWritable(value)) {
+      warn(`Kubernetes Sandbox: ${root} sets ${key} to "${value}", where a sandbox can write. The plugin's Git never ` +
+        "runs it; Paseo's own Git still may, so review it before working in this workspace on the daemon.");
+    }
   }
+  const adminDir = layout === "linked" && admin ? join(commonDir, parked ? parkDirectory : "worktrees", admin) : undefined;
   for (const name of [...writableGitDirectories, ...(layout === "linked" ? ["worktrees"] : [])]) {
     await mkdir(join(commonDir, name), { recursive: true, mode: 0o700 });
   }
@@ -113,8 +134,6 @@ export async function prepareGitProtection(
     }
   };
   await expect(commonDir, "directory");
-  // A commondir file in the main Git directory sends every Git run in the main checkout to another
-  // repository; Git never writes one there.
   if (await lstat(join(commonDir, "commondir")).catch(() => undefined)) {
     throw new Error(`${join(commonDir, "commondir")} redirects this repository's Git to another directory, as a sandbox ` +
       "from before v0.8.10 could have planted. Check it, remove it on the daemon, and launch again.");
@@ -123,28 +142,33 @@ export async function prepareGitProtection(
   for (const name of [...writableGitDirectories, ...(layout === "linked" ? ["worktrees"] : [])]) {
     await expect(join(commonDir, name), "directory");
   }
-  // Directories Git reads programs or attributes from, or that hold other admin directories: if present,
-  // real directories, not links into the writable objects, refs, logs or an admin directory.
+  // Directories Git reads programs or attributes from: they may be links (dotfile managers make them),
+  // but not into sandbox-writable storage.
   for (const name of ["hooks", "info", "modules", parkDirectory]) {
-    if (await lstat(join(commonDir, name)).catch(() => undefined)) await expect(join(commonDir, name), "directory");
+    const path = join(commonDir, name);
+    const entry = await lstat(path).catch(() => undefined);
+    if (entry?.isSymbolicLink() && sandboxWritable(await resolved(path))) {
+      throw new Error(`${path} links into storage a sandbox can write. Restore a real directory on the daemon to launch sandboxes.`);
+    }
   }
-  const hooks = await realpath(join(commonDir, "hooks")).catch(() => undefined);
-  for (const hook of hooks ? await readdir(hooks) : []) {
-    const path = join(hooks!, hook);
+  const hooks = await resolved(join(commonDir, "hooks"));
+  for (const hook of await readdir(hooks).catch(() => [] as string[])) {
+    const path = join(hooks, hook);
     const entry = await lstat(path);
-    if (entry.isSymbolicLink() && dirname(await realpath(path).catch(() => "")) !== hooks) {
-      throw new Error(`The hook ${path} links outside the hooks directory, where a sandbox may write it. ` +
-        "Copy the hook into .git/hooks to launch sandboxes.");
+    if (entry.isSymbolicLink() && sandboxWritable(await resolved(path))) {
+      throw new Error(`The hook ${path} links into storage a sandbox can write. Copy the hook into .git/hooks to launch sandboxes.`);
     }
     if (entry.isFile() && entry.nlink > 1) {
       throw new Error(`The hook ${path} has other hard links, through which a sandbox could change it. ` +
         "Replace it with a single copy on the daemon to launch sandboxes.");
     }
   }
-  if (layout === "linked" && admin) {
-    const adminDir = join(commonDir, parked ? parkDirectory : "worktrees", admin);
+  if (adminDir) {
     await expect(join(root, ".git"), "file");
     await expect(adminDir, "directory");
     for (const file of ["commondir", "gitdir"]) await expect(join(adminDir, file), "file");
+    // The pod mounts a pod-local directory over the admin directory's logs; its mount point must exist.
+    await mkdir(join(adminDir, "logs"), { recursive: true, mode: 0o700 });
+    await expect(join(adminDir, "logs"), "directory");
   }
 }

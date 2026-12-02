@@ -128,32 +128,36 @@ test("the Git directory is read-only, with only objects, refs, logs and the work
   const git = "/home/paseo/src/repo/.git";
   const build = (paths) => buildPod("sbx-a", "p", "standard", profile, paths, { name: "o", uid: "u" });
   const mounts = (paths) => build(paths).spec.containers[0].volumeMounts
-    .filter(({ name }) => ["repository", "worktree", "git-worktrees"].includes(name));
+    .filter(({ name }) => ["repository", "worktree", "git-worktrees", "git-logs", "git-admin-logs"].includes(name));
   const linked = mounts({ root: "/w/a", gitDir: git, git: { layout: "linked", admin: "a" } });
   assert.deepEqual(linked, [
     { name: "worktree", mountPath: "/w/a", subPath: "trees/a" },
     { name: "repository", mountPath: "/home/paseo/src/repo", subPath: "src/repo", readOnly: true },
     { name: "repository", mountPath: git, subPath: "src/repo/.git", readOnly: true },
-    ...["objects", "refs", "logs"].map((entry) => ({ name: "repository", mountPath: `${git}/${entry}`, subPath: `src/repo/.git/${entry}` })),
+    ...["objects", "refs"].map((entry) => ({ name: "repository", mountPath: `${git}/${entry}`, subPath: `src/repo/.git/${entry}` })),
+    // Reflogs are pod-local: the daemon's Git would append through a symlink planted there.
+    { name: "git-logs", mountPath: `${git}/logs` },
     { name: "git-worktrees", mountPath: `${git}/worktrees` },
     { name: "repository", mountPath: `${git}/worktrees/a`, subPath: "src/repo/.git/worktrees/a" },
     { name: "repository", mountPath: `${git}/worktrees/a/commondir`, subPath: "src/repo/.git/worktrees/a/commondir", readOnly: true },
     { name: "repository", mountPath: `${git}/worktrees/a/gitdir`, subPath: "src/repo/.git/worktrees/a/gitdir", readOnly: true },
+    { name: "git-admin-logs", mountPath: `${git}/worktrees/a/logs` },
     { name: "worktree", mountPath: "/w/a/.git", subPath: "trees/a/.git", readOnly: true },
   ]);
   assert.deepEqual(build({ root: "/w/a", gitDir: git, git: { layout: "linked", admin: "a" } }).spec.volumes
-    .filter(({ name }) => name === "git-worktrees"), [{ name: "git-worktrees", emptyDir: {} }]);
+    .filter(({ name }) => name.startsWith("git-")), ["git-logs", "git-worktrees", "git-admin-logs"].map((name) => ({ name, emptyDir: {} })));
   // A reserved checkout's admin directory is mounted from where it is parked, at its final path.
   const parked = mounts({ root: "/w/a", gitDir: git, git: { layout: "linked", admin: "a", parked: true } });
   assert.deepEqual(parked.filter(({ mountPath }) => mountPath.startsWith(`${git}/worktrees/a`)).map(({ subPath }) => subPath), [
     "src/repo/.git/paseo-sandbox-reserved/a", "src/repo/.git/paseo-sandbox-reserved/a/commondir",
-    "src/repo/.git/paseo-sandbox-reserved/a/gitdir",
+    "src/repo/.git/paseo-sandbox-reserved/a/gitdir", undefined,
   ]);
   // A standalone checkout's .git is a read-only mount point: it can't be written or renamed away.
   assert.deepEqual(mounts({ root: "/w/a", git: { layout: "standalone" } }), [
     { name: "worktree", mountPath: "/w/a", subPath: "trees/a" },
     { name: "worktree", mountPath: "/w/a/.git", subPath: "trees/a/.git", readOnly: true },
-    ...["objects", "refs", "logs"].map((entry) => ({ name: "worktree", mountPath: `/w/a/.git/${entry}`, subPath: `trees/a/.git/${entry}` })),
+    ...["objects", "refs"].map((entry) => ({ name: "worktree", mountPath: `/w/a/.git/${entry}`, subPath: `trees/a/.git/${entry}` })),
+    { name: "git-logs", mountPath: "/w/a/.git/logs" },
   ]);
   assert.deepEqual(mounts({ root: "/w/a", git: { layout: "none" } }), [{ name: "worktree", mountPath: "/w/a", subPath: "trees/a" }]);
   const pod = build({ root: "/w/a", gitDir: git, git: { layout: "linked", admin: "a", parked: true } });

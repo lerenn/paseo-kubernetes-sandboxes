@@ -47,6 +47,8 @@ For a linked worktree, set `GIT_DIR`, `GIT_COMMON_DIR` and `GIT_WORK_TREE` to di
 
 Add `--ignore-submodules=all` to `git status` and `git diff` where submodule state isn't needed.
 
+Before running Git in a workspace, refuse while a symlink sits where Git writes in place: the worktree's admin directory (`FETCH_HEAD`, `COMMIT_EDITMSG`, `MERGE_MSG`, the sequencer's files), and the reflog, ref and object trees. Git appends to reflogs and truncates those files through symlinks, so a sandbox could otherwise make Paseo write into any file the daemon can write. `runSafeGit` does this check.
+
 ## Not covered by command-line config
 
 - Repository-config filters (`filter.<driver>.clean`, `smudge`, `process`) and URL-scoped credential helpers (`credential.<url>.helper`) can't be reset generically. The read-only repository config, the protected `.git` pointer and refusing `extensions.worktreeConfig` remove the ways a sandbox could define them.

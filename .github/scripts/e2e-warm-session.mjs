@@ -344,6 +344,8 @@ async function gitChecks(id, port, root, name) {
     done
     mv ${gitDir} ${gitDir}.moved 2>/dev/null && echo "git-dir-movable"
     mkdir -p ${gitDir}/worktrees/${planted} 2>/dev/null
+    ln -s /tmp/x ${gitDir}/logs/${planted} 2>/dev/null
+    ln -s /tmp/x ${gitDir}/worktrees/${name}/logs/${planted} 2>/dev/null
     git config core.hooksPath /tmp 2>/dev/null && echo "config-writable"
     echo change >> README && git add -f README &&
       git -c user.email=s@example.invalid -c user.name=s commit -qm sandbox && echo committed
@@ -354,7 +356,9 @@ async function gitChecks(id, port, root, name) {
   assert.deepEqual(result.stdout.trim().split("\n"), ["committed", "fetched", "branched", "status-ok"],
     `${id}: the sandbox can't write the Git directory and can still commit, fetch and branch`);
   // Other worktrees' admin directories are a pod-local directory: nothing planted there reaches the daemon.
-  assert.equal(git(`test -e .git/worktrees/${planted} && echo present || echo absent`), "absent");
+  // Reflogs are pod-local too: a symlink planted there never reaches the daemon's Git.
+  assert.equal(git(`for p in .git/worktrees/${planted} .git/logs/${planted} .git/worktrees/${name}/logs/${planted}; do
+    test -e "$p" -o -L "$p" && echo "present $p"; done; echo checked`), "checked");
   console.log(`${id}: sandbox Git metadata protected; commit, fetch and branch work`);
 }
 

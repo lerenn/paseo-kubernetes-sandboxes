@@ -62,16 +62,19 @@ spec:
       expression: >-
         variables.gitLayout == 'linked' ?
           [['repository', string(variables.repositoryPath), string(variables.repositoryPath).substring(size('/shared/')), 'ro']] +
-          ['objects', 'refs', 'logs'].map(e, ['repository', string(variables.repositoryPath) + '/' + e,
+          ['objects', 'refs'].map(e, ['repository', string(variables.repositoryPath) + '/' + e,
             string(variables.repositoryPath).substring(size('/shared/')) + '/' + e, 'rw']) +
-          [['git-worktrees', string(variables.repositoryPath) + '/worktrees', '', 'rw'],
+          [['git-logs', string(variables.repositoryPath) + '/logs', '', 'rw'],
+           ['git-worktrees', string(variables.repositoryPath) + '/worktrees', '', 'rw'],
+           ['git-admin-logs', string(variables.gitAdminPath) + '/logs', '', 'rw'],
            ['repository', string(variables.gitAdminPath), string(variables.repositoryPath).substring(size('/shared/')) + '/' + string(variables.gitAdmin), 'rw']] +
           ['commondir', 'gitdir'].map(e, ['repository', string(variables.gitAdminPath) + '/' + e,
             string(variables.repositoryPath).substring(size('/shared/')) + '/' + string(variables.gitAdmin) + '/' + e, 'ro']) +
           [['worktree', string(variables.workspacePath) + '/.git', string(variables.workspacePath).substring(size('/shared/')) + '/.git', 'ro']] :
         variables.gitLayout == 'standalone' ?
-          [['worktree', string(variables.workspacePath) + '/.git', string(variables.workspacePath).substring(size('/shared/')) + '/.git', 'ro']] +
-          ['objects', 'refs', 'logs'].map(e, ['worktree', string(variables.workspacePath) + '/.git/' + e,
+          [['worktree', string(variables.workspacePath) + '/.git', string(variables.workspacePath).substring(size('/shared/')) + '/.git', 'ro'],
+           ['git-logs', string(variables.workspacePath) + '/.git/logs', '', 'rw']] +
+          ['objects', 'refs'].map(e, ['worktree', string(variables.workspacePath) + '/.git/' + e,
             string(variables.workspacePath).substring(size('/shared/')) + '/.git/' + e, 'rw']) :
         []
   validations:
@@ -166,10 +169,11 @@ spec:
           variables.workspaceMount &&
           (variables.repositoryPath == '' || variables.repositoryMount) &&
           variables.gitLayoutValid &&
-          size(variables.pod.volumes) == (variables.repositoryPath == '' ? 5 : 7) +
+          size(variables.pod.volumes) == (variables.repositoryPath == '' ? (variables.gitLayout == 'standalone' ? 6 : 5) : 9) +
             (size(variables.sharedHomeMounts) == 0 ? 0 : 1) &&
           variables.pod.volumes.all(v,
-            (v.name == 'git-worktrees' && variables.gitLayout == 'linked' && has(v.emptyDir) &&
+            (((v.name in ['git-worktrees', 'git-admin-logs'] && variables.gitLayout == 'linked') ||
+              (v.name == 'git-logs' && variables.gitLayout in ['linked', 'standalone'])) && has(v.emptyDir) &&
               (!has(v.emptyDir.medium) || v.emptyDir.medium == '') && !has(v.emptyDir.sizeLimit)) ||
             (v.name == 'mcp-relay' && has(v.secret) && v.secret.secretName == variables.mcpRelayCA &&
               has(v.secret.items) && size(v.secret.items) == 1 &&
@@ -244,7 +248,7 @@ spec:
                  m.subPath == variables.sharedHomeMounts[m.mountPath][0] &&
                  (has(m.readOnly) && m.readOnly) == (variables.sharedHomeMounts[m.mountPath][1] == 'ro'))) &&
               (variables.repositoryPath == '' || (
-                c.volumeMounts.filter(m, m.name == 'repository').size() == 8 &&
+                c.volumeMounts.filter(m, m.name == 'repository').size() == 7 &&
                 c.volumeMounts.exists(m, m.name == 'repository' &&
                   m.mountPath == variables.repositoryPath.substring(0, size(variables.repositoryPath) - 5) && has(m.subPath) &&
                   m.subPath == variables.repositoryPath.substring(size('/shared/'), size(variables.repositoryPath) - 5) &&
