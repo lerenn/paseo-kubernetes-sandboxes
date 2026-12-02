@@ -63,3 +63,58 @@ test("selective home mounts remain in main for Standard and Docker", () => {
   }
   assert.ok(!build("standard").spec.volumes.some(({ name }) => name === "shared-home"));
 });
+
+test("linked worktrees also mount their source checkout read-only, below the writable .git", async () => {
+  const { buildPod } = await import("./pod.mjs");
+  for (const repository of [
+    { claimName: "repos", basePath: "/home/paseo/src", subPath: "src" },
+    { claimName: "repos", basePath: "/home/paseo/src", subPath: "src", pathDepth: 4 },
+    { claimName: "repos", basePath: "/home/paseo/src" },
+  ]) {
+    const profile = { image: "i", worktree: { claimName: "wt", basePath: "/home/paseo/.paseo/worktrees" }, repository };
+    const pod = buildPod("sbx-a", "p", "standard", profile,
+      { root: "/home/paseo/.paseo/worktrees/abc/w", gitDir: "/home/paseo/src/github.com/org/repo/.git" }, { name: "o", uid: "u" });
+    const mounts = pod.spec.containers[0].volumeMounts.filter(({ name }) => name === "repository");
+    const prefix = repository.subPath ? "src/" : "";
+    assert.deepEqual(mounts, [
+      { name: "repository", mountPath: "/home/paseo/src/github.com/org/repo", subPath: `${prefix}github.com/org/repo`, readOnly: true },
+      { name: "repository", mountPath: "/home/paseo/src/github.com/org/repo/.git", subPath: `${prefix}github.com/org/repo/.git` },
+    ]);
+    assert.equal(pod.spec.volumes.filter(({ name }) => name === "repository").length, 1);
+  }
+});
+
+test("the source checkout is not mounted when it would expose a whole volume or other checkouts", () => {
+  const sourceMounts = (profile, root, gitDir) => buildPod("sbx-a", "p", "standard", { image: "i", ...profile },
+    { root, gitDir }, { name: "o", uid: "u" }).spec.containers[0].volumeMounts
+    .filter(({ name, readOnly }) => name === "repository" && readOnly);
+  // .git directly at the repository base with no volume subPath: the whole PVC.
+  assert.deepEqual(sourceMounts({
+    worktree: { claimName: "wt", basePath: "/w" }, repository: { claimName: "repos", basePath: "/home/paseo/src/repo" },
+  }, "/w/a/b", "/home/paseo/src/repo/.git"), []);
+  // Worktrees kept inside the repository.
+  assert.deepEqual(sourceMounts({
+    worktree: { claimName: "repos", basePath: "/home/paseo/src/repo/.worktrees", subPath: "repo/.worktrees" },
+    repository: { claimName: "repos", basePath: "/home/paseo/src", subPath: "" },
+  }, "/home/paseo/src/repo/.worktrees/w", "/home/paseo/src/repo/.git"), []);
+  // The same claim backs both, with the worktree tree below the source checkout on the PVC.
+  assert.deepEqual(sourceMounts({
+    worktree: { claimName: "data", basePath: "/w", subPath: "src/repo/trees" },
+    repository: { claimName: "data", basePath: "/home/paseo/src", subPath: "src" },
+  }, "/w/a", "/home/paseo/src/repo/.git"), []);
+  // A broader mapping that only contains the checkout (an ancestor) exposes nothing extra: mounted.
+  assert.equal(sourceMounts({
+    worktree: { claimName: "wt", basePath: "/home/paseo", subPath: "home" },
+    repository: { claimName: "repos", basePath: "/home/paseo/src", subPath: "src" },
+  }, "/home/paseo/.paseo/worktrees/a/b", "/home/paseo/src/repo/.git").length, 1);
+  // Docker profiles fail clearly instead of a generic admission denial.
+  assert.throws(() => buildPod("sbx-a", "p", "docker", {
+    image: "i", docker: { enabled: true, image: "d" },
+    worktree: { claimName: "wt", basePath: "/w" }, repository: { claimName: "repos", basePath: "/home/paseo/src/repo" },
+  }, { root: "/w/a/b", gitDir: "/home/paseo/src/repo/.git" }, { name: "o", uid: "u" }), /cannot launch it/);
+  // Separate storage: mounted.
+  assert.equal(sourceMounts({
+    worktree: { claimName: "data", basePath: "/w", subPath: "worktrees" },
+    repository: { claimName: "data", basePath: "/home/paseo/src", subPath: "src" },
+  }, "/w/a", "/home/paseo/src/repo/.git").length, 1);
+});

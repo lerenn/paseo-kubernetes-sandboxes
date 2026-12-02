@@ -2,7 +2,7 @@ import { sessionFinalizer, sessionMappings, sessionSlotSubPath, sessionMount, se
 import { readFileSync } from "node:fs";
 import { mountMappings } from "./profile-mounts.mjs";
 import { relayShape } from "./mcp-relay.mjs";
-import { podProfileRevision, sharedHomeVolume, volumeSubPath } from "./policy.mjs";
+import { pathsOverlap, podProfileRevision, sharedHomeVolume, volumeSubPath } from "./policy.mjs";
 
 const dockerShape = JSON.parse(readFileSync(new URL(
   "../charts/paseo-sandboxes/files/docker-sidecar.json", import.meta.url), "utf8"));
@@ -102,6 +102,34 @@ export function buildPod(name, principal, profileName, profile, { root, gitDir }
       throw new Error("Expected a separate Git metadata directory ending in /.git.");
     }
     mount("repository", profile.repository, gitDir);
+    // The source checkout ($PASEO_SOURCE_CHECKOUT_PATH, the directory holding .git): setup and
+    // teardown scripts run from it. Read-only, from the same volume, mounted before the
+    // read-write .git it contains.
+    // Skipped when it would expose more than one checkout: the whole repository volume, or a
+    // tree that also holds worktrees, the shared home or other mapped storage.
+    const gitMount = volumeMounts.pop();
+    const sourcePath = gitDir.slice(0, -"/.git".length);
+    const sourceSubPath = gitMount.subPath.slice(0, -"/.git".length);
+    const claim = profile.repository.claimName;
+    // Exposure is what the checkout's directory contains: another mapping at or below it, on the
+    // filesystem or on the same claim. A same-claim mapping of the whole volume may hold anything.
+    const inside = (parent, path) => path === parent || path.startsWith(parent + "/");
+    const sharesStorage = ({ claimName, subPath, basePath, mountPath }) =>
+      ((basePath ?? mountPath) && inside(sourcePath, basePath ?? mountPath)) ||
+      (claimName === claim && (!subPath || inside(sourceSubPath, subPath)));
+    const others = [
+      profile.worktree,
+      ...(profile.sharedHome?.mounts ?? []).map((entry) => ({ ...entry, claimName: profile.sharedHome.claimName })),
+      ...optionalMounts,
+    ];
+    if (gitMount.subPath.endsWith("/.git") && sourceSubPath && !pathsOverlap(sourcePath, root) &&
+        !others.some(sharesStorage)) {
+      volumeMounts.push({ name: "repository", mountPath: sourcePath, subPath: sourceSubPath, readOnly: true });
+    } else if (profile.docker?.enabled) {
+      // The Docker admission policy requires the source checkout mount; say why instead of a denial.
+      throw new Error("The source checkout overlaps mapped storage or is a whole volume; this Docker profile cannot launch it.");
+    }
+    volumeMounts.push(gitMount);
   }
   if (profile.sharedHome) {
     const { claimName, mounts } = profile.sharedHome;
@@ -172,6 +200,14 @@ export function requiredProfileMounts(profile) {
       label, source: pvcSource(claimName, subPath), destination: basePath,
       access: "rw", container, mapping: true,
     })));
+  // Each linked worktree's source checkout, the directory holding its .git, is mounted read-only.
+  if (profile.repository) {
+    const { claimName, subPath, basePath } = profile.repository;
+    rows.push({
+      label: "Source checkout", source: pvcSource(claimName, subPath ? `${subPath}/…` : "…"), destination: `${basePath}/…`,
+      access: "ro", container: "main", mapping: true,
+    });
+  }
   // Use the pod builder for fixed volumes, omitting workspace-dependent mounts.
   const fixedProfile = { ...profile, docker: undefined };
   const { spec } = buildPod("inventory", "inventory", "inventory", fixedProfile, { root: "/" },
