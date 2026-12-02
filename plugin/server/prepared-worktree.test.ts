@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { test } from "node:test";
@@ -271,7 +271,7 @@ test("refresh follows a moved base without unparking the reservation for long or
   }
 });
 
-test("when the base cannot be updated in place the reservation and its pod are kept", async () => {
+test("when the base cannot be updated in place the reservation and its pod are kept", { skip: process.getuid?.() === 0 }, async () => {
   const f = await fixture();
   try {
     const store = createReservationStore(f.base);
@@ -286,6 +286,15 @@ test("when the base cannot be updated in place the reservation and its pod are k
     }
     assert.deepEqual(store.list().map((r) => [r.id, r.phase, r.commit]), [[reserved.id, "ready", reserved.commit]]);
     assert.deepEqual(listed(f.git), [f.repo], "re-parked");
+    // The failed target is not retried on every pass.
+    execFileSync("chmod", ["0555", reserved.path]);
+    try {
+      await store.refresh(reserved.id);
+    } finally {
+      execFileSync("chmod", ["0755", reserved.path]);
+    }
+    assert.equal(store.list()[0]?.failedTarget, f.git("rev-parse", "main"));
+    assert.equal(store.list()[0]?.phase, "ready");
     assert.equal(f.git("branch", "--list", "feature"), "");
     // Once writable again, the next claim follows the base in place.
     assert.equal((await store.claim(f.request("feature")))?.path, reserved.path);
@@ -294,37 +303,51 @@ test("when the base cannot be updated in place the reservation and its pod are k
   }
 });
 
-test("legacy prepared checkouts are removed only when unused, unchanged and pushed", async () => {
+test("legacy prepared checkouts are removed only with proof they were never claimed, and only when unused, unchanged and pushed", async () => {
   const f = await fixture();
   try {
     const store = createReservationStore(f.base);
     const project = join(f.base, projectHash(f.repo));
+    const stateRoot = join(f.root, "home");
     await mkdir(project, { recursive: true });
-    f.git("update-ref", "refs/remotes/origin/main", "main");
-    await writeFile(join(f.repo, ".gitignore"), "node_modules/\n");
+    await writeFile(join(f.repo, ".gitignore"), "node_modules/\n.env\n");
     f.git("add", ".gitignore");
     f.git("-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-qm", "ignore");
     f.git("update-ref", "refs/remotes/origin/main", "main");
     const legacy = (n: number) => `paseo-prepared-0000000${n}-0000-4000-8000-000000000000`;
-    for (let n = 1; n <= 6; n++) f.git("worktree", "add", "-q", "-b", legacy(n), join(project, legacy(n)), "main");
     const path = (n: number) => join(project, legacy(n));
-    // 1: unused, only ignored setup output -> removed.
+    for (let n = 1; n <= 9; n++) if (n !== 7) f.git("worktree", "add", "-q", "-b", legacy(n), path(n), "main");
+    // v0.6 records: unclaimed evidence for 1-7 and 9, a claim receipt for 8.
+    const records = join(stateRoot, ".prepared-worktree-abc");
+    await mkdir(records, { recursive: true });
+    for (const n of [1, 2, 3, 4, 5, 6, 7, 9]) {
+      await writeFile(join(records, n === 1 ? "ready.json" : `retired-${legacy(n)}.json`), JSON.stringify({ branch: legacy(n), commit: "c" }));
+    }
+    await writeFile(join(records, "claimed-key.json"), JSON.stringify({ branch: legacy(8), commit: "c" }));
+    // 1: unused, only ignored dependency output -> removed.
     await mkdir(join(path(1), "node_modules"));
     await writeFile(join(path(1), "node_modules", "x"), "x");
-    // 2: a workspace's directory -> kept.
+    // 2: a workspace's directory (listed through a symlinked path) -> kept.
+    await symlink(path(2), join(f.root, "alias"));
     // 3: has a change -> kept.
     await writeFile(join(path(3), "work.txt"), "user work");
-    // 4: renamed branch (claimed and used) -> kept.
+    // 4: renamed branch -> kept.
     f.git("-C", path(4), "branch", "-m", "my-feature");
     // 5: a local commit on no remote branch -> kept.
     await writeFile(join(path(5), "file"), "local");
     f.git("-C", path(5), "-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-qam", "local");
     // 6: directory deleted by hand, metadata left behind -> metadata removed.
     await rm(path(6), { recursive: true, force: true });
-    // An unregistered leftover directory -> kept.
-    await mkdir(join(project, legacy(7)));
+    // 7: an unregistered leftover directory -> kept.
+    await mkdir(path(7));
+    // 8: a claimed v0.6 workspace: own branch, clean, pushed, but missing from the workspace list -> kept.
+    // 9: an ignored .env (possible secrets or user data) -> kept.
+    await writeFile(join(path(9), ".env"), "TOKEN=x");
+    // 10 (no record at all) -> kept.
+    const unrecorded = join(project, "paseo-prepared-00000010-0000-4000-8000-000000000000");
+    f.git("worktree", "add", "-q", "-b", basename(unrecorded), unrecorded, "main");
 
-    const result = await store.sweepLegacy(f.repo, [path(2), f.repo]);
+    const result = await store.sweepLegacy(f.repo, [join(f.root, "alias"), f.repo], stateRoot);
     assert.deepEqual(result.removed, [path(1)]);
     assert.deepEqual(Object.fromEntries(result.kept.map(({ path: p, reason }) => [basename(p), reason])), {
       [legacy(2)]: "used by a workspace",
@@ -332,12 +355,66 @@ test("legacy prepared checkouts are removed only when unused, unchanged and push
       [legacy(4)]: "not on its own prepared branch",
       [legacy(5)]: "has commits on no remote branch",
       [legacy(7)]: "not a registered Git worktree",
+      [legacy(8)]: "claimed by a v0.6 workspace",
+      [legacy(9)]: "has ignored files other than dependencies or build output",
+      [basename(unrecorded)]: "no v0.6 record shows it was never claimed",
     });
     assert.equal(await exists(path(1)), false);
     assert.equal(f.git("branch", "--list", legacy(1)), "");
     assert.equal(await readFile(join(path(3), "work.txt"), "utf8"), "user work");
+    assert.equal(await readFile(join(path(9), ".env"), "utf8"), "TOKEN=x");
     assert.ok(!listed(f.git).includes(path(6)));
-    assert.deepEqual(listed(f.git).sort(), [f.repo, path(2), path(3), path(4), path(5)].sort());
+    assert.deepEqual(listed(f.git).sort(), [f.repo, path(2), path(3), path(4), path(5), path(8), path(9), unrecorded].sort());
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("refresh never exposes the reservation to git worktree list and recovers from a crash", async () => {
+  const f = await fixture();
+  try {
+    const store = createReservationStore(f.base);
+    const reserved = (await store.prepare("project", f.repo, "main", null))!;
+    const moved = await commitOnMain(f, "second");
+    // Poll the worktree list while the refresh runs.
+    let visible = false;
+    let done = false;
+    const watcher = (async () => {
+      while (!done) {
+        if (listed(f.git).includes(reserved.path)) visible = true;
+        await new Promise((r) => setTimeout(r, 1));
+      }
+    })();
+    await store.refresh(reserved.id);
+    done = true;
+    await watcher;
+    assert.equal(visible, false);
+    assert.equal(store.list()[0]?.commit, moved);
+
+    // Crash mid-refresh: the record says refreshing towards a newer commit that was applied.
+    const third = await commitOnMain(f, "third");
+    execFileSync("git", ["-C", reserved.path, "--git-dir", join(f.repo, ".git", "paseo-sandbox-reserved", reserved.id),
+      "--work-tree", reserved.path, "checkout", "--detach", "--quiet", third]);
+    const records = join(f.base, ".sandbox-reservations");
+    await writeFile(join(records, `${reserved.id}.json`), JSON.stringify({ ...store.list()[0], phase: "refreshing", target: third }));
+    const restarted = createReservationStore(f.base);
+    await restarted.load();
+    assert.deepEqual(restarted.list().map((r) => [r.phase, r.commit, r.target]), [["ready", third, undefined]]);
+    assert.equal((await restarted.claim(f.request("feature")))?.path, reserved.path);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("a claim during a refresh waits for it and adopts the refreshed checkout", async () => {
+  const f = await fixture();
+  try {
+    const store = createReservationStore(f.base);
+    const reserved = (await store.prepare("project", f.repo, "main", null))!;
+    const moved = await commitOnMain(f, "second");
+    const [, claimed] = await Promise.all([store.refresh(reserved.id), store.claim(f.request("feature"))]);
+    assert.equal(claimed?.path, reserved.path);
+    assert.equal(f.git("-C", reserved.path, "rev-parse", "HEAD"), moved);
   } finally {
     await f.cleanup();
   }

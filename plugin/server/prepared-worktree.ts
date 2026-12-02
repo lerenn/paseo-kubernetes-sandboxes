@@ -18,6 +18,8 @@ import type { PluginWorktreeCreateInput } from "@getpaseo/plugin/server";
 const exec = promisify(execFile);
 const id = /^[0-9a-f]{32}$/;
 const parkDirectory = "paseo-sandbox-reserved";
+// Ignored output a project setup script regenerates; anything else (such as .env) may be user data.
+const disposable = /^(?:[^/]+\/)*(?:node_modules|\.venv|venv|__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache|\.turbo|\.next|\.cache|dist|build|target|coverage)(?:\/|$)/;
 const legacyName = /^paseo-prepared-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 export type PoolKey = { connectionId: string; profile: string };
@@ -34,6 +36,10 @@ export type Reservation = {
   phase: Phase;
   created: number;
   claimedAt?: number;
+  // A base commit the checkout could not move to in place; skipped until the base moves again.
+  failedTarget?: string;
+  // The commit a persisted refresh is moving to, for recovery after a crash.
+  target?: string;
   // Claimed by a workspace whose Execution is not this reservation's pool: its warm pod is not wanted.
   released?: boolean;
 };
@@ -116,10 +122,22 @@ export function createReservationStore(worktreesBase: string) {
     return pointer.trim() === `gitdir: ${admin(r)}`;
   }
 
-  async function untouched(r: Reservation) {
-    return !await git(r.path, "symbolic-ref", "-q", "HEAD").catch(() => "") &&
-      await git(r.path, "rev-parse", "HEAD") === r.commit &&
-      await git(r.path, "status", "--porcelain", "--untracked-files=all", "--ignored") === "";
+  // Git in the checkout: through its registered metadata, or through the parked metadata so a
+  // reserved checkout never appears in `git worktree list` (and Paseo's creation snapshot).
+  const inCheckout = (r: Reservation, parkedState: boolean, ...args: string[]) => parkedState
+    ? git(r.path, "--git-dir", parked(r), "--work-tree", r.path, ...args)
+    : git(r.path, ...args);
+
+  async function untouched(r: Reservation, parkedState = false, commit = r.commit) {
+    return !await inCheckout(r, parkedState, "symbolic-ref", "-q", "HEAD").catch(() => "") &&
+      await inCheckout(r, parkedState, "rev-parse", "HEAD") === commit &&
+      await inCheckout(r, parkedState, "status", "--porcelain", "--untracked-files=all", "--ignored") === "";
+  }
+
+  async function parkedOwned(r: Reservation) {
+    if (await realpath(r.path).catch(() => undefined) !== r.path || await exists(admin(r))) return false;
+    const pointer = await readFile(join(parked(r), "gitdir"), "utf8").catch(() => "");
+    return pointer.trim() === join(r.path, ".git") && await owned(r);
   }
 
   async function unpark(r: Reservation) {
@@ -133,37 +151,46 @@ export function createReservationStore(worktreesBase: string) {
   // Moves an unparked, untouched checkout to another commit of its base, in place: same path,
   // inode and reservation, so a warm pod mounting it stays valid. On failure the checkout is put
   // back on its recorded commit; the caller re-checks it before using or parking it again.
-  async function moveTo(r: Reservation, commit: string) {
+  async function moveTo(r: Reservation, commit: string, parkedState: boolean) {
     try {
       await git(r.repo, "cat-file", "-e", `${commit}^{commit}`);
-      await git(r.path, "checkout", "--detach", "--quiet", commit);
-      const moved = { ...r, commit };
-      if (!await untouched(moved)) throw new Error("The updated checkout is not clean.");
+      await inCheckout(r, parkedState, "checkout", "--detach", "--quiet", commit);
+      if (!await untouched(r, parkedState, commit)) throw new Error("The updated checkout is not clean.");
       r.commit = commit;
+      delete r.failedTarget;
       return true;
     } catch {
-      await git(r.path, "checkout", "--detach", "--force", "--quiet", r.commit).catch(() => undefined);
+      // Callers verify the checkout is untouched under the reservation lock right before moving it,
+      // so any difference now comes from this partial checkout (git can exit 0 after failing to
+      // write a file). Restoring the recorded commit by force discards only that; the caller's
+      // checks still retain the checkout if it is not clean afterwards.
+      await inCheckout(r, parkedState, "checkout", "--detach", "--force", "--quiet", r.commit).catch(() => undefined);
+      r.failedTarget = commit;
       return false;
     }
   }
 
   // Keeps a reserved checkout on the current commit of its base without touching its warm pod.
+  // The checkout stays parked throughout, so Paseo never sees it as an existing worktree.
   async function refresh(r: Reservation) {
     if (r.phase !== "ready") return;
     const target = await resolveCommit(r.repo, r.ref).catch(() => "");
-    if (!target || target === r.commit) return;
-    r.phase = "refreshing";
+    if (!target || target === r.commit || target === r.failedTarget) return;
+    let healthy = false;
     try {
-      if (!await owned(r) || !await unpark(r) || !await untouched(r)) throw new Error("Reservation changed.");
-      await moveTo(r, target);
-      if (!await untouched(r)) throw new Error("Reservation changed.");
-      await rename(admin(r), parked(r));
-      r.phase = "ready";
+      if (!await parkedOwned(r) || !await untouched(r, true)) throw new Error("Reservation changed.");
+      r.phase = "refreshing";
+      r.target = target;
       await save(r);
+      await moveTo(r, target, true);
+      healthy = await untouched(r, true);
     } catch {
-      r.phase = "ready";
-      await retire(r);
+      // Checked below.
     }
+    r.phase = "ready";
+    delete r.target;
+    if (!healthy) return retire(r);
+    await save(r).catch(() => undefined);
   }
 
   // Removes an unclaimed checkout only while it is still exactly what was prepared.
@@ -213,12 +240,38 @@ export function createReservationStore(worktreesBase: string) {
     }
   }
 
+  // v0.6 kept one record per checkout under <PASEO_HOME>/.prepared-worktree-<hash>/: ready.json,
+  // retired-<branch>.json and failed-<branch>.json for unclaimed checkouts, claimed-<key>.json once
+  // a workspace adopted one (its branch was never renamed).
+  async function legacyRecords(stateRoot: string) {
+    const claimed = new Set<string>();
+    const unclaimed = new Set<string>();
+    for (const directory of await readdir(stateRoot).catch(() => [] as string[])) {
+      if (!directory.startsWith(".prepared-worktree-")) continue;
+      for (const name of await readdir(join(stateRoot, directory)).catch(() => [] as string[])) {
+        if (!name.endsWith(".json")) continue;
+        const branch = await readFile(join(stateRoot, directory, name), "utf8")
+          .then((text) => (JSON.parse(text) as { branch?: unknown }).branch, () => undefined);
+        if (typeof branch !== "string" || !legacyName.test(branch)) continue;
+        (name.startsWith("claimed-") ? claimed : unclaimed).add(branch);
+      }
+    }
+    return { claimed, unclaimed };
+  }
+
   // Checkouts prepared by v0.6.x (`<worktrees>/<project>/paseo-prepared-<uuid>` on a branch of the
   // same name). A claimed one became its workspace's directory, so the name alone proves nothing.
-  // Remove one only when no workspace uses it, it is still on its own branch, it has no tracked or
-  // untracked changes (ignored setup output is fine), and its commit is on a remote-tracking branch.
-  async function sweepLegacy(repo: string, workspaceDirectories: readonly string[]) {
+  // Remove one only with positive evidence it was never claimed (a v0.6 unclaimed record and no
+  // claim receipt), when no workspace uses it, it is still on its own branch, it has no changes,
+  // its ignored files are only dependency or build output, and its commit is on a remote branch.
+  async function sweepLegacy(repo: string, workspaceDirectories: readonly string[], stateRoot: string) {
     const result = { removed: [] as string[], kept: [] as { path: string; reason: string }[] };
+    const records = await legacyRecords(stateRoot);
+    const used = new Set<string>();
+    for (const directory of workspaceDirectories) {
+      used.add(directory);
+      used.add(await realpath(directory).catch(() => directory));
+    }
     const commonDir = await realpath(await git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"));
     const projectDirectory = join(worktreesBase, projectHash(dirname(commonDir)));
     const names = (await readdir(projectDirectory).catch(() => [] as string[])).filter((name) => legacyName.test(name));
@@ -236,16 +289,21 @@ export function createReservationStore(worktreesBase: string) {
       const path = join(projectDirectory, name);
       const keep = (reason: string) => result.kept.push({ path, reason });
       try {
-        if (workspaceDirectories.some((directory) => directory === path || directory.startsWith(path + "/"))) {
+        if ([...used].some((directory) => directory === path || directory.startsWith(path + "/"))) {
           keep("used by a workspace");
           continue;
         }
+        if (records.claimed.has(name)) { keep("claimed by a v0.6 workspace"); continue; }
+        if (!records.unclaimed.has(name)) { keep("no v0.6 record shows it was never claimed"); continue; }
         if (await realpath(path) !== path) { keep("not a plain directory"); continue; }
         const entry = entries.get(path);
         if (!entry) { keep("not a registered Git worktree"); continue; }
         if (entry.locked) { keep("locked worktree"); continue; }
         if (entry.branch !== `refs/heads/${name}`) { keep("not on its own prepared branch"); continue; }
         if (await git(path, "status", "--porcelain", "--untracked-files=all") !== "") { keep("has changes"); continue; }
+        const ignored = (await git(path, "status", "--porcelain", "--ignored=matching", "--untracked-files=all"))
+          .split("\n").filter((line) => line.startsWith("!! ")).map((line) => line.slice(3));
+        if (ignored.some((file) => !disposable.test(file))) { keep("has ignored files other than dependencies or build output"); continue; }
         if (!await git(repo, "branch", "-r", "--contains", entry.head)) { keep("has commits on no remote branch"); continue; }
         await git(repo, "worktree", "remove", "--force", path);
         await git(repo, "branch", "-D", name);
@@ -281,7 +339,7 @@ export function createReservationStore(worktreesBase: string) {
       // Paseo fetches the base just before creating the worktree; follow it in place so the
       // same checkout, and the same warm pod, serve the new base.
       const target = await resolveCommit(r.repo, r.ref);
-      if (target !== r.commit && !await moveTo(r, target)) throw new Error("The base could not be updated in place.");
+      if (target !== r.commit && !await moveTo(r, target, false)) throw new Error("The base could not be updated in place.");
       await git(r.path, "switch", "--quiet", "--no-track", "-c", request.branch);
       r.phase = "claimed";
       r.claimedAt = Date.now();
@@ -315,7 +373,8 @@ export function createReservationStore(worktreesBase: string) {
       return r ? locked(r.id, () => refresh(r)) : Promise.resolve();
     },
 
-    sweepLegacy: (repo: string, workspaceDirectories: readonly string[]) => sweepLegacy(repo, workspaceDirectories),
+    sweepLegacy: (repo: string, workspaceDirectories: readonly string[], stateRoot: string) =>
+      sweepLegacy(repo, workspaceDirectories, stateRoot),
 
     async load() {
       const names = await readdir(recordsDirectory).catch(() => [] as string[]);
@@ -326,6 +385,17 @@ export function createReservationStore(worktreesBase: string) {
           if (r.id !== name.slice(0, -5) || r.path !== join(worktreesBase, projectHash(dirname(r.commonDir)), r.id)) continue;
           reservations.set(r.id, r);
           if (r.phase === "preparing") await retire(r);
+          // A refresh interrupted by a crash: keep the checkout if it is on either commit, untouched.
+          if (r.phase === "refreshing") {
+            const target = r.target;
+            r.phase = "ready";
+            delete r.target;
+            if (target && await parkedOwned(r).catch(() => false) && await untouched(r, true, target).catch(() => false)) {
+              r.commit = target;
+            }
+            if (await parkedOwned(r).catch(() => false) && await untouched(r, true).catch(() => false)) await save(r);
+            else await retire(r);
+          }
           // A claim interrupted after the branch was created belongs to its workspace.
           if (r.phase === "claiming") {
             const branch = await git(r.path, "symbolic-ref", "-q", "HEAD").catch(() => "");
@@ -389,7 +459,7 @@ export function createReservationStore(worktreesBase: string) {
       if (await git(request.sourceCheckout, "show-ref", "--verify", "--quiet", `refs/heads/${request.branch}`)
         .then(() => true, () => false)) return;
       const candidates = [...reservations.values()].filter((r) =>
-        r.phase === "ready" && r.repo === request.sourceCheckout && r.ref === request.baseRef);
+        (r.phase === "ready" || r.phase === "refreshing") && r.repo === request.sourceCheckout && r.ref === request.baseRef);
       const rank = (r: Reservation) => prefer === undefined ? 0 :
         JSON.stringify(r.pool) === JSON.stringify(prefer) ? 0 : r.pool === null ? 1 : 2;
       candidates.sort((a, b) => rank(a) - rank(b) || a.created - b.created);

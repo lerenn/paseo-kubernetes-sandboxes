@@ -110,6 +110,8 @@ export function createWarmPlanner(options: {
 
   async function reconcile() {
     const config = await options.configuration();
+    // Follow moved bases in place first; the warm pods mount the same paths and stay.
+    for (const r of store.list()) if (r.phase === "ready") await store.refresh(r.id).catch(() => undefined);
     const reservations = store.list();
     const pools = new Map<string, { pool: PoolKey; count: number; connection: NamedConnection }>();
     for (const connection of config.connections.filter(isConfigured)) {
@@ -124,8 +126,6 @@ export function createWarmPlanner(options: {
         }
       }
     }
-    // Follow moved bases in place; the warm pods mount the same paths and stay.
-    for (const r of reservations) if (r.phase === "ready") await store.refresh(r.id).catch(() => undefined);
     let prepared = false;
     let synced = false;
     const prepareOnce = async (target: { projectId: string; repo: string; ref: string }, pool: PoolKey | null) => {

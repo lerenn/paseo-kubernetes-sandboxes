@@ -29,7 +29,8 @@ export default function contribute(server: PluginServerContext) {
     return result.values;
   }
   // Prepared checkouts are built into New workspace; warm pods of every profile mount one each.
-  const worktreesBase = join(process.env.PASEO_HOME ?? join(homedir(), ".paseo"), "worktrees");
+  const paseoHome = process.env.PASEO_HOME ?? join(homedir(), ".paseo");
+  const worktreesBase = join(paseoHome, "worktrees");
   const reservations = createReservationStore(worktreesBase);
   const planner = createWarmPlanner({
     configuration, store: reservations, stateDirectory: join(worktreesBase, ".sandbox-reservations"),
@@ -45,10 +46,20 @@ export default function contribute(server: PluginServerContext) {
   async function sweepLegacy(paseo: PaseoApi, repo: string) {
     if ((legacySweeps.get(repo) ?? 0) > Date.now() - 30 * 60_000) return;
     legacySweeps.set(repo, Date.now());
-    const { entries } = await paseo.workspaces.list({ includeBackground: true });
-    const directories = entries.flatMap((entry) => [entry.workspaceDirectory, entry.projectRootPath])
-      .filter((path): path is string => typeof path === "string" && path.length > 0);
-    const { removed, kept } = await reservations.sweepLegacy(repo, directories);
+    // Every page; a failed or partial listing aborts the sweep.
+    const directories: string[] = [];
+    let cursor: string | undefined;
+    for (let page = 0; ; page++) {
+      if (page > 1000) return;
+      const { entries, pageInfo } = await paseo.workspaces.list({ includeBackground: true, page: { limit: 200, ...(cursor && { cursor }) } });
+      for (const entry of entries) {
+        for (const path of [entry.workspaceDirectory, entry.projectRootPath]) if (typeof path === "string" && path) directories.push(path);
+      }
+      if (!pageInfo?.hasMore) break;
+      if (!pageInfo.nextCursor) return;
+      cursor = pageInfo.nextCursor;
+    }
+    const { removed, kept } = await reservations.sweepLegacy(repo, directories, paseoHome);
     if (removed.length || kept.length) {
       console.log(`Kubernetes Sandbox removed ${removed.length} unused v0.6 prepared checkouts and kept ${kept.length}:`,
         kept.map(({ path, reason }) => `${path} (${reason})`).join("; "));
