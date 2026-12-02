@@ -236,7 +236,7 @@ controllers:
       id: docker
       label: Docker
       description: A workspace pod with its own Docker daemon
-      docker: {enabled: true, image: docker:28.5.2-dind}
+      docker: {enabled: true, image: docker:28.5.2-dind, socketGroup: 1000}
       podSpec: {securityContext: {supplementalGroups: [1000]}}
 ```
 
@@ -246,11 +246,13 @@ A profile may set only:
 - `id`, `label`, `description` (one line of up to 200 characters, shown under the profile in **Execution**), `image` and `admission`;
 - `docker` and `appendPrivilegedSuffix`;
 - `container.resources`;
-- `podSpec.nodeSelector`, `tolerations`, `affinity`, `priorityClassName`, `imagePullSecrets` and `securityContext.supplementalGroups`;
+- `podSpec.nodeSelector`, `tolerations`, `affinity`, `topologySpreadConstraints`, `priorityClassName`, `runtimeClassName`, `imagePullSecrets` and `securityContext.supplementalGroups`;
 - `warmPoolCount` and `idleMinutes`;
-- extra `optionalMounts` and `sidecars`.
+- extra `optionalMounts`, and extra `sidecars` without `volumeMounts`, `volumeDevices` or `securityContext`. The chart runs a profile's sidecars as non-root, so they can't reach workspace files. Define a sidecar that needs mounts or a security context in the shared block.
 
 Any other key fails the render with a message that names it. Mounts, the MCP relay, session persistence and security contexts therefore come from the shared block alone, and no profile can weaken them.
+
+A Docker backend with [guest admission](#optional-docker-profile-for-trusted-workspaces) accepts no sidecars, optional mounts or extra main-container mounts, and only the `serviceAccountName` (`default`), `imagePullSecrets`, `securityContext`, `nodeSelector`, `affinity`, `tolerations` and `topologySpreadConstraints` pod fields. The shared block applies to it too, so keep sidecars, optional mounts and other pod fields such as `runtimeClassName` or `priorityClassName` out of `sandbox` and set them in the profiles of the backends that use them.
 
 The chart merges the two into one profile:
 1. Maps merge key by key, and the profile's value wins where it may set one.
@@ -265,7 +267,7 @@ The merged profile goes through the same validation as before, and the controlle
 2. Keep per-backend differences in each profile.
 3. Render each backend before and after and compare. The output should be identical.
 
-While a file has no root `sandbox` block, `scripts/helm-installation` warns on stderr that the legacy layout is accepted in this release only. It also warns when backends differ in a sandbox-wide setting, such as one profile with a relay setting or shared home that another lacks. `helm install` and `helm upgrade` repeat these warnings in the release notes. `helm template` and GitOps tools don't show release notes, so check the helper's stderr there.
+While a file has no root `sandbox` block, `scripts/helm-installation` warns on stderr that the legacy layout is accepted in this release only. It also warns when backends differ in a setting that becomes sandbox-wide (`worktree`, `repository`, `sharedHome`, `container` apart from `resources`, and `podSpec` apart from the fields a profile may set), such as a shared home one backend lacks. `helm install` and `helm upgrade` repeat these warnings in the release notes. `helm template` and GitOps tools don't show release notes, so check the helper's stderr there.
 
 #### Migrate existing Helm values
 

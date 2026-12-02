@@ -96,7 +96,7 @@ The resolved profile is validated as before and written to the controller config
 {{- dict
   "profile" (list "label" "description" "image" "admission" "docker" "appendPrivilegedSuffix" "container" "podSpec" "warmPoolCount" "idleMinutes" "optionalMounts" "sidecars" "mcpRelayEnabled")
   "container" (list "resources")
-  "podSpec" (list "nodeSelector" "tolerations" "affinity" "priorityClassName" "imagePullSecrets" "securityContext")
+  "podSpec" (list "nodeSelector" "tolerations" "affinity" "topologySpreadConstraints" "priorityClassName" "runtimeClassName" "imagePullSecrets" "securityContext")
   "podSecurityContext" (list "supplementalGroups") | toJson -}}
 {{- end -}}
 
@@ -109,6 +109,11 @@ The resolved profile is validated as before and written to the controller config
 {{- if kindIs "map" $value -}}
   {{- range $key, $item := $value -}}
     {{- include "sandbox.rejectNull" (list (printf "%s.%s" $path $key) $item) -}}
+  {{- end -}}
+{{- end -}}
+{{- if kindIs "slice" $value -}}
+  {{- range $index, $item := $value -}}
+    {{- include "sandbox.rejectNull" (list (printf "%s[%d]" $path $index) $item) -}}
   {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -191,14 +196,27 @@ The resolved profile is validated as before and written to the controller config
   {{- if not (and (kindIs "slice" $sidecars) (kindIs "slice" $extra)) -}}
     {{- fail "sidecars must be a list of containers." -}}
   {{- end -}}
-  {{- range $container := $extra -}}
-    {{- range $sidecars -}}
-      {{- if and (kindIs "map" .) (kindIs "map" $container) (eq (toString .name) (toString $container.name)) -}}
-        {{- fail (printf "Profile %s defines sidecar %v, which controller.sandbox already defines. A profile may add sidecars but not replace shared ones." $id $container.name) -}}
-      {{- end -}}
+  {{- range $container := concat $sidecars $extra -}}
+    {{- if not (and (kindIs "map" $container) (kindIs "string" $container.name)) -}}
+      {{- fail "Each sidecar must be a container object with a name." -}}
     {{- end -}}
   {{- end -}}
-  {{- $_ := set $merged "sidecars" (concat $sidecars $extra) -}}
+  {{- $own := list -}}
+  {{- range $container := $extra -}}
+    {{- range $sidecars -}}
+      {{- if eq .name $container.name -}}
+        {{- fail (printf "Profile %s defines sidecar %s, which controller.sandbox already defines. A profile may add sidecars but not replace shared ones." $id $container.name) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- /* A profile sidecar gets no volumes and runs as non-root, so it can't reach workspace files. */ -}}
+    {{- range $field := list "volumeMounts" "volumeDevices" "securityContext" -}}
+      {{- if hasKey $container $field -}}
+        {{- fail (printf "Profile %s sidecar %s sets %s. Profile sidecars run as non-root with no volumes; define sidecars that need mounts or a security context under controller.sandbox." $id $container.name $field) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- $own = append $own (merge (dict "securityContext" (dict "runAsNonRoot" true)) $container) -}}
+  {{- end -}}
+  {{- $_ := set $merged "sidecars" (concat $sidecars $own) -}}
 {{- end -}}
 {{- $merged | toJson -}}
 {{- end -}}
@@ -236,6 +254,12 @@ The resolved profile is validated as before and written to the controller config
   {{- end -}}
   {{- $_ := set $profile "mcpRelay" (dict "upstreamURL" $relay.upstreamURL "caSecretName" $relay.caSecretName "image" (include "sandbox.image" $)) -}}
   {{- $_ := unset $profile "mcpRelayEnabled" -}}
+  {{- if hasKey $profile "description" -}}
+    {{- $description := $profile.description -}}
+    {{- if not (and (kindIs "string" $description) (trim $description) (regexMatch "^.{1,200}$" $description) (not (regexMatch `[\x00-\x1f\x7f-\x{9f}]` $description))) -}}
+      {{- fail (printf "Profile %s description must be one line of 1 to 200 characters." $name) -}}
+    {{- end -}}
+  {{- end -}}
   {{- if hasKey $profile "trustedSharedProjects" -}}
     {{- fail (printf "Profile %s: trustedSharedProjects was removed. Each warm pod now mounts exactly one prepared checkout, so delete trustedSharedProjects and keep warmPoolCount (see docs/setup-advanced.md#warm-pods)." $name) -}}
   {{- end -}}

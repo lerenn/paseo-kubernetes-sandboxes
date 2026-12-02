@@ -112,7 +112,7 @@ function validateProfile(name, profile) {
     throw new Error("A profile label must contain 1 to 80 characters.");
   }
   if (profile.description !== undefined && (typeof profile.description !== "string" || !profile.description.trim() ||
-      profile.description.length > 200 || /[\u0000-\u001f\u007f]/.test(profile.description))) {
+      profile.description.length > 200 || /[\u0000-\u001f\u007f-\u009f]/.test(profile.description))) {
     throw new Error("A profile description must be one line of 1 to 200 characters.");
   }
   if (profile.appendPrivilegedSuffix !== undefined && typeof profile.appendPrivilegedSuffix !== "boolean") {

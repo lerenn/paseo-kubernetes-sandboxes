@@ -105,27 +105,30 @@ if [[ "$role" == backend ]]; then
       selected=$(RELAY="$relay" yq '.controller.mcpRelay = (strenv(RELAY) | from_json)' - <<< "$selected")
     fi
     # Drift: a sandbox-wide setting that differs between backends, as when one backend lacked the relay.
+    # Only what a profile can't override in the shared layout counts.
     warnings=()
-    for key in repository worktree sharedHome container.securityContext podSpec mcpRelayEnabled; do
-      declare -A seen=()
-      for id in $(yq -r '.controllers | keys | .[]' -- "$values"); do
-        seen[$id]=$(ID=$id KEY=$key yq -o=json -I=0 '
-          (.controllers[strenv(ID)].profile // {}) as $profile |
-          ($profile | eval("." + strenv(KEY)) // null) |
+    ids=$(yq -r '.controllers | keys | .[]' -- "$values")
+    for key in repository worktree sharedHome container podSpec; do
+      detail=
+      distinct=
+      for id in $ids; do
+        value=$(ID=$id KEY=$key yq -o=json -I=0 '
+          (.controllers[strenv(ID)].profile // {}) | eval("." + strenv(KEY)) // null |
+          (select(strenv(KEY) == "container" and tag == "!!map") |= del(.resources)) |
           (select(strenv(KEY) == "podSpec" and tag == "!!map") |= del(.nodeSelector, .tolerations, .affinity,
-            .priorityClassName, .imagePullSecrets, .securityContext.supplementalGroups)) |
-          del(.. | select(tag == "!!map" and length == 0)) | sort_keys(..) | (select(tag == "!!map" and length == 0) |= null)' -- "$values")
+            .topologySpreadConstraints, .priorityClassName, .runtimeClassName, .imagePullSecrets,
+            .securityContext.supplementalGroups)) |
+          del(.. | select(tag == "!!map" and length == 0)) | sort_keys(..) |
+          (select(tag == "!!map" and length == 0) |= null)' -- "$values")
+        detail+="$id=$value; "
+        distinct+="$value"$'\n'
       done
-      if (( $(printf '%s\n' "${seen[@]}" | sort -u | wc -l) > 1 )); then
-        detail=$(for id in "${!seen[@]}"; do printf '%s=%s; ' "$id" "${seen[$id]}"; done | sed 's/; $//')
-        warnings+=("Backends differ in the sandbox-wide setting profile.$key ($detail). Move it to the root sandbox block so every backend shares one value.")
+      if (( $(printf '%s' "$distinct" | sort -u | wc -l) > 1 )); then
+        warnings+=("Backends differ in the sandbox-wide setting profile.$key (${detail%; }). Move it to the root sandbox block so every backend shares one value.")
       fi
-      unset seen
     done
-    for warning in "${warnings[@]}"; do
+    for warning in ${warnings[@]+"${warnings[@]}"}; do
       echo "WARNING: $warning" >&2
-    done
-    for warning in "${warnings[@]}"; do
       selected=$(WARNING="$warning" yq '.installation.warnings += [strenv(WARNING)]' - <<< "$selected")
     done
   fi

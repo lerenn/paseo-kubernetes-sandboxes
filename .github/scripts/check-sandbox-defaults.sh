@@ -57,6 +57,18 @@ sidecars=(--set 'controller.sandbox.sidecars[0].name=a' --set 'controller.sandbo
 resolved "${sidecars[@]}" --set 'controller.profile.sidecars[0].name=b' --set 'controller.profile.sidecars[0].image=busybox' |
   jq -e '[.sidecars[].name] == ["a", "b"]' > /dev/null
 fails_with "may add sidecars but not replace shared ones" "${sidecars[@]}" --set 'controller.profile.sidecars[0].name=a'
+# A profile's sidecars run as non-root with no volumes, so they can't reach workspace files.
+resolved --set 'controller.profile.sidecars[0].name=b' --set 'controller.profile.sidecars[0].image=busybox' |
+  jq -e '.sidecars == [{"name": "b", "image": "busybox", "securityContext": {"runAsNonRoot": true}}]' > /dev/null
+for field in "volumeMounts[0].name=worktree" "volumeDevices[0].name=worktree" "securityContext.runAsUser=0"; do
+  fails_with "Profile sidecars run as non-root with no volumes" --set 'controller.profile.sidecars[0].name=b' \
+    --set "controller.profile.sidecars[0].$field"
+done
+fails_with "Each sidecar must be a container object with a name" --set-json 'controller.profile.sidecars=["busybox"]'
+fails_with "Profile standard.podSpec.tolerations[0] is null" -f <(printf 'controller:\n  profile:\n    podSpec:\n      tolerations: [null]\n')
+resolved --set controller.profile.podSpec.runtimeClassName=gvisor | jq -e '.podSpec.runtimeClassName == "gvisor"' > /dev/null
+fails_with "description must be one line of 1 to 200 characters" -f <(printf 'controller:\n  profile:\n    description: "two\\nlines"\n')
+fails_with "description must be one line of 1 to 200 characters" --set "controller.profile.description=$(printf 'x%.0s' {1..201})"
 
 # Guards: a profile can't set or weaken sandbox-wide settings.
 fails_with "Profile standard sets repository, which is sandbox-wide" --set controller.profile.repository.claimName=other
@@ -90,6 +102,13 @@ if grep -q 'profile.worktree' "$work/err"; then exit 1; fi
 helm install --dry-run=client docker "$chart" -n docker -f "$work/drift-values.yaml" > "$work/notes"
 grep -q 'WARNING: Backends differ in the sandbox-wide setting profile.repository' "$work/notes"
 grep -q 'profile docker uses the legacy layout' "$work/notes"
+# Any shared container setting counts, not only the security context; resources may differ.
+yq '.controllers.docker.profile.container.env = [{"name": "A", "value": "1"}]' "$fixtures/legacy.yaml" > "$work/env-drift.yaml"
+scripts/helm-installation "$work/env-drift.yaml" docker 2> "$work/err" > /dev/null
+grep -q 'Backends differ in the sandbox-wide setting profile.container' "$work/err"
+yq '.controllers.docker.profile.mcpRelayEnabled = true' "$fixtures/legacy.yaml" > "$work/flag.yaml"
+scripts/helm-installation "$work/flag.yaml" docker 2> "$work/err" > /dev/null
+if grep -q 'Backends differ' "$work/err"; then exit 1; fi
 scripts/helm-installation "$fixtures/legacy.yaml" docker 2> "$work/err" > /dev/null
 if grep -q 'Backends differ' "$work/err"; then exit 1; fi
 helm install --dry-run=client docker "$chart" -n docker -f "$work/docker-values.yaml" > "$work/notes"
