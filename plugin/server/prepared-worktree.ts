@@ -85,6 +85,13 @@ export async function qualifyBaseRef(repo: string, requested: string) {
 const resolveCommit = (repo: string, ref: string) =>
   git(repo, "rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`);
 
+// A working directory as given and by real path (reservation paths are real paths).
+async function pathsOf(cwd: string) {
+  return [...new Set([cwd.replace(/\/+$/, ""), await resolvedPath(cwd)])];
+}
+const contains = (entry: { path: string }, paths: string[]) =>
+  paths.some((path) => path === entry.path || path.startsWith(entry.path + "/"));
+
 export class WorkspaceNotReady extends Error {}
 
 // The real path of `path`, resolving the nearest existing ancestor when the path itself does not exist.
@@ -381,8 +388,10 @@ export function createReservationStore(worktreesBase: string, options: {
     if (!pending || r.pendingError) return;
     if (options.updateDelayMs) await new Promise((resolve) => setTimeout(resolve, options.updateDelayMs));
     let reason = "";
-    // Transient failures (a lock held by Paseo's own Git) are retried with backoff for a few seconds.
-    for (let attempt = 0; attempt < 6; attempt++) {
+    // Transient failures (a lock held by Paseo's own Git) are retried with backoff, about 4 s in all,
+    // so a launch waiting at the gate sees the real error rather than a timeout.
+    const attempts = 5;
+    for (let attempt = 0; attempt < attempts; attempt++) {
       reason = "";
       try {
         const branch = await git(r.path, "symbolic-ref", "--short", "-q", "HEAD").catch(() => "");
@@ -403,7 +412,7 @@ export function createReservationStore(worktreesBase: string, options: {
       } catch (error) {
         if (error instanceof WorkspaceNotReady) break;
         reason = error instanceof Error ? error.message.split("\n")[0]! : String(error);
-        await new Promise((resolve) => setTimeout(resolve, 250 * 2 ** attempt));
+        if (attempt < attempts - 1) await new Promise((resolve) => setTimeout(resolve, 250 * 2 ** attempt));
       }
     }
     if (reason) {
@@ -543,16 +552,17 @@ export function createReservationStore(worktreesBase: string, options: {
         if (await Promise.race([loading.then(() => "loaded" as const), expired]) === "timeout") {
           throw new WorkspaceNotReady("Kubernetes Sandbox is still loading prepared workspaces. Retry in a moment.");
         }
-        const paths = new Set([cwd.replace(/\/+$/, ""), await resolvedPath(cwd)]);
-        const r = [...reservations.values()].find((entry) => entry.phase === "claimed" && entry.pending &&
-          [...paths].some((path) => path === entry.path || path.startsWith(entry.path + "/")));
+        const paths = await pathsOf(cwd);
+        const r = [...reservations.values()].find((entry) => entry.phase === "claimed" && entry.pending && contains(entry, paths));
         if (!r) return;
         if (r.pendingError) {
-          // Fixed by hand (or by a later success): the branch is on its base, so clear the failure.
           const target = r.pending!.target;
           const head = await git(r.path, "rev-parse", "HEAD").catch(() => "");
           const branch = await git(r.path, "symbolic-ref", "--short", "-q", "HEAD").catch(() => "");
+          const untouched = head === r.commit && branch === r.pending!.branch &&
+            await git(r.path, "status", "--porcelain", "--untracked-files=all").then((out) => out === "", () => false);
           if (head === target && branch === r.pending!.branch) {
+            // Fixed by hand (or by a later success): the branch is on its base, so clear the failure.
             await locked(r.id, async () => {
               r.commit = target;
               delete r.pending;
@@ -561,8 +571,13 @@ export function createReservationStore(worktreesBase: string, options: {
             });
             return;
           }
-          throw new WorkspaceNotReady(`This workspace could not be moved to its base commit (${r.pendingError}). ` +
-            `Move its branch with git reset --keep ${target} (or recreate the workspace), then retry.`);
+          if (untouched) {
+            // Still exactly as claimed (the failure was transient, such as a held lock): try again.
+            await locked(r.id, async () => { delete r.pendingError; });
+          } else {
+            throw new WorkspaceNotReady(`This workspace could not be moved to its base commit (${r.pendingError}). ` +
+              `Move its branch with git reset --keep ${target} (or recreate the workspace), then retry.`);
+          }
         }
         const run = updates.get(r.id) ?? startUpdate(r);
         if (await Promise.race([run.then(() => "done" as const), expired]) === "timeout" || Date.now() > deadline) {
@@ -578,13 +593,17 @@ export function createReservationStore(worktreesBase: string, options: {
     },
 
     // True while the workspace containing `cwd` is a claimed checkout still being moved to its base.
-    pendingFor: (cwd: string) => [...reservations.values()].some((entry) => entry.phase === "claimed" &&
-      entry.pending && !entry.pendingError && (cwd === entry.path || cwd.startsWith(entry.path + "/"))),
+    async pendingFor(cwd: string) {
+      const paths = await pathsOf(cwd);
+      return [...reservations.values()].some((entry) => entry.phase === "claimed" && entry.pending && !entry.pendingError &&
+        contains(entry, paths));
+    },
 
     // The workspace was archived: its record is no longer needed.
     forget: async (cwd: string) => {
+      const paths = await pathsOf(cwd);
       for (const r of [...reservations.values()]) {
-        if (r.phase === "claimed" && (cwd === r.path || cwd.startsWith(r.path + "/"))) {
+        if (r.phase === "claimed" && contains(r, paths)) {
           await locked(r.id, () => drop(r));
         }
       }

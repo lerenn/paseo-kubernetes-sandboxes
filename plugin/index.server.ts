@@ -91,7 +91,7 @@ export default function contribute(server: PluginServerContext) {
     // The gate and the sandbox start share Paseo's 30-second hook budget.
     const started = Date.now();
     if (gate && !input.reuseOnly && !input.allowUnassigned) await reservations.awaitReady(input.cwd, 10_000);
-    const startTimeoutMs = Math.max(1_000, 25_000 - (Date.now() - started));
+    const startTimeoutMs = () => Math.max(1_000, 25_000 - (Date.now() - started));
     if (!input.workspaceId) return undefined;
     routingOperations++;
     try {
@@ -101,12 +101,12 @@ export default function contribute(server: PluginServerContext) {
       const config = await configuration();
       const id = input.workspaceId;
       if (config.workspaces.some((workspace) => workspace.id === id) || config.localWorkspaces.includes(id)) {
-        return await wrapFor({ configuration: async () => config, startTimeoutMs }, input);
+        return await wrapFor({ configuration: async () => config, startTimeoutMs: startTimeoutMs() }, input);
       }
       const workspace = await paseo.workspaces.ref(id).refresh();
       if (!workspace) throw new Error("Kubernetes Sandbox could not read the workspace execution route.");
       const effective = withWorkspaceExecution(config, [workspace]);
-      return await wrapFor({ configuration: async () => effective, startTimeoutMs }, input);
+      return await wrapFor({ configuration: async () => effective, startTimeoutMs: startTimeoutMs() }, input);
     } finally {
       routingOperations--;
     }
@@ -263,7 +263,7 @@ export default function contribute(server: PluginServerContext) {
     // Claim the warm pod as soon as the workspace exists, while its checkout finishes moving to
     // the base; launches still wait for the checkout.
     server.addHook("workspace.create.after", async ({ workspace }, { paseo }) => {
-      if (!reservations.pendingFor(workspace.cwd)) return;
+      if (!await reservations.pendingFor(workspace.cwd)) return;
       await launch({ workspaceId: workspace.id, cwd: workspace.cwd, env: {} }, paseo, { gate: false }).catch(() => undefined);
     }),
     server.addHook("workspace.archive.after", async ({ workspace }) => {

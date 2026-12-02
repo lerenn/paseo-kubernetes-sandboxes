@@ -433,14 +433,14 @@ test("parallel claim: the workspace is handed over at once and launches wait unt
     // Handed over on its own branch at the reserved commit; nothing may run yet.
     assert.equal(f.git("-C", reserved.path, "symbolic-ref", "--short", "HEAD"), "feature");
     assert.equal(f.git("-C", reserved.path, "rev-parse", "HEAD"), reserved.commit);
-    assert.equal(store.pendingFor(reserved.path), true);
-    assert.equal(store.pendingFor(join(reserved.path, "sub")), true);
+    assert.equal(await store.pendingFor(reserved.path), true);
+    assert.equal(await store.pendingFor(join(reserved.path, "sub")), true);
     // Two launches race the update: both wait, then see the base.
     await Promise.all([store.awaitReady(reserved.path, 5_000), store.awaitReady(join(reserved.path, "sub"), 5_000)]);
     assert.equal(f.git("-C", reserved.path, "rev-parse", "HEAD"), moved);
     assert.equal(f.git("-C", reserved.path, "symbolic-ref", "--short", "HEAD"), "feature");
     assert.equal(await readFile(join(reserved.path, "file"), "utf8"), "second");
-    assert.equal(store.pendingFor(reserved.path), false);
+    assert.equal(await store.pendingFor(reserved.path), false);
     // Unrelated paths never wait.
     await store.awaitReady(f.repo, 1);
   } finally {
@@ -476,7 +476,7 @@ test("parallel claim: a restart while the update is pending resumes it before an
     await second.awaitReady(reserved.path, 5_000);
     await loading;
     assert.equal(f.git("-C", reserved.path, "rev-parse", "HEAD"), moved);
-    assert.equal(second.pendingFor(reserved.path), false);
+    assert.equal(await second.pendingFor(reserved.path), false);
   } finally {
     await f.cleanup();
   }
@@ -524,7 +524,7 @@ test("parallel claim: a changed paseo.json keeps the synchronous update", async 
     const moved = f.git("rev-parse", "HEAD");
     await store.claim(f.request("feature"));
     assert.equal(f.git("-C", reserved.path, "rev-parse", "HEAD"), moved);
-    assert.equal(store.pendingFor(reserved.path), false);
+    assert.equal(await store.pendingFor(reserved.path), false);
   } finally {
     await f.cleanup();
   }
@@ -556,7 +556,28 @@ test("parallel claim: a transient lock is retried, a manual fix clears a failure
     f.git("-C", other.path, "checkout", "--", "file");
     f.git("-C", other.path, "reset", "--keep", "--quiet", third);
     await second.awaitReady(other.path, 2_000);
-    assert.equal(second.pendingFor(other.path), false);
+    assert.equal(await second.pendingFor(other.path), false);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("parallel claim: a lock held through every retry shows its error, and the next launch retries on its own", async () => {
+  const f = await fixture();
+  try {
+    const store = createReservationStore(f.base, { updateDelayMs: 100 });
+    const reserved = (await store.prepare("project", f.repo, "main", null))!;
+    const moved = await commitOnMain(f, "second");
+    await store.claim(f.request("feature"));
+    const lock = join(f.repo, ".git", "worktrees", reserved.id, "index.lock");
+    await writeFile(lock, "");
+    // The retries end within the gate's 10 s, so the launch sees the real failure, not a timeout.
+    await assert.rejects(store.awaitReady(reserved.path, 10_000), /could not be moved to its base commit \(.*index\.lock/);
+    await rm(lock, { force: true });
+    // Nothing changed in the checkout, so the next launch retries instead of asking for a manual fix.
+    await store.awaitReady(reserved.path, 10_000);
+    assert.equal(f.git("-C", reserved.path, "rev-parse", "HEAD"), moved);
+    assert.equal(await store.pendingFor(reserved.path), false);
   } finally {
     await f.cleanup();
   }
