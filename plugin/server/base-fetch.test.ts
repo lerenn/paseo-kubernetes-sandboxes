@@ -1,0 +1,134 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { lstat, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { createBaseFetcher } from "./base-fetch.js";
+
+const run = (cwd: string, ...args: string[]) =>
+  execFileSync("git", ["-C", cwd, "-c", "user.name=t", "-c", "user.email=t@t", ...args], { stdio: "pipe" }).toString().trim();
+const exists = (path: string) => lstat(path).then(() => true, () => false);
+
+async function fixture() {
+  const root = await mkdtemp(join(await realpath(tmpdir()), "base-fetch-"));
+  const origin = join(root, "origin.git");
+  const upstream = join(root, "upstream");
+  const repo = join(root, "repo");
+  execFileSync("git", ["init", "-q", "--bare", "-b", "main", origin]);
+  execFileSync("git", ["clone", "-q", origin, upstream], { stdio: "pipe" });
+  const push = async (branch: string, content: string) => {
+    run(upstream, "checkout", "-q", "-B", branch);
+    await writeFile(join(upstream, "f"), content);
+    run(upstream, "add", "f");
+    run(upstream, "commit", "-qm", content);
+    run(upstream, "push", "-q", "origin", branch);
+    return run(upstream, "rev-parse", "HEAD");
+  };
+  await push("other", "other-1");
+  await push("main", "one");
+  execFileSync("git", ["clone", "-q", origin, repo], { stdio: "pipe" });
+  run(repo, "fetch", "-q", "origin", "other");
+  return { root, origin, upstream, repo, push, cleanup: () => rm(root, { recursive: true, force: true }) };
+}
+
+test("fetches only the reserved base's remote-tracking ref, and nothing into any worktree", async () => {
+  const f = await fixture();
+  try {
+    const moved: string[] = [];
+    const fetcher = createBaseFetcher({ onMoved: ({ ref }) => moved.push(ref) });
+    const before = {
+      main: run(f.repo, "rev-parse", "main"), other: run(f.repo, "rev-parse", "refs/remotes/origin/other"),
+      head: run(f.repo, "rev-parse", "HEAD"), status: run(f.repo, "status", "--porcelain"),
+    };
+    const newMain = await f.push("main", "two");
+    await f.push("other", "other-2");
+    run(f.upstream, "tag", "v1");
+    run(f.upstream, "push", "-q", "origin", "v1");
+
+    await rm(join(f.repo, ".git", "FETCH_HEAD"), { force: true });
+    await fetcher.tick([{ repo: f.repo, ref: "refs/remotes/origin/main" }]);
+    assert.equal(run(f.repo, "rev-parse", "refs/remotes/origin/main"), newMain);
+    assert.deepEqual(moved, ["refs/remotes/origin/main"]);
+    // Nothing else moved: local branch, checkout, other remote refs, tags, FETCH_HEAD.
+    assert.equal(run(f.repo, "rev-parse", "main"), before.main);
+    assert.equal(run(f.repo, "rev-parse", "HEAD"), before.head);
+    assert.equal(run(f.repo, "status", "--porcelain"), before.status);
+    assert.equal(run(f.repo, "rev-parse", "refs/remotes/origin/other"), before.other);
+    assert.equal(run(f.repo, "tag", "--list"), "");
+    assert.equal(await exists(join(f.repo, ".git", "FETCH_HEAD")), false);
+
+    // Not due again until the interval passes; nothing new means no callback.
+    await fetcher.tick([{ repo: f.repo, ref: "refs/remotes/origin/main" }]);
+    assert.deepEqual(moved, ["refs/remotes/origin/main"]);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("a local-branch base is never fetched", async () => {
+  const f = await fixture();
+  try {
+    const calls: string[][] = [];
+    const fetcher = createBaseFetcher({
+      git: async (_repo, args) => { calls.push(args); return args[0] === "remote" ? "origin" : ""; },
+    });
+    await fetcher.tick([{ repo: f.repo, ref: "refs/heads/main" }]);
+    assert.ok(!calls.some((args) => args[0] === "fetch"));
+    assert.equal(fetcher.status({ repo: f.repo, ref: "refs/heads/main" }).next, Number.POSITIVE_INFINITY);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("an unreachable remote backs off, logs once and recovers", async () => {
+  const f = await fixture();
+  try {
+    let clock = 1_000_000;
+    const logs: string[] = [];
+    const fetcher = createBaseFetcher({
+      now: () => clock, random: () => 0.5, intervalMs: 1_000, jitterMs: 0, maxBackoffMs: 5_000, log: (m) => logs.push(m),
+    });
+    const target = { repo: f.repo, ref: "refs/remotes/origin/main" };
+    run(f.repo, "remote", "set-url", "origin", join(f.root, "missing.git"));
+    await fetcher.tick([target]);
+    assert.equal(fetcher.status(target).failures, 1);
+    assert.equal(fetcher.status(target).next, clock + 2_000);
+    clock += 2_000;
+    await fetcher.tick([target]);
+    assert.equal(fetcher.status(target).next, clock + 4_000);
+    clock += 4_000;
+    await fetcher.tick([target]);
+    assert.equal(fetcher.status(target).next, clock + 5_000, "capped");
+    assert.equal(logs.length, 1, "logged once per state change");
+    // Back online.
+    run(f.repo, "remote", "set-url", "origin", f.origin);
+    const newMain = await f.push("main", "two");
+    clock += 5_000;
+    await fetcher.tick([target]);
+    assert.equal(fetcher.status(target).failures, 0);
+    assert.equal(run(f.repo, "rev-parse", "refs/remotes/origin/main"), newMain);
+    assert.equal(logs.length, 2);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("a reserved checkout follows a fetched base through the planner's refresh", async () => {
+  const f = await fixture();
+  try {
+    const { createReservationStore } = await import("./prepared-worktree.js");
+    const store = createReservationStore(join(f.root, "worktrees"));
+    const reserved = (await store.prepare("p", f.repo, "origin/main", null))!;
+    assert.equal(reserved.ref, "refs/remotes/origin/main");
+    const newMain = await f.push("main", "two");
+    let movedRef = "";
+    const fetcher = createBaseFetcher({ onMoved: ({ ref }) => { movedRef = ref; } });
+    await fetcher.tick([{ repo: f.repo, ref: reserved.ref }]);
+    assert.equal(movedRef, reserved.ref);
+    await store.refresh(reserved.id);
+    assert.deepEqual(store.list().map((r) => [r.id, r.phase, r.commit]), [[reserved.id, "ready", newMain]]);
+  } finally {
+    await f.cleanup();
+  }
+});

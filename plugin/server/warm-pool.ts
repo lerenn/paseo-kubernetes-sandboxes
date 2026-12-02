@@ -4,6 +4,7 @@ import { join, posix } from "node:path";
 import { z } from "zod";
 import { isConfigured, type Configuration, type NamedConnection } from "../shared/settings.js";
 import { call, profiles } from "./controller.js";
+import { createBaseFetcher, type BaseFetcher } from "./base-fetch.js";
 import { credentialRevision } from "./provider-files.js";
 import { syncCredentialMirror } from "./credential-mirror.js";
 import { qualifyBaseRef, type PoolKey, type Reservation, type ReservationStore } from "./prepared-worktree.js";
@@ -45,6 +46,8 @@ export function createWarmPlanner(options: {
   credentialRevision?: typeof credentialRevision;
   credentialIntervalMs?: number;
   intervalMs?: number;
+  // Background fetch of reserved bases; `false` disables it (tests).
+  fetcher?: BaseFetcher | false;
 }) {
   const { store, stateDirectory } = options;
   const discover = options.discover ?? profiles;
@@ -56,6 +59,9 @@ export function createWarmPlanner(options: {
   const profileCache = new Map<string, { at: number; counts: Map<string, number> }>();
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  // A fetched base that moved triggers a pass, whose locked refresh moves the parked checkouts.
+  const fetcher = options.fetcher === false ? undefined
+    : options.fetcher ?? createBaseFetcher({ onMoved: () => schedule(0) });
   let running: Promise<void> = Promise.resolve();
 
   async function loadTargets() {
@@ -110,6 +116,11 @@ export function createWarmPlanner(options: {
 
   async function reconcile() {
     const config = await options.configuration();
+    // Fetch the remote-tracking bases of reserved checkouts in the background.
+    const fetchTargets = new Map(store.list()
+      .filter((r) => (r.phase === "ready" || r.phase === "refreshing") && r.ref.startsWith("refs/remotes/"))
+      .map((r) => [JSON.stringify([r.repo, r.ref]), { repo: r.repo, ref: r.ref }]));
+    void fetcher?.tick([...fetchTargets.values()]).catch(() => undefined);
     // Follow moved bases in place first; the warm pods mount the same paths and stay.
     for (const r of store.list()) if (r.phase === "ready") await store.refresh(r.id).catch(() => undefined);
     const reservations = store.list();
@@ -241,6 +252,7 @@ export function createWarmPlanner(options: {
       stopped = true;
       clearTimeout(timer);
       clearInterval(credentialTimer);
+      fetcher?.stop();
     },
   };
 }
