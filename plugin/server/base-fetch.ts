@@ -1,4 +1,6 @@
-import { runSafeGit } from "./safe-git.js";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { dirname } from "node:path";
+import { localGitConfig, runSafeGit } from "./safe-git.js";
 
 // Keeps the base refs of reserved checkouts current, so the checkout a workspace claims is
 // already on the latest base and the claim-time update is usually a no-op.
@@ -11,10 +13,14 @@ import { runSafeGit } from "./safe-git.js";
 
 
 export type FetchTarget = { repo: string; ref: string };
-type RunGit = (repo: string, args: string[], timeoutMs: number) => Promise<string>;
+type RunGit = (repo: string, args: string[], timeoutMs: number, allowProtocols?: readonly string[]) => Promise<string>;
 
 // Hardened against configuration a sandbox may have planted in the repository (see safe-git.ts).
-const runGit: RunGit = (repo, args, timeoutMs) => runSafeGit(repo, args, { timeoutMs, maxBuffer: 4 * 1024 * 1024 });
+const runGit: RunGit = (repo, args, timeoutMs, allowProtocols) =>
+  runSafeGit(repo, args, { timeoutMs, maxBuffer: 4 * 1024 * 1024, allowProtocols });
+
+// A remote URL that names a path on the daemon rather than a network location.
+const localUrl = (url: string) => url.startsWith("/") || url.startsWith("file://") || /^\.{1,2}\//.test(url);
 
 export function createBaseFetcher(options: {
   intervalMs?: number;
@@ -24,6 +30,10 @@ export function createBaseFetcher(options: {
   now?: () => number;
   random?: () => number;
   git?: RunGit;
+  // The repository's local configuration; the default reads it through the hardened helper.
+  localConfig?: (repo: string) => Promise<{ lower: string; value: string }[]>;
+  // Remote URLs as first seen, persisted so a URL a sandbox rewrites later is never fetched.
+  urlFile?: string;
   log?: (message: string) => void;
   onMoved?: (target: FetchTarget) => void;
 } = {}) {
@@ -36,6 +46,22 @@ export function createBaseFetcher(options: {
   const git = options.git ?? runGit;
   const log = options.log ?? ((message) => console.error(message));
   const state = new Map<string, { next: number; failures: number }>();
+  const localConfig = options.localConfig ?? localGitConfig;
+  let urls: Promise<Record<string, string>> | undefined;
+  async function firstSeenUrl(repo: string, remote: string, current: string) {
+    urls ??= options.urlFile ? readFile(options.urlFile, "utf8").then((text) => JSON.parse(text), () => ({})) : Promise.resolve({});
+    const known = await urls;
+    const id = JSON.stringify([repo, remote]);
+    if (known[id] === undefined) {
+      known[id] = current;
+      if (options.urlFile) {
+        await mkdir(dirname(options.urlFile), { recursive: true, mode: 0o700 });
+        await writeFile(options.urlFile + ".tmp", JSON.stringify(known), { mode: 0o600 });
+        await rename(options.urlFile + ".tmp", options.urlFile);
+      }
+    }
+    return known[id]!;
+  }
   // `--no-write-fetch-head` needs Git 2.29; older Git rejects it, and then writes FETCH_HEAD.
   let noWriteFetchHead = true;
   const repos = new Map<string, Promise<unknown>>();
@@ -56,7 +82,16 @@ export function createBaseFetcher(options: {
     await git(target.repo, ["check-ref-format", `refs/heads/${branch}`], timeoutMs);
     // A symbolic ref would let the fetch write through to whatever it points at, such as a local branch.
     if (await git(target.repo, ["symbolic-ref", "-q", target.ref], timeoutMs).then(() => true, () => false)) return;
-    return { remote, branch };
+    // Fetch the remote's URL as first seen, never a rewritten one: the repository's configuration is
+    // writable by sandboxes, and a changed URL or a local `url.*` rewrite could send the daemon (and
+    // its credentials) elsewhere, or copy other local repositories into it.
+    const config = await localConfig(target.repo);
+    if (config.some(({ lower }) => lower.startsWith("url."))) throw new Error("The repository rewrites remote URLs (url.*); not fetching.");
+    const current = config.find(({ lower }) => lower === `remote.${remote.toLowerCase()}.url`)?.value;
+    if (!current || current.startsWith("-")) return;
+    const url = await firstSeenUrl(target.repo, remote, current);
+    if (url !== current) throw new Error(`The remote URL changed since it was first seen (${url}); not fetching.`);
+    return { remote, branch, url };
   }
 
   async function fetchOne(target: FetchTarget) {
@@ -75,7 +110,8 @@ export function createBaseFetcher(options: {
       // `--upload-pack` beats a planted (multi-valued) remote.<name>.uploadpack.
       const fetch = () => git(target.repo, ["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--refmap=",
         "--upload-pack=git-upload-pack",
-        ...(noWriteFetchHead ? ["--no-write-fetch-head"] : []), parts.remote, `+refs/heads/${parts.branch}:${target.ref}`], timeoutMs);
+        ...(noWriteFetchHead ? ["--no-write-fetch-head"] : []), parts.url, `+refs/heads/${parts.branch}:${target.ref}`],
+        timeoutMs, localUrl(parts.url) ? ["file"] : []);
       await fetch().catch(async (error) => {
         if (!noWriteFetchHead || !/unknown option|no-write-fetch-head/i.test(String(error))) throw error;
         noWriteFetchHead = false;

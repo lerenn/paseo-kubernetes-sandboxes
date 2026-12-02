@@ -61,7 +61,7 @@ export function createWarmPlanner(options: {
   let timer: ReturnType<typeof setTimeout> | undefined;
   // A fetched base that moved triggers a pass, whose locked refresh moves the parked checkouts.
   const fetcher = options.fetcher === false ? undefined
-    : options.fetcher ?? createBaseFetcher({ onMoved: () => schedule(0) });
+    : options.fetcher ?? createBaseFetcher({ onMoved: () => schedule(0), urlFile: join(stateDirectory, "fetch-urls.json") });
   let running: Promise<void> = Promise.resolve();
 
   async function loadTargets() {

@@ -5,7 +5,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { createBaseFetcher } from "./base-fetch.js";
-import { forgetTrustedGitConfig } from "./safe-git.js";
 
 const run = (cwd: string, ...args: string[]) =>
   execFileSync("git", ["-C", cwd, "-c", "user.name=t", "-c", "user.email=t@t", ...args], { stdio: "pipe" }).toString().trim();
@@ -91,7 +90,8 @@ test("an unreachable remote backs off, logs once and recovers", async () => {
       now: () => clock, random: () => 0.5, intervalMs: 1_000, jitterMs: 0, maxBackoffMs: 5_000, log: (m) => logs.push(m),
     });
     const target = { repo: f.repo, ref: "refs/remotes/origin/main" };
-    run(f.repo, "remote", "set-url", "origin", join(f.root, "missing.git"));
+    // The remote becomes unreachable (same URL).
+    execFileSync("mv", [f.origin, f.origin + ".away"]);
     await fetcher.tick([target]);
     assert.equal(fetcher.status(target).failures, 1);
     assert.equal(fetcher.status(target).next, clock + 2_000);
@@ -103,7 +103,7 @@ test("an unreachable remote backs off, logs once and recovers", async () => {
     assert.equal(fetcher.status(target).next, clock + 5_000, "capped");
     assert.equal(logs.length, 1, "logged once per state change");
     // Back online.
-    run(f.repo, "remote", "set-url", "origin", f.origin);
+    execFileSync("mv", [f.origin + ".away", f.origin]);
     const newMain = await f.push("main", "two");
     clock += 5_000;
     await fetcher.tick([target]);
@@ -175,7 +175,6 @@ test("uses the daemon's own SSH command, never a repository one, and logs Git's 
     const global = join(f.root, "global.gitconfig");
     await writeFile(global, `[core]\n\tsshCommand = ${await script("daemon-ssh")}\n`);
     process.env.GIT_CONFIG_GLOBAL = global;
-    forgetTrustedGitConfig();
     run(f.repo, "config", "core.sshCommand", await script("repository-ssh"));
     run(f.repo, "remote", "set-url", "origin", "ssh://git@example.invalid/repo.git");
     const logs: string[] = [];
@@ -187,7 +186,6 @@ test("uses the daemon's own SSH command, never a repository one, and logs Git's 
   } finally {
     if (previous === undefined) delete process.env.GIT_CONFIG_GLOBAL;
     else process.env.GIT_CONFIG_GLOBAL = previous;
-    forgetTrustedGitConfig();
     await f.cleanup();
   }
 });
@@ -195,6 +193,7 @@ test("uses the daemon's own SSH command, never a repository one, and logs Git's 
 test("older Git without --no-write-fetch-head still fetches", async () => {
   const calls: string[][] = [];
   const fetcher = createBaseFetcher({
+    localConfig: async () => [{ lower: "remote.origin.url", value: "https://example.invalid/r.git" }],
     git: async (_repo, args) => {
       calls.push(args);
       if (args[0] === "remote") return "origin";
@@ -210,3 +209,27 @@ test("older Git without --no-write-fetch-head still fetches", async () => {
   assert.ok(!fetches[1]!.includes("--no-write-fetch-head"));
   assert.equal(fetcher.status(target).failures, 0);
 });
+
+test("a remote URL changed after it was first seen, or rewritten with url.*, is never fetched", async () => {
+  const f = await fixture();
+  try {
+    const target = { repo: f.repo, ref: "refs/remotes/origin/main" };
+    const urlFile = join(f.root, "urls.json");
+    const logs: string[] = [];
+    await createBaseFetcher({ urlFile, log: (m: string) => logs.push(m) }).tick([target]);
+    assert.equal(logs.length, 0, logs.join("\n"));
+    // A sandbox points the remote at another local repository.
+    const other = join(f.root, "other.git");
+    execFileSync("git", ["init", "-q", "--bare", other]);
+    run(f.repo, "remote", "set-url", "origin", other);
+    await createBaseFetcher({ urlFile, log: (m: string) => logs.push(m) }).tick([target]);
+    assert.match(logs.at(-1)!, /remote URL changed since it was first seen/);
+    run(f.repo, "remote", "set-url", "origin", f.origin);
+    run(f.repo, "config", `url.${other}.insteadOf`, f.origin);
+    await createBaseFetcher({ urlFile, log: (m: string) => logs.push(m) }).tick([target]);
+    assert.match(logs.at(-1)!, /rewrites remote URLs/);
+  } finally {
+    await f.cleanup();
+  }
+});
+

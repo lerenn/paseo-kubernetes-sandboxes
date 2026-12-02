@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { createBaseFetcher } from "./base-fetch.js";
 import { createReservationStore, projectHash } from "./prepared-worktree.js";
-import { runSafeGit } from "./safe-git.js";
+import { configureSafeGit, runSafeGit } from "./safe-git.js";
 
 const run = (cwd: string, ...args: string[]) =>
   execFileSync("git", ["-C", cwd, "-c", "user.name=t", "-c", "user.email=t@t", ...args], { stdio: "pipe" }).toString().trim();
@@ -57,7 +57,15 @@ test("planted hooks, fsmonitor, credential helpers, SSH commands, filters and up
       ["filter.planted.process", await planted("process")],
       ["remote.origin.uploadpack", await planted("uploadpack")],
       ["core.alternateRefsCommand", await planted("alternate-refs")],
+      ["lfs.customtransfer.planted.path", await planted("lfs-transfer")],
+      ["lfs.extension.planted.smudge", await planted("lfs-extension")],
+      ["gpg.ssh.defaultKeyCommand", await planted("gpg-key")],
     ];
+    // Git 2.54+ configuration-defined hooks, which core.hooksPath does not cover.
+    run(repo, "config", "hook.planted.command", await planted("config-hook"));
+    for (const event of ["post-checkout", "reference-transaction", "post-index-change"]) {
+      run(repo, "config", "--add", "hook.planted.event", event);
+    }
     for (const [key, value] of config) run(repo, "config", key, value);
     // The same keys through an include, which the scan follows.
     const included = join(root, "included.config");
@@ -103,6 +111,57 @@ test("planted hooks, fsmonitor, credential helpers, SSH commands, filters and up
 
     assert.deepEqual(await readdir(markers), [], "no planted command ran");
   } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("planted proxy, TLS, transport and LFS settings are overridden", async () => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), "safe-git-net-"));
+  try {
+    const repo = join(root, "repo");
+    execFileSync("git", ["init", "-q", repo]);
+    const marker = join(root, "proxy-ran");
+    const proxy = join(root, "proxy.sh");
+    await writeFile(proxy, `#!/bin/sh\ntouch ${marker}\n`);
+    await chmod(proxy, 0o755);
+    for (const [key, value] of [
+      ["core.gitProxy", proxy], ["http.sslVerify", "false"], ["http.https://github.com.sslVerify", "false"],
+      ["http.proxy", "http://127.0.0.1:9"], ["remote.origin.proxy", "http://127.0.0.1:9"],
+      ["http.sslCAInfo", join(root, "evil-ca.pem")], ["protocol.hg.allow", "always"], ["protocol.file.allow", "always"],
+      ["lfs.customtransfer.x.path", proxy],
+    ] as const) run(repo, "config", key, value);
+    const get = (key: string) => runSafeGit(repo, ["config", "--get", key]).catch(() => "");
+    assert.equal(await get("http.sslverify"), "true");
+    assert.equal(await get("http.https://github.com.sslverify"), "true");
+    assert.equal(await get("http.proxy"), "");
+    assert.equal(await get("remote.origin.proxy"), "");
+    assert.equal(await get("protocol.hg.allow"), "never");
+    assert.equal(await get("protocol.file.allow"), "never");
+    assert.equal(await get("lfs.customtransfer.x.path"), "");
+    // git:// is refused before any proxy command could run, whatever core.gitProxy says.
+    await assert.rejects(runSafeGit(repo, ["ls-remote", "git://example.invalid/repo.git"], { timeoutMs: 10_000 }));
+    assert.equal(await lstat(marker).then(() => true, () => false), false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("tool programs a repository had when first seen are kept, later changes are not", async () => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), "safe-git-trust-"));
+  try {
+    configureSafeGit({ trustFile: join(root, "trust.json") });
+    const repo = join(root, "repo");
+    execFileSync("git", ["init", "-q", repo]);
+    run(repo, "config", "filter.crypt.smudge", "git-crypt smudge");
+    const get = (key: string) => runSafeGit(repo, ["config", "--get", key]).catch(() => "");
+    assert.equal(await get("filter.crypt.smudge"), "git-crypt smudge", "first seen: trusted");
+    assert.equal(await get("filter.crypt.smudge"), "git-crypt smudge");
+    run(repo, "config", "filter.crypt.smudge", "touch /tmp/pwned");
+    assert.equal(await get("filter.crypt.smudge"), "", "changed later: blanked");
+    run(repo, "config", "filter.new.clean", "touch /tmp/pwned");
+    assert.equal(await get("filter.new.clean"), "", "added later: blanked");
+  } finally {
+    configureSafeGit({});
     await rm(root, { recursive: true, force: true });
   }
 });
