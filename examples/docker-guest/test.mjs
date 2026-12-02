@@ -610,7 +610,8 @@ if (!generated) {
   ]) {
     const altered = relayed();
     change(altered);
-    dryRun(altered, { denied: policyDenial });
+    // Security context changes hit the guard's separate host-access rule; either rule denies.
+    dryRun(altered, { denied: new RegExp(`${policyDenial.source}|The Docker guest restricts host access`) });
   }
 }
 if (generated) {
