@@ -9,7 +9,7 @@ import { Button, type Theme } from "./components.js";
 
 // Daemon → sandbox paths, grouped: a group with more than one mount collapses into a summary row.
 type Item = {
-  key: string; group: string; daemon: string; sandbox: string; readOnly: boolean; container: string;
+  key: string; group: string; name: string; daemon: string; sandbox: string; readOnly: boolean; container: string;
   requirement: string; locked: boolean; actions: ReactNode;
 };
 const groupOrder = (group: string) => group === "Workspace" ? 0 : group === "Other" ? 2 : group === "Internal" ? 3 : 1;
@@ -81,6 +81,7 @@ function MountDetails({ theme, revision, target }: {
     ...(mounts?.required.map((mount, index) => ({
       key: `required:${index}`,
       group: mount.group ?? "Other",
+      name: mount.name ?? mount.label,
       // Older controllers only send backend details.
       daemon: mount.daemon ?? (mount.kind ? "" : mount.source),
       sandbox: mount.sandbox ?? mount.destination,
@@ -96,7 +97,8 @@ function MountDetails({ theme, revision, target }: {
     ...(mounts?.optional.map((mount) => ({
       key: `optional:${mount.id}`,
       group: mount.group ?? "Other",
-      daemon: "Cluster storage",
+      name: mount.id,
+      daemon: "(cluster storage)",
       sandbox: mount.mountPath,
       readOnly: mount.access === "ro",
       container: "main",
@@ -112,11 +114,11 @@ function MountDetails({ theme, revision, target }: {
   ];
   const groups = groupMounts(items, showInternal);
   const showContainer = groups.some(([, members]) => members.some(({ container }) => container !== "main"));
-  const columns = [["group", "Group"], ["daemon", "Daemon"], ["sandbox", "Sandbox"],
+  const columns = [["group", "Group"], ["name", "Mount"], ["daemon", "Daemon"], ["sandbox", "Sandbox"],
     ...(showContainer ? [["container", "Container"] as const] : []), ["requirement", "Requirement"], ["actions", "Actions"]] as const;
   const path = (value: string, readOnly: boolean, key: string) => (
     <View key={key} role="cell" style={[styles.pathCell, styles[key as "daemon"]]}>
-      <Text style={[text, { color: theme.colors.foreground }]}>{value}</Text>
+      <Text style={[text, styles.path, { color: theme.colors.foreground }]}>{value}</Text>
       {readOnly && key === "sandbox" && <Text style={[styles.tag, { color: theme.colors.foregroundMuted, borderColor: theme.colors.border }]}>read-only</Text>}
     </View>
   );
@@ -125,7 +127,9 @@ function MountDetails({ theme, revision, target }: {
       {columns.map(([key]) => key === "actions" ? (
         <View key={key} role="cell" style={styles.actions}>{item.actions}</View>
       ) : key === "daemon" || key === "sandbox" ? path(item[key], item.readOnly, key) : (
-        <Text key={key} role="cell" style={[text, styles[key]]}>{key === "group" ? label : item[key]}</Text>
+        <Text key={key} role="cell" style={[text, styles[key], key === "name" && { color: theme.colors.foreground }]}>
+          {key === "group" ? label : item[key]}
+        </Text>
       ))}
     </View>
   );
@@ -181,7 +185,7 @@ function MountDetails({ theme, revision, target }: {
                 onPress={() => setShowInternal(!showInternal)} />
             </View>
           )}
-          <Text style={text}>Paths are on the Paseo daemon and in the sandbox pod; &lt;workspace&gt; and &lt;repository&gt; are filled in for each workspace.</Text>
+          <Text style={text}>Daemon paths are on the Paseo host, sandbox paths in the workspace&apos;s pod. Placeholders such as &lt;worktree&gt; or &lt;repository&gt; stand for each workspace&apos;s own directory.</Text>
           {mounts.optional.length === 0 && <Text style={text}>No optional mounts are approved for this profile.</Text>}
           {mounts.editable && <Text style={text}>Mount edits apply to new pods. Assigned pods use their current mounts until recreation.
             {mounts.warm ? " The controller replaces unclaimed warm pods for this profile." : ""}</Text>}
@@ -200,10 +204,13 @@ const styles = StyleSheet.create({
   divider: { borderTopWidth: 1 },
   heading: { fontWeight: "600" },
   row: { flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 10, paddingVertical: 8 },
-  group: { width: 120 },
+  group: { width: 110 },
+  name: { width: 170 },
   daemon: { flex: 1.6, minWidth: 180 },
   sandbox: { flex: 1.6, minWidth: 180 },
   pathCell: { flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 },
+  // Paths have no spaces: let them wrap anywhere instead of overflowing the next column.
+  path: { flexShrink: 1, minWidth: 0, wordBreak: "break-all" } as object,
   tag: { fontSize: 11, borderWidth: 1, borderRadius: 4, paddingHorizontal: 4 },
   container: { width: 110 },
   requirement: { width: 120 },

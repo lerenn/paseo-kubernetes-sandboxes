@@ -91,7 +91,7 @@ test("mounts show required paths and approved add and remove controls with recre
   assert.deepEqual(reads, [target]);
   const table = view.root.findByProps({ role: "table" });
   const headers = table.findAllByProps({ role: "columnheader" }).map(({ children }) => children[0]);
-  assert.deepEqual(headers, ["Group", "Daemon", "Sandbox", "Requirement", "Actions"]);
+  assert.deepEqual(headers, ["Group", "Mount", "Daemon", "Sandbox", "Requirement", "Actions"]);
   assert.match(display(), /▸ Claude.*2 mounts · 1 read-only/);
   assert.doesNotMatch(display(), /PVC|secret|Base:|mcp-trust|\/home\/paseo\/\.claude\/projects/);
   const scroll = view.root.findByType("scroll" as ElementType);
@@ -103,7 +103,7 @@ test("mounts show required paths and approved add and remove controls with recre
   assert.match(display(), /\/home\/paseo\/src\/<repository>".*"read-only"/);
   assert.match(display(), /\/home\/paseo\/\.paseo\/worktrees\/<workspace>/);
   await press("Expand Claude mounts");
-  await settled(/Kept per workspace.*\/home\/paseo\/\.claude\/projects/);
+  await settled(/\(kept per workspace\).*\/home\/paseo\/\.claude\/projects/);
   assert.match(display(), /\/home\/paseo\/\.paseo-sandbox\/credentials\/\.claude\/\.credentials\.json.*\/home\/paseo\/\.claude\/\.credentials\.json/);
   const locked = view.root.findAllByType("button" as ElementType).find(({ props }) =>
     props.accessibilityLabel === "Mount Source checkout is required and locked");
@@ -173,7 +173,7 @@ test("daemon paths come from the daemon's home; optional mounts group by harness
     { id: "data", claimName: "c", subPath: "s", mountPath: "/home/paseo/mounts/data", access: "ro", enabled: false, revision: "a".repeat(64) },
   ] }, "/var/home/paseo");
   assert.deepEqual(view.required.map(({ daemon }) => daemon),
-    ["/var/home/paseo/.paseo-sandbox/credentials/.codex/auth.json", "Kept per workspace", "Cluster storage", undefined]);
+    ["/var/home/paseo/.paseo-sandbox/credentials/.codex/auth.json", "(kept per workspace)", "(cluster storage)", undefined]);
   assert.deepEqual(view.optional.map(({ group }) => group), ["Codex", "Other"]);
 });
 

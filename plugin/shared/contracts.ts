@@ -105,7 +105,8 @@ export const profileMounts = z.object({
     mapping: z.boolean().optional(),
     link: z.boolean().optional(),
     // Newer controllers: what the mount is, its group, and its path in the sandbox.
-    kind: z.enum(["worktree", "repository", "source", "home", "session", "volume", "internal"]).optional(),
+    kind: z.enum(["worktree", "repository", "source", "home", "session", "volume", "slot", "internal"]).optional(),
+    name: z.string().max(120).optional(),
     group: z.string().max(80).optional(),
     sandbox: z.string().optional(),
     homePath: z.string().optional(),

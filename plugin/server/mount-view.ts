@@ -16,9 +16,11 @@ export function withDaemonPaths(mounts: ProfileMounts, home: string): ProfileMou
       switch (row.kind) {
         case "home": return { ...row, daemon: posix.join(home, row.homePath ?? "") };
         case "worktree": case "repository": case "source": return { ...row, daemon: row.sandbox ?? row.destination };
-        case "session": return { ...row, daemon: "Kept per workspace" };
-        case "volume": return { ...row, daemon: "Cluster storage" };
-        default: return row;
+        case "session": return { ...row, daemon: "(kept per workspace)" };
+        case "volume": return { ...row, daemon: "(cluster storage)" };
+        case "slot": return { ...row, daemon: "(cluster storage) slots/<pod>" };
+        // Older controllers send no kind: their rows keep the backend details.
+        default: return row.kind ? { ...row, daemon: "—" } : row;
       }
     }),
     optional: mounts.optional.map((row) => ({ ...row, group: row.group ?? groupFor(row.mountPath) })),
