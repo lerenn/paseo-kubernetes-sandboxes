@@ -47,7 +47,14 @@ async function eventually(check) {
 }
 
 const image = (name, digit) => `registry.example.invalid/${name}@sha256:${digit.repeat(64)}`;
+// Every sandbox carries the MCP relay. These values match the static example guard.
+const mcpRelay = {
+  upstreamURL: "https://mcp.internal.example/mcp/agents", caSecretName: "paseo-mcp-ca",
+  image: image("paseo-controller", "1"),
+};
+const relaySetting = { upstreamURL: mcpRelay.upstreamURL, caSecretName: mcpRelay.caSecretName };
 const profile = {
+  mcpRelay,
   image: image("paseo-workspace", "2"),
   worktree: { claimName: "docker-worktrees", basePath: "/shared/worktrees", subPath: "worktrees" },
   repository: { claimName: "docker-repositories", basePath: "/shared/repositories", subPath: "repositories" },
@@ -136,6 +143,7 @@ function helmValues(profile, ...args) {
       tlsSecretName: "serving",
       gatewayClientCASecretName: "client-ca",
       sessionStorage,
+      mcpRelay: relaySetting,
       ...profile,
       principals: { testing: { gatewayIdentity: "gateway.test", profiles: [profileName] } },
     },
@@ -144,7 +152,8 @@ function helmValues(profile, ...args) {
 }
 
 function helm(profile, ...args) {
-  const { image, sessionPersistence, ...spec } = withSessionStorage(profile);
+  // The relay is a backend setting in Helm values, not part of the profile.
+  const { image, sessionPersistence, mcpRelay: _relay, ...spec } = withSessionStorage(profile);
   return helmValues({ image, profile: { id: profileName, ...spec } }, ...args);
 }
 
@@ -189,11 +198,11 @@ if (generated) {
     assert.doesNotMatch(disabled.stdout, dockerGuard);
     assert.equal(disabled.stdout.match(sessionGuard)?.length, 2);
   }
-  const legacyRoot = helmValues({ profiles: { [profileName]: { ...profile, sessionPersistence: undefined } } }, "--set-json",
+  const legacyRoot = helmValues({ profiles: { [profileName]: { ...profile, mcpRelay: undefined, sessionPersistence: undefined } } }, "--set-json",
     `docker.admission=${JSON.stringify({ enabled: true, profile: profileName })}`);
   const legacyScoped = helmValues({
     image: "registry.example.invalid/other-workspace:stable",
-    profiles: { [profileName]: { ...enabled, sessionPersistence: undefined } },
+    profiles: { [profileName]: { ...enabled, mcpRelay: undefined, sessionPersistence: undefined } },
   });
   for (const legacy of [legacyRoot, legacyScoped]) {
     assert.equal(legacy.status, 0, legacy.stderr);
@@ -524,17 +533,12 @@ if (!generated) {
   await eventually(() => dryRun(pod(gitPath, withSessionStorage(optedIn))));
   dryRun(storedController, { user: replicasetController });
 }
-if (generated) {
-  const mcpRelay = {
-    upstreamURL: "https://mcp.internal.example/mcp/agents", caSecretName: "paseo-mcp-ca",
-    image: image("paseo-controller", "1"),
-  };
-  const relayArgs = ["--set", `controller.mcpRelay.upstreamURL=${mcpRelay.upstreamURL},controller.mcpRelay.caSecretName=${mcpRelay.caSecretName}`];
-  const relayed = () => pod(gitPath, { ...optedIn, mcpRelay });
-  dryRun(relayed(), { denied: policyDenial });
-  installChart(optedIn, ...relayArgs);
-  await eventually(() => dryRun(relayed()));
-  dryRun(withHome(), { denied: policyDenial });
+// The relay sidecar is required on every sandbox pod and pinned exactly.
+{
+  const relayed = withHome;
+  dryRun(relayed());
+  // A sandbox pod without the relay sidecar is denied.
+  dryRun(pod(gitPath, { ...policy.profileFor("testing", profileName), mcpRelay: undefined }), { denied: policyDenial });
   for (const change of [
     (p) => p.spec.containers[2].image = "registry.example.invalid/relay:latest",
     (p) => p.spec.containers[2].env[0].value = "https://other.internal/mcp/agents",
@@ -551,6 +555,8 @@ if (generated) {
     change(altered);
     dryRun(altered, { denied: policyDenial });
   }
+}
+if (generated) {
   // With an acknowledged sync NFS export the controller gets one more environment variable.
   installChart(optedIn, "--set", "controller.sessionStorage.nfsSyncExport=true");
   const syncController = structuredClone(storedController);
@@ -560,9 +566,16 @@ if (generated) {
   const wrongSync = structuredClone(syncController);
   wrongSync.spec.containers[0].env.at(-1).value = "false";
   dryRun(wrongSync, { user: replicasetController, denied: policyDenial });
-  installChart({ ...optedIn, mcpRelayEnabled: false }, ...relayArgs);
-  await eventually(() => dryRun(withHome()));
-  dryRun(relayed(), { denied: policyDenial });
+  // The relay can't be turned off per profile any more.
+  const disabledRelay = helm({ ...optedIn, admission: { enabled: true }, mcpRelayEnabled: false });
+  assert.notEqual(disabledRelay.status, 0);
+  assert.match(disabledRelay.stderr, /every sandbox now has the MCP relay/);
+  const missingRelay = renderValues({ installation: { role: "backend" }, namespace: { create: false },
+    image: image("paseo-controller", "1"), controller: { tlsSecretName: "serving", gatewayClientCASecretName: "client-ca",
+      sessionStorage, image: profile.image, profile: { id: profileName, worktree: profile.worktree },
+      principals: { testing: { gatewayIdentity: "gateway.test", profiles: [profileName] } } } });
+  assert.notEqual(missingRelay.status, 0);
+  assert.match(missingRelay.stderr, /Every sandbox needs the MCP relay/);
 
 }
 console.log("Docker guest allowed and denied admission cases passed with server-side dry-run.");

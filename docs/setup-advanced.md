@@ -245,43 +245,30 @@ Create `gateway-auth-header.txt` with mode 0600 and the line `Authorization: Bea
 
 ### Paseo MCP tools in sandboxes
 
-On each Standard or Docker backend that should reach its Paseo daemon, configure a private
-HTTPS route to the password-protected daemon's agent MCP endpoint. The HTTPS hostname must match the certificate
-and the frontend must forward `/mcp/agents`, the query string and the Authorization header
-to Paseo. If the frontend preserves its public-facing Host header, allow that hostname in
-Paseo's HTTP host configuration. Limit network access to the intended daemon and private frontend.
-Use this configuration only where the sandbox workloads are trusted to hold the daemon's
-existing shared MCP capability and caller semantics.
+Every sandbox, on every backend and for every profile, reaches Paseo's MCP tools through a relay sidecar. This covers the Paseo MCP tools and plugin tools such as `github_*`. The relay is required: a backend without it doesn't render, and the controller refuses to start.
 
-For each backend release, create an existing Secret in its namespace with
-the upstream trust bundle in `ca.crt`, then configure these Helm values.
+Configure a private HTTPS route to the password-protected daemon's agent MCP endpoint. The HTTPS hostname must match the certificate, and the frontend must forward `/mcp/agents`, the query string and the Authorization header to Paseo. If the frontend preserves its public-facing Host header, allow that hostname in Paseo's HTTP host configuration. Limit network access to the intended daemon and private frontend. Sandbox workloads hold the daemon's existing shared MCP capability and caller semantics, so use trusted workloads only.
+
+In each backend namespace, create a Secret with the upstream trust bundle in `ca.crt`. Then set the relay once, at the root of the shared installation values. It applies to every backend:
 
 ```yaml
-controller:
-  mcpRelay:
-    upstreamURL: https://paseo-mcp.example.internal/mcp/agents
-    caSecretName: paseo-mcp-ca
+mcpRelay:
+  upstreamURL: https://paseo-mcp.example.internal/mcp/agents
+  caSecretName: paseo-mcp-ca
 ```
 
-Configuring both settings enables the relay on all profiles on that backend. Set
-`controller.profile.mcpRelayEnabled: false` to opt out of a specific profile.
-Leaving both settings empty preserves the existing profiles and pod shape on upgrade.
+With direct Helm values, set the same block under `controller.mcpRelay`. A backend may repeat the root value; a different value is an error. The chart can't derive the upstream itself, because the daemon's private route isn't part of the Gateway values.
 
-The relay uses the controller image and listens at `127.0.0.1:6767` inside each
-workspace and warm pod. It accepts only
-`/mcp/agents` and streams MCP requests and responses. Paseo still authenticates requests
-and uses the caller ID supplied by its existing provider configuration. The relay
-requires no new token or provider configuration. A pod becomes Ready when a probe
-through the relay reaches the verified upstream and gets Paseo's expected HTTP 401
-for an unauthenticated request.
+The relay uses the controller image and listens at `127.0.0.1:6767` inside each workspace and warm pod. It accepts only `/mcp/agents` and streams MCP requests and responses. Paseo still authenticates requests and uses the caller ID supplied by its existing provider configuration, so the relay needs no new token or provider configuration. A pod becomes Ready when a probe through the relay reaches the verified upstream and gets Paseo's expected HTTP 401 for an unauthenticated request.
 
-Pause launches, verify the private route and trust bundle, and stop affected sandboxes
-before enabling or changing the relay. In a Docker guest, render the new Deny policy
-with the digest-pinned controller, workspace and Docker images, then follow the
-[guard migration procedure](#optional-docker-profile-for-trusted-workspaces) for the updated pod shape before
-resuming launches. Test Ready status and a Paseo tool call in a fresh Claude and Codex
-agent. To roll back the feature, pause launches, stop affected sandboxes, remove the
-relay values, and reconcile the matching Docker policy and backend before relaunching.
+**Upgrade.** v0.8.6 and earlier allowed a backend without a relay and a per-profile opt-out:
+
+1. Add the root `mcpRelay` and create the CA Secret in every backend namespace, including Docker backends that had no relay.
+2. Remove `controller.profile.mcpRelayEnabled`. `true` is still accepted for this release with a warning. `false` fails the render.
+3. In a Docker guest, render the new Deny policy with the digest-pinned controller, workspace and Docker images. Then follow the [guard migration procedure](#optional-docker-profile-for-trusted-workspaces) for the new pod shape before resuming launches. A host-side guard must admit the relay sidecar on every sandbox pod.
+4. Stop the sandboxes created before the upgrade, so that they get the relay.
+
+Test Ready status and a Paseo tool call in a fresh Claude and Codex agent on every backend.
 
 ### Optional profile mounts
 

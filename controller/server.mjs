@@ -57,6 +57,11 @@ const mounts = await createMountSelections({
     mountRecord = await kube.saveConfigMapData(mountRecord, { "selections.json": JSON.stringify(next) });
   },
 });
+// Every sandbox reaches Paseo's MCP tools through its relay; a profile without one is a configuration error.
+const unrelayed = Object.entries(config.profiles).filter(([, profile]) => !profile.mcpRelay).map(([name]) => name);
+if (unrelayed.length) {
+  throw new Error(`Profiles ${unrelayed.join(", ")} have no MCP relay. Set controller.mcpRelay so every sandbox reaches Paseo's tools.`);
+}
 const persistenceProfiles = Object.values(config.profiles).map(({ sessionPersistence }) => sessionPersistence);
 if (persistenceProfiles.some((profile) => !profile?.harnesses.claude || !profile.harnesses.codex)) {
   throw new Error("Every backend profile requires durable Claude and Codex session storage. Upgrade the backend configuration.");

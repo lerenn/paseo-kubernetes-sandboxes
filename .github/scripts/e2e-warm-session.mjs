@@ -82,6 +82,40 @@ function certificates(namespace, service) {
   kubectl("-n", namespace, "create", "secret", "generic", "client-ca", "--from-file", `ca.crt=${join(dir, "ca.crt")}`);
 }
 
+// A stand-in for the daemon's private /mcp/agents route: HTTPS with its own CA, answering 401 without
+// credentials, as Paseo does, and echoing the credentials otherwise. Every sandbox relays to it.
+const mcp = { namespace: "mcp", service: "mcp-mock" };
+function mcpUpstream() {
+  const dir = join(work, "mcp");
+  run("mkdir", ["-p", dir]);
+  const ssl = (...args) => run("openssl", args, {});
+  const host = `${mcp.service}.${mcp.namespace}.svc`;
+  ssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "2",
+    "-subj", "/CN=mcp-ca", "-keyout", join(dir, "ca.key"), "-out", join(dir, "ca.crt"));
+  writeFileSync(join(dir, "ext"), `subjectAltName=DNS:${host}\n`);
+  ssl("req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-subj", `/CN=${host}`,
+    "-keyout", join(dir, "tls.key"), "-out", join(dir, "tls.csr"));
+  ssl("x509", "-req", "-in", join(dir, "tls.csr"), "-CA", join(dir, "ca.crt"), "-CAkey", join(dir, "ca.key"),
+    "-CAcreateserial", "-days", "2", "-extfile", join(dir, "ext"), "-out", join(dir, "tls.crt"));
+  kubectl("create", "namespace", mcp.namespace);
+  kubectl("-n", mcp.namespace, "create", "secret", "tls", "mcp-mock", "--cert", join(dir, "tls.crt"), "--key", join(dir, "tls.key"));
+  const server = `const fs = require("fs");
+    require("https").createServer({ key: fs.readFileSync("/tls/tls.key"), cert: fs.readFileSync("/tls/tls.crt") }, (req, res) => {
+      if (req.url.split("?")[0] !== "/mcp/agents") { res.writeHead(404); return res.end(); }
+      if (!req.headers.authorization) { res.writeHead(401); return res.end("unauthenticated"); }
+      res.writeHead(200, { "content-type": "text/plain" }); res.end("mcp-ok " + req.headers.authorization);
+    }).listen(8443);`;
+  apply({ apiVersion: "apps/v1", kind: "Deployment", metadata: { name: mcp.service, namespace: mcp.namespace },
+    spec: { selector: { matchLabels: { app: mcp.service } }, template: { metadata: { labels: { app: mcp.service } }, spec: {
+      containers: [{ name: "mcp", image: controllerImage, imagePullPolicy: "IfNotPresent", command: ["node", "-e", server],
+        ports: [{ containerPort: 8443 }], volumeMounts: [{ name: "tls", mountPath: "/tls", readOnly: true }] }],
+      volumes: [{ name: "tls", secret: { secretName: "mcp-mock" } }] } } } });
+  apply({ apiVersion: "v1", kind: "Service", metadata: { name: mcp.service, namespace: mcp.namespace },
+    spec: { selector: { app: mcp.service }, ports: [{ port: 8443, targetPort: 8443 }] } });
+  kubectl("-n", mcp.namespace, "rollout", "status", `deployment/${mcp.service}`, "--timeout=180s");
+  return { upstreamURL: `https://${host}:8443/mcp/agents`, ca: join(dir, "ca.crt") };
+}
+
 function storage(namespace) {
   onNode(`set -e
     mkdir -p /e2e/${namespace}/sessions/data /e2e/data/worktrees/abcd1234 /e2e/data/src/repo/.git
@@ -121,6 +155,7 @@ async function install(id, port) {
   if (id === "docker") kubectl("label", "namespace", namespace, "pod-security.kubernetes.io/enforce=privileged");
   storage(namespace);
   certificates(namespace, service);
+  kubectl("-n", namespace, "create", "secret", "generic", "mcp-ca", "--from-file", `ca.crt=${relay.ca}`);
   const security = { runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000 };
   const values = {
     installation: { role: "backend" },
@@ -132,6 +167,7 @@ async function install(id, port) {
       gatewayClientCASecretName: "client-ca",
       allowDirectMigration: true,
       sessionStorage: { claimName: "sessions", claudeConfigDir: `${home}/.claude`, codexConfigDir: `${home}/.codex` },
+      mcpRelay: { upstreamURL: relay.upstreamURL, caSecretName: "mcp-ca" },
       profile: {
         id,
         worktree: { claimName: "worktrees", basePath: worktrees, subPath: "worktrees", pathDepth: 2 },
@@ -299,6 +335,16 @@ async function steps(id, port, stops) {
   assert.match(write.stdout, new RegExp(`^${first.id}$`, "m"));
   assert.match(write.stdout, new RegExp(`^/var/run/paseo-sessions/${sandbox}/claude/projects$`, "m"));
   assert.match(write.stdout, new RegExp(`^/var/run/paseo-sessions/${sandbox}/codex/sessions$`, "m"));
+  // Every sandbox, Standard and Docker, reaches Paseo's MCP tools through its relay.
+  assert.ok(claimed.spec.containers.some((c) => c.name === "mcp-relay"), `${id} pods carry the MCP relay`);
+  const mcpCall = (auth) => exec(port, "ws", first.root, `bash -c 'exec 3<>/dev/tcp/127.0.0.1/6767
+    printf "GET /mcp/agents HTTP/1.1\\r\\nHost: relay\\r\\n${auth}Connection: close\\r\\n\\r\\n" >&3; cat <&3'`);
+  const anonymous = await mcpCall("");
+  assert.equal(anonymous.code, 0, anonymous.stderr);
+  assert.match(anonymous.stdout, /^HTTP\/1\.1 401/, `${id}: the relay passes the upstream's 401`);
+  const authorized = await mcpCall("Authorization: Bearer e2e-agent\\r\\n");
+  assert.match(authorized.stdout, /^HTTP\/1\.1 200/);
+  assert.match(authorized.stdout, /mcp-ok Bearer e2e-agent/, `${id}: an agent reaches the MCP endpoint through the relay`);
   if (privileged) {
     const sidecar = kubectl("-n", namespace, "exec", claimed.metadata.name, "-c", "docker", "--", "cat", `${first.root}/README`);
     assert.equal(sidecar.trim(), first.id, "the Docker sidecar sees the workspace's exact mount");
@@ -386,7 +432,9 @@ async function steps(id, port, stops) {
   console.log(`${id}: warm claim kept UID ${warm.metadata.uid}; Claude ${claudeSession} and Codex ${codexSession} resumed in ${replacement.metadata.uid}; pool replenished with ${replenished.metadata.uid}.`);
 }
 
+let relay;
 try {
+  relay = mcpUpstream();
   await install("standard", 18443);
   await install("docker", 18444);
   await scenario("standard", 18443);

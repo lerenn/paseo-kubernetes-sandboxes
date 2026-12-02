@@ -70,6 +70,19 @@ select_values() {
 }
 
 selected=$(select_values)
+# One MCP relay for every backend: the root mcpRelay of shared values applies to each controller.
+# A backend may repeat it, but a different per-backend value is an error.
+if [[ "$role" == backend ]]; then
+  root_relay=$(yq -o=json -I=0 '.mcpRelay // null' -- "$values")
+  backend_relay=$(yq -o=json -I=0 '.controller.mcpRelay // null' - <<< "$selected")
+  if [[ "$root_relay" != null && "$backend_relay" != null && "$root_relay" != "$backend_relay" ]]; then
+    echo "controllers.$component.mcpRelay differs from the root mcpRelay. Every sandbox uses one MCP relay; keep only the root mcpRelay." >&2
+    exit 1
+  fi
+  if [[ "$root_relay" != null && "$backend_relay" == null ]]; then
+    selected=$(ROOT_RELAY="$root_relay" yq '.controller.mcpRelay = (strenv(ROOT_RELAY) | from_json)' - <<< "$selected")
+  fi
+fi
 if (( $# == 0 )); then
   printf '%s\n' "$selected"
   exit

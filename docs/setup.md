@@ -7,13 +7,14 @@
 - Use Kubernetes 1.34+, Helm, Mike Farah yq v4, and cert-manager. Pre-create the Gateway and Standard namespaces from your values file.
 - In the Standard namespace, provision PVCs backed by the daemon's worktree and Git storage. Use ReadWriteMany across nodes. Match the daemon's absolute paths and make the files writable by the workspace image's UID and GID. Use an image with a POSIX shell, `env`, Git, and your agent tools.
 - In each backend namespace, provision a separate retained session PVC with directory fsync support, whose root is writable by UID 10001. The chart's bootstrap Job creates its `data/` directory. Claude and Codex keep resumable sessions there. See [workspace session persistence](setup-advanced.md#workspace-session-persistence).
+- Expose the daemon's agent MCP endpoint (`/mcp/agents`) on a private HTTPS route, and create a Secret with its CA in `ca.crt` in each backend namespace. Every sandbox reaches Paseo's tools through it. See [Paseo MCP tools in sandboxes](setup-advanced.md#paseo-mcp-tools-in-sandboxes).
 - In the Gateway namespace, provision a dedicated, retained ReadWriteOncePod state PVC and a TLS Secret for the daemon-facing hostname. Expose it over private HTTPS that preserves bidirectional HTTP/2 and allows long-lived streams.
 
 ### Configure controllers and Gateway
 
 1. Copy [the shared example](../config/installation-values.example.yaml) to `values.yaml`. For Standard only, remove `controllers.docker` and the two Docker grants under root `principals`.
 2. Under `controllers.standard`, set the namespace, workspace image, `sessionStorage.claimName`, and `profile.worktree` and `profile.repository` mappings. Use `subPath` if the daemon's base path maps to a PVC subdirectory. Linked Git worktrees need the repository mapping for the common Git directory.
-3. At the root, set the Gateway namespace, TLS Secret, state claim, and private ClusterIssuer. With `internalTLS.bootstrap: true`, the Gateway creates the issuer. Restrict issuance to trusted operators and namespaces. In a shared cluster, use a managed issuer with a policy that reserves the Gateway's DNS identity and set `internalTLS.bootstrap: false`.
+3. At the root, set `mcpRelay.upstreamURL` and `mcpRelay.caSecretName`, then the Gateway namespace, TLS Secret, state claim, and private ClusterIssuer. With `internalTLS.bootstrap: true`, the Gateway creates the issuer. Restrict issuance to trusted operators and namespaces. In a shared cluster, use a managed issuer with a policy that reserves the Gateway's DNS identity and set `internalTLS.bootstrap: false`.
 4. Match the root `clientIdentity` to the controller principal's `gatewayIdentity`. Under root `principals`, grant the public alias `standard` and map the `standard` backend to a principal that has the controller's `profile.id`. Keep release names and principal IDs stable.
 5. Generate one token per daemon. Run as the daemon OS user with `TOKEN_FILE` set to a new absolute path. Put the printed digest in root `principals.<name>.tokenSha256` and keep the raw token in the daemon's file.
 

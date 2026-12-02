@@ -78,11 +78,10 @@
 
 {{- define "sandbox.workspaceProfiles" -}}
 {{- $profiles := include "sandbox.rawWorkspaceProfiles" . | fromJson -}}
+{{- /* Every sandbox pod carries the MCP relay, so agents always reach Paseo's MCP tools. */ -}}
 {{- $relay := default dict (default dict .Values.controller).mcpRelay -}}
-{{- if or $relay.upstreamURL $relay.caSecretName -}}
-  {{- if not (and (kindIs "string" $relay.upstreamURL) (regexMatch `^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/mcp/agents$` $relay.upstreamURL) (kindIs "string" $relay.caSecretName) (regexMatch "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$" $relay.caSecretName)) -}}
-    {{- fail "Set controller.mcpRelay.upstreamURL to the private HTTPS /mcp/agents endpoint and controller.mcpRelay.caSecretName to its CA Secret." -}}
-  {{- end -}}
+{{- if not (and (kindIs "string" $relay.upstreamURL) (regexMatch `^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/mcp/agents$` $relay.upstreamURL) (kindIs "string" $relay.caSecretName) (regexMatch "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$" $relay.caSecretName)) -}}
+  {{- fail "Every sandbox needs the MCP relay to reach Paseo's tools. Set controller.mcpRelay.upstreamURL to the daemon's private HTTPS /mcp/agents endpoint and controller.mcpRelay.caSecretName to its CA Secret (or mcpRelay at the root of shared installation values). See docs/setup-advanced.md#paseo-mcp-tools-in-sandboxes." -}}
 {{- end -}}
 {{- $resolved := dict -}}
 {{- range $name, $profile := $profiles -}}
@@ -90,12 +89,11 @@
   {{- if hasKey $profile "mcpRelay" -}}
     {{- fail "Configure the MCP relay centrally with controller.mcpRelay." -}}
   {{- end -}}
-  {{- if and (hasKey $profile "mcpRelayEnabled") (not (kindIs "bool" $profile.mcpRelayEnabled)) -}}
-    {{- fail "Profile mcpRelayEnabled must be a boolean." -}}
+  {{- /* mcpRelayEnabled is accepted for one release, as true only; the relay can't be turned off. */ -}}
+  {{- if and (hasKey $profile "mcpRelayEnabled") (ne (toString $profile.mcpRelayEnabled) "true") -}}
+    {{- fail (printf "Profile %s sets mcpRelayEnabled: %v, but every sandbox now has the MCP relay. Remove mcpRelayEnabled." $name $profile.mcpRelayEnabled) -}}
   {{- end -}}
-  {{- if and $relay.upstreamURL (ne (toString $profile.mcpRelayEnabled) "false") -}}
-    {{- $_ := set $profile "mcpRelay" (dict "upstreamURL" $relay.upstreamURL "caSecretName" $relay.caSecretName "image" (include "sandbox.image" $)) -}}
-  {{- end -}}
+  {{- $_ := set $profile "mcpRelay" (dict "upstreamURL" $relay.upstreamURL "caSecretName" $relay.caSecretName "image" (include "sandbox.image" $)) -}}
   {{- $_ := unset $profile "mcpRelayEnabled" -}}
   {{- if hasKey $profile "trustedSharedProjects" -}}
     {{- fail (printf "Profile %s: trustedSharedProjects was removed. Each warm pod now mounts exactly one prepared checkout, so delete trustedSharedProjects and keep warmPoolCount (see docs/setup-advanced.md#warm-pods)." $name) -}}

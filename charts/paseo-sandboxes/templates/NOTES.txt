@@ -1,0 +1,8 @@
+{{- if eq (include "sandbox.installationRole" .) "backend" }}
+{{- range $name, $profile := include "sandbox.rawWorkspaceProfiles" . | fromJson }}
+{{- if hasKey $profile "mcpRelayEnabled" }}
+WARNING: profile {{ $name }} sets mcpRelayEnabled, which is deprecated and will be rejected in the next
+release. Every sandbox now has the MCP relay; remove mcpRelayEnabled from your values.
+{{- end }}
+{{- end }}
+{{- end }}

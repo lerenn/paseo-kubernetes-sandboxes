@@ -22,6 +22,12 @@ principals:
       standard: paseo-daemon
       docker: paseo-daemon
 
+# Every sandbox, on every backend, reaches Paseo's MCP tools through this relay. Create the CA Secret
+# in each backend namespace. See docs/setup-advanced.md#paseo-mcp-tools-in-sandboxes.
+mcpRelay:
+  upstreamURL: https://paseo-mcp.example.internal/mcp/agents
+  caSecretName: paseo-mcp-ca
+
 controllers:
   standard:
     namespace:
