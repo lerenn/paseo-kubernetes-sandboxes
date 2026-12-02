@@ -226,3 +226,18 @@ test("the daemon's Git ignores replace refs a sandbox could write", async () => 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("the daemon's environment can't point the plugin's Git at another repository", async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "safe-git-env-")));
+  const saved = { GIT_DIR: process.env.GIT_DIR, GIT_OBJECT_DIRECTORY: process.env.GIT_OBJECT_DIRECTORY };
+  try {
+    const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, "-c", "user.name=t", "-c", "user.email=t@t", ...args], { encoding: "utf8" }).trim();
+    for (const name of ["a", "b"]) { git(dir, "init", "-q", name); git(join(dir, name), "commit", "-q", "--allow-empty", "-m", name); }
+    process.env.GIT_DIR = join(dir, "b", ".git");
+    process.env.GIT_OBJECT_DIRECTORY = join(dir, "b", ".git", "objects");
+    assert.equal(await runSafeGit(join(dir, "a"), ["log", "-1", "--format=%s"]), "a");
+  } finally {
+    for (const [name, value] of Object.entries(saved)) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }
+    await rm(dir, { recursive: true, force: true });
+  }
+});
