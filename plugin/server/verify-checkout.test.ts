@@ -123,3 +123,21 @@ test("the base must be in the history of origin's protected branch", async () =>
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("only Git LFS and git-crypt files may differ from their blob, never ident or end-of-line variants", async () => {
+  const { dir, main, git } = fixture();
+  try {
+    writeFileSync(join(main, ".gitattributes"), "s.sh ident\n");
+    writeFileSync(join(main, "s.sh"), 'echo "$Id$"\n');
+    git(main, "add", ".");
+    git(main, "commit", "-qm", "ident");
+    const commit = git(main, "rev-parse", "HEAD");
+    const wt = join(dir, "wt2");
+    git(main, "worktree", "add", "-q", "--detach", wt, commit);
+    // A foreign $Id$ survives checkout, and the clean step collapses it back to the genuine blob.
+    writeFileSync(join(wt, "s.sh"), 'echo "$Id: "; touch PWNED; " $"\n');
+    await assert.rejects(verifyCheckout({ worktree: wt, commit, commonDir: join(main, ".git") }), /differs from .*s\.sh/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

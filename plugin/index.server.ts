@@ -63,7 +63,7 @@ export default function contribute(server: PluginServerContext) {
       // A sandbox started before refs/replace was read-only could still plant replace refs; refuse them here too.
       await prepareGitProtection({ root: repo.root, commonDir: repo.gitDir ?? join(repo.root, ".git"), layout: repo.git.layout,
         ...(repo.git.layout === "linked" && { admin: repo.git.admin }) });
-      const { objects, ms } = await verifyCheckout({ worktree: repo.root, commit, ...(repo.gitDir && { commonDir: repo.gitDir }) });
+      const { objects, ms } = await verifyCheckout({ worktree: repo.root, commit, commonDir: repo.gitDir ?? join(repo.root, ".git") });
       // Which guarantee applied: in a protected branch's history (level 2), or only served by origin (level 1, "*").
       const level = typeof branch === "string" ? `level 2, in the history of origin's ${branch}` : "level 1, fetchable from origin (baseBranches \"*\")";
       console.log(`Kubernetes Sandbox: workspace ${workspaceId} setup base ${commit} verified (${level}); ` +

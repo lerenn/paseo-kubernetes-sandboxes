@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { lstat, mkdir, mkdtemp, readdir, readlink, rm } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, readlink, realpath, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { runSafeGit } from "./safe-git.js";
@@ -60,6 +60,7 @@ async function readVerified(worktree: string, ids: string[], algorithm: "sha1" |
   return objects;
 }
 
+const utf8 = new TextDecoder("utf-8", { fatal: true });
 // A tree object's entries: "<mode> <name>\0<raw id>".
 function parseTree(body: Buffer, idBytes: number) {
   const entries: { mode: string; name: string; oid: string }[] = [];
@@ -69,8 +70,9 @@ function parseTree(body: Buffer, idBytes: number) {
     const nul = body.indexOf(0, space + 1);
     if (space < 0 || nul < 0 || nul + 1 + idBytes > body.length) throw new Error("A tree of the workspace's base is malformed; setup did not run.");
     const mode = body.subarray(at, space).toString("latin1");
-    const name = body.subarray(space + 1, nul).toString("utf8");
-    if (!name || name === "." || name === ".." || name.includes("/") || name === ".git") {
+    let name: string;
+    try { name = utf8.decode(body.subarray(space + 1, nul)); } catch { name = ""; }
+    if (!name || name === "." || name === ".." || name.includes("/") || name.includes("\n") || name === ".git") {
       throw new Error(`The workspace's base names a path Git refuses (${JSON.stringify(name)}); setup did not run.`);
     }
     entries.push({ mode, name, oid: body.subarray(nul + 1, nul + 1 + idBytes).toString("hex") });
@@ -170,9 +172,27 @@ export async function verifyCheckout({ worktree, commit, commonDir, timeoutMs = 
     });
   }
   if (filtered.length && !differs.length) {
-    const hashes = (await git(["hash-object", "--stdin-paths"], { input: filtered.join("\n") + "\n", maxBuffer: 64 * 1024 * 1024 }))
-      .split("\n");
-    filtered.forEach((path, index) => { if (hashes[index] !== expected.get(path)!.oid) differs.push(path); });
+    // Only Git LFS and git-crypt files: their clean filter maps exactly one content to the blob. ident
+    // and end-of-line conversion map many (a "$Id: …$" or CRLF variant of a script), so those are refused.
+    const attributes = await git(["check-attr", "-z", "--stdin", "filter", "ident", "text", "eol"],
+      { input: filtered.join("\0") + "\0", maxBuffer: 64 * 1024 * 1024 }).catch(() => "");
+    const values = new Map<string, Record<string, string>>();
+    const fields = attributes.split("\0");
+    for (let i = 0; i + 2 < fields.length; i += 3) {
+      const [path, name, value] = [fields[i]!, fields[i + 1]!, fields[i + 2]!];
+      values.set(path, { ...values.get(path), [name]: value });
+    }
+    const trusted = filtered.filter((path) => {
+      const attrs = values.get(path) ?? {};
+      return ["lfs", "git-crypt"].includes(attrs.filter ?? "") && ["unspecified", "unset"].includes(attrs.ident ?? "unspecified") &&
+        ["unspecified", "unset"].includes(attrs.text ?? "unspecified") && (attrs.eol ?? "unspecified") === "unspecified";
+    });
+    for (const path of filtered) if (!trusted.includes(path)) differs.push(path);
+    if (trusted.length) {
+      const hashes = (await git(["hash-object", "--stdin-paths"], { input: trusted.join("\n") + "\n", maxBuffer: (trusted.length + 1) * 70 }))
+        .split("\n");
+      trusted.forEach((path, index) => { if (hashes[index] !== expected.get(path)!.oid) differs.push(path); });
+    }
   }
   for (const path of expected.keys()) if (!seen.has(path)) differs.push(path);
   if (differs.length) {
@@ -224,7 +244,7 @@ export async function verifyBaseOnOrigin({ sourceCheckout, commit, branches, hom
   const run = previous.catch(() => undefined).then(async () => {
     await mkdir(mirror, { recursive: true, mode: 0o700 });
     // Its own repository, not one enclosing it (a home directory under version control).
-    if (await runSafeGit(mirror, ["rev-parse", "--absolute-git-dir"], { timeoutMs: 10_000 }).catch(() => "") !== join(mirror, ".git") ||
+    if (await runSafeGit(mirror, ["rev-parse", "--absolute-git-dir"], { timeoutMs: 10_000 }).catch(() => "") !== join(await realpath(mirror), ".git") ||
         await runSafeGit(mirror, ["config", "--get", "remote.origin.url"], { timeoutMs: 10_000 }).catch(() => "") !== origin) {
       await rm(mirror, { recursive: true, force: true });
       await mkdir(mirror, { recursive: true, mode: 0o700 });
