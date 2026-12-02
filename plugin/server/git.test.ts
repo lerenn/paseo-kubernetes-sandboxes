@@ -1,0 +1,156 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { gitLayout, prepareGitProtection } from "./git.js";
+import { resolveRepo } from "./repo.js";
+import { runSafeGit } from "./safe-git.js";
+
+// A repository with a linked worktree, as a sandbox shares it with the daemon.
+function fixture() {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "git-protection-")));
+  const env = { ...process.env, GIT_CONFIG_NOSYSTEM: "1", HOME: dir };
+  const plain = (cwd: string, ...args: string[]) =>
+    execFileSync("git", ["-C", cwd, "-c", "user.email=t@t", "-c", "user.name=t", ...args], { stdio: "pipe", env }).toString().trim();
+  const main = join(dir, "main");
+  mkdirSync(main);
+  plain(main, "init", "-q", "-b", "trunk");
+  writeFileSync(join(main, "file"), "one\n");
+  plain(main, "add", "file");
+  plain(main, "commit", "-q", "-m", "init");
+  const wt = join(dir, "wt");
+  plain(main, "worktree", "add", "-q", "-b", "feat", wt);
+  const marker = (name: string) => join(dir, `ran-${name}`);
+  const program = (name: string) => {
+    const path = join(dir, `${name}.sh`);
+    writeFileSync(path, `#!/bin/sh\ntouch '${marker(name)}'\ncat\n`);
+    chmodSync(path, 0o755);
+    return path;
+  };
+  return { dir, main, wt, marker, program, plain, env };
+}
+
+test("the daemon's Git never runs a submodule's own fsmonitor or filter a sandbox planted", async () => {
+  const { dir, wt, marker, program, plain, env } = fixture();
+  const home = process.env.HOME;
+  process.env.HOME = dir;
+  try {
+    // A gitlink in the sandbox-writable index, and a nested repository whose config runs code.
+    const sub = join(wt, "sub");
+    mkdirSync(sub);
+    plain(sub, "init", "-q");
+    writeFileSync(join(sub, "tracked"), "x\n");
+    writeFileSync(join(sub, ".gitattributes"), "tracked filter=evil\n");
+    plain(sub, "add", "tracked", ".gitattributes");
+    plain(sub, "commit", "-q", "-m", "s");
+    plain(wt, "update-index", "--add", "--cacheinfo", `160000,${plain(sub, "rev-parse", "HEAD")},sub`);
+    plain(sub, "config", "core.fsmonitor", program("fsmonitor"));
+    plain(sub, "config", "filter.evil.clean", program("filter"));
+    writeFileSync(join(sub, "tracked"), "changed\n");
+    // Sanity: plain status recurses into it and runs its programs.
+    spawnSync("git", ["-C", wt, "status"], { env });
+    assert.ok(existsSync(marker("fsmonitor")) || existsSync(marker("filter")), "plain git status runs the submodule's programs");
+    rmSync(marker("fsmonitor"), { force: true });
+    rmSync(marker("filter"), { force: true });
+    await runSafeGit(wt, ["status", "--porcelain"]);
+    await runSafeGit(wt, ["diff", "--stat"]);
+    assert.deepEqual(["fsmonitor", "filter"].filter((name) => existsSync(marker(name))), []);
+  } finally {
+    process.env.HOME = home;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a redirected .git pointer or commondir is refused, never followed", async () => {
+  const { dir, main, wt } = fixture();
+  try {
+    assert.deepEqual(await gitLayout(wt, join(main, ".git")), { layout: "linked", admin: "wt" });
+    const original = readFileSync(join(wt, ".git"), "utf8");
+    const evil = join(wt, "evil");
+    mkdirSync(join(evil, "worktrees", "wt"), { recursive: true });
+    for (const pointer of [`gitdir: ${join(evil, "worktrees", "wt")}\n`, `gitdir: ${join(main, ".git", "worktrees", "..", "wt")}\n`]) {
+      writeFileSync(join(wt, ".git"), pointer);
+      await assert.rejects(gitLayout(wt, join(main, ".git")), /does not point back/);
+    }
+    writeFileSync(join(wt, ".git"), original);
+    writeFileSync(join(main, ".git", "worktrees", "wt", "commondir"), `${evil}\n`);
+    await assert.rejects(gitLayout(wt, join(main, ".git")), /does not point back/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("launch preparation creates the protected directories and refuses per-worktree config", async () => {
+  const { dir, main, wt, plain } = fixture();
+  const home = process.env.HOME;
+  process.env.HOME = dir;
+  try {
+    rmSync(join(main, ".git", "hooks"), { recursive: true });
+    const repo = await resolveRepo(wt);
+    assert.deepEqual(repo.git, { layout: "linked", admin: "wt" });
+    for (const name of ["hooks", "info", "modules", "worktrees", "paseo-sandbox-reserved"]) {
+      assert.ok(existsSync(join(main, ".git", name)), name);
+    }
+    assert.deepEqual((await resolveRepo(main)).git, { layout: "standalone" });
+    plain(main, "config", "extensions.worktreeConfig", "true");
+    await assert.rejects(prepareGitProtection({ root: wt, commonDir: join(main, ".git"), layout: "linked", admin: "wt" }),
+      /extensions\.worktreeConfig/);
+    await assert.rejects(resolveRepo(wt), /extensions\.worktreeConfig/);
+    const none = join(dir, "plain");
+    mkdirSync(none);
+    assert.deepEqual((await resolveRepo(none)).git, { layout: "none" });
+  } finally {
+    process.env.HOME = home;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("launch preparation refuses symlinked Git metadata and hooks linking out, and only reports an in-checkout hooksPath", async () => {
+  const { dir, main, wt, plain } = fixture();
+  const home = process.env.HOME;
+  process.env.HOME = dir;
+  try {
+    const warnings: string[] = [];
+    const prepare = () => prepareGitProtection({
+      root: wt, commonDir: join(main, ".git"), layout: "linked", admin: "wt", warn: (message) => warnings.push(message),
+    });
+    const git = join(main, ".git");
+    await prepare();
+    // A hook linking into a sandbox-writable worktree.
+    symlinkSync(join(wt, "file"), join(git, "hooks", "pre-push"));
+    await assert.rejects(prepare(), /links outside the hooks directory/);
+    rmSync(join(git, "hooks", "pre-push"));
+    // Protected paths replaced by symlinks into the sandbox's own writable admin directory.
+    for (const name of ["info", "modules"]) {
+      renameSync(join(git, name), join(dir, `${name}.saved`));
+      symlinkSync(join(git, "worktrees", "wt"), join(git, name));
+      await assert.rejects(prepare(), /must be a real directory, not a symlink/);
+      rmSync(join(git, name));
+      renameSync(join(dir, `${name}.saved`), join(git, name));
+    }
+    const commondir = join(git, "worktrees", "wt", "commondir");
+    renameSync(commondir, join(dir, "commondir"));
+    symlinkSync(join(dir, "commondir"), commondir);
+    await assert.rejects(prepare(), /must be a real file, not a symlink/);
+    rmSync(commondir);
+    renameSync(join(dir, "commondir"), commondir);
+    await prepare();
+    assert.deepEqual(warnings, []);
+    // husky-style hooks inside the checkout don't block a launch: the plugin's Git ignores them.
+    plain(main, "config", "core.hooksPath", ".husky");
+    await prepare();
+    plain(main, "config", "core.hooksPath", join(wt, "hooks"));
+    await prepare();
+    assert.equal(warnings.length, 2);
+    assert.match(warnings[0]!, /core\.hooksPath "\.husky"/);
+    // An absolute hooksPath outside the checkout, like a repository's own .git/hooks, is fine.
+    plain(main, "config", "core.hooksPath", join(git, "hooks"));
+    await prepare();
+    assert.equal(warnings.length, 2);
+  } finally {
+    process.env.HOME = home;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -74,7 +74,8 @@ async function eventually(check) {
 
 // Pod shapes as the controller, the ReplicaSet controller and the Job controller create them.
 const sandboxName = "sbx-" + "a".repeat(32);
-const sandbox = () => buildPod(sandboxName, "daemon", profileName, profile, { root: profile.worktree.basePath + "/example" },
+const sandbox = (git = { layout: "none" }, gitDir) => buildPod(sandboxName, "daemon", profileName, profile,
+  { root: profile.worktree.basePath + "/example", gitDir, git },
   { apiVersion: "v1", kind: "Service", name: controller, uid: "00000000-0000-4000-a000-000000000000" });
 const fromTemplate = (template, name, owner) => ({
   apiVersion: "v1", kind: "Pod",
@@ -94,6 +95,35 @@ dryRun(bootstrapPod(), users.intruder, { denied });
 await eventually(() => dryRun(sandbox(), users.controller));
 dryRun(controllerPod(), users.replicaSet);
 dryRun(bootstrapPod(), users.job);
+// Every sandbox, Standard included, mounts the Git metadata that would run code as the daemon read-only.
+const gitDir = profile.repository.basePath + "/example/.git";
+const linked = () => sandbox({ layout: "linked", admin: "example" }, gitDir);
+dryRun(linked(), users.controller);
+dryRun(sandbox({ layout: "linked", admin: "example", parked: true }, gitDir), users.controller);
+dryRun(sandbox({ layout: "standalone" }), users.controller);
+const gitDenied = /mount the Git hooks, config/;
+const mainMounts = (p) => p.spec.containers[0].volumeMounts;
+const at = (p, suffix) => mainMounts(p).find((m) => m.mountPath.endsWith(suffix));
+for (const [make, change] of [
+  [linked, (p) => { delete at(p, "/.git/hooks").readOnly; }],
+  [linked, (p) => { mainMounts(p).splice(mainMounts(p).indexOf(at(p, "/.git/config")), 1); }],
+  [linked, (p) => { at(p, "/.git/info").subPath += "x"; }],
+  [linked, (p) => { delete at(p, "/.git/worktrees").readOnly; }],
+  [linked, (p) => { delete at(p, "/.git/paseo-sandbox-reserved").readOnly; }],
+  [linked, (p) => { delete at(p, "/worktrees/example/commondir").readOnly; }],
+  [linked, (p) => { mainMounts(p).splice(mainMounts(p).indexOf(at(p, "/worktrees/example/gitdir")), 1); }],
+  [linked, (p) => { delete mainMounts(p).find((m) => m.name === "worktree" && m.mountPath.endsWith("/.git")).readOnly; }],
+  [linked, (p) => { p.metadata.annotations["paseo.dev/git-layout"] = "none"; }],
+  [linked, (p) => { delete p.metadata.annotations["paseo.dev/git-layout"]; }],
+  [linked, (p) => { p.metadata.annotations["paseo.dev/git-admin"] = "worktrees/other"; }],
+  [() => sandbox({ layout: "standalone" }), (p) => { delete at(p, "/.git/modules").readOnly; }],
+  [() => sandbox(), (p) => { p.metadata.annotations["paseo.dev/git-layout"] = "standalone"; }],
+]) {
+  const pod = make();
+  change(pod);
+  if (process.env.DEBUG_CASE) console.error("case", String(change));
+  dryRun(pod, users.controller, { denied: gitDenied });
+}
 // A later release's pods, with another tag of the same image, pass the policy in place during upgrades.
 const retagged = (pod) => { pod.spec.containers[0].image = pod.spec.containers[0].image.replace(/:[^:/@]+$/, ":v99.0.0"); return pod; };
 dryRun(retagged(controllerPod()), users.replicaSet);

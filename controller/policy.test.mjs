@@ -155,7 +155,7 @@ test("session storage claims and effective session paths stay private to the con
   assert.throws(() => policyFor(enabled, {
     ...enabled, container: { securityContext: { runAsUser: 1001, runAsGroup: 1000 } },
   }), /same UID/);
-  const slotPod = buildPod("sbx-" + "a".repeat(32), "daemon", "default", enabled, { root: "/worktrees/one" }, { name: "backend" });
+  const slotPod = buildPod("sbx-" + "a".repeat(32), "daemon", "default", enabled, { root: "/worktrees/one", git: { layout: "none" } }, { name: "backend" });
   assert.equal(slotPod.spec.containers[0].volumeMounts.find(({ name }) => name === "session-storage").subPath,
     "data/slots/sbx-" + "a".repeat(32));
   assert.throws(() => policyFor({

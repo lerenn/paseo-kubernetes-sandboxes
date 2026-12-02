@@ -85,8 +85,8 @@ test("only explicit grants and current approved revisions can edit persisted sel
   assert.deepEqual(selections.effective("bob", "standard"), []);
   assert.deepEqual(selections.effective("alice", "other"), []);
   const profile = config.profiles.standard;
-  const assigned = buildPod("assigned", "alice", "standard", profile, { root: "/worktrees/one" }, { name: "backend" });
-  const recreated = buildPod("assigned", "alice", "standard", profile, { root: "/worktrees/one" }, { name: "backend" }, undefined, optional);
+  const assigned = buildPod("assigned", "alice", "standard", profile, { root: "/worktrees/one", git: { layout: "none" } }, { name: "backend" });
+  const recreated = buildPod("assigned", "alice", "standard", profile, { root: "/worktrees/one", git: { layout: "none" } }, { name: "backend" }, undefined, optional);
   assert.deepEqual(assigned.metadata.annotations, recreated.metadata.annotations);
   const { optionalMounts, ...legacy } = profile;
   assert.equal(profileRevision(legacy), podProfileRevision(profile));

@@ -267,7 +267,8 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
         }
         desiredProfile = profile;
         desired = buildPod(name, principal, body.profile, profile, body, owner);
-      } catch {
+      } catch (error) {
+        if (/Git layout/.test(error?.message)) return send(response, 400, { error: error.message });
         return send(response, 400, { error: "Invalid shared-worktree request. Check the profile's volume paths." });
       }
     }
@@ -317,7 +318,7 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
       }
       if (!pod) await storage.requireUnbound(name);
       if (!pod && desiredProfile.warmPoolCount > 0) {
-        pod = await claimOrCold(warmPool, principal, body.profile, name, { root: body.root, gitDir: body.gitDir },
+        pod = await claimOrCold(warmPool, principal, body.profile, name, { root: body.root, gitDir: body.gitDir, git: body.git },
           undefined, body.credentialRevision);
       }
       if (!pod) {

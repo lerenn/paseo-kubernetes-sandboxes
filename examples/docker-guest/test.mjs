@@ -78,8 +78,9 @@ if (generated) {
   Object.assign(profile.docker, { socketGroup: 1000, storageDriver: "overlay2", sizeLimit: "5Gi" });
 }
 const gitPath = profile.repository.basePath + "/example/.git";
-const pod = (gitDir, spec = profile) => buildPod("sbx-" + "0".repeat(32), "testing", profileName, spec,
-  { root: profile.worktree.basePath + "/example", gitDir },
+const pod = (gitDir, spec = profile, git = gitDir ? { layout: "linked", admin: "example" } : { layout: "none" }) =>
+  buildPod("sbx-" + "0".repeat(32), "testing", profileName, spec,
+  { root: profile.worktree.basePath + "/example", gitDir, git },
   { apiVersion: "v1", kind: "Service", name: controller, uid: "00000000-0000-4000-a000-000000000000" });
 const controllerPod = {
   apiVersion: "v1",
@@ -359,6 +360,31 @@ for (const change of [
 ]) {
   const changed = pod(gitPath);
   change(changed);
+  dryRun(changed, { denied: policyDenial });
+}
+// Git metadata a sandbox could use to run code as the daemon is mounted read-only, exactly.
+dryRun(pod(gitPath, profile, { layout: "linked", admin: "example", parked: true }));
+dryRun(pod(undefined, profile, { layout: "standalone" }));
+const protectedMounts = (p) => p.spec.containers[0].volumeMounts.filter((m) => m.readOnly &&
+  (/\/\.git\/[^/]+$|\/\.git$|\/worktrees\/[^/]+\/(?:commondir|gitdir)$/.test(m.mountPath)));
+assert.equal(protectedMounts(pod(gitPath)).length, 9);
+assert.equal(protectedMounts(pod(undefined, profile, { layout: "standalone" })).length, 5);
+for (const [git, change] of [
+  [undefined, (p) => { delete protectedMounts(p)[0].readOnly; }],
+  [undefined, (p) => { p.spec.containers[0].volumeMounts.splice(p.spec.containers[0].volumeMounts.indexOf(protectedMounts(p)[0]), 1); }],
+  [undefined, (p) => { delete protectedMounts(p).find((m) => m.mountPath.endsWith("/commondir")).readOnly; }],
+  [undefined, (p) => { delete protectedMounts(p).find((m) => m.mountPath.endsWith("/example/.git")).readOnly; }],
+  [undefined, (p) => { protectedMounts(p).find((m) => m.mountPath.endsWith("/hooks")).subPath += "-elsewhere"; }],
+  [undefined, (p) => { p.spec.containers[0].volumeMounts.find((m) => m.mountPath.endsWith("/.git/worktrees/example")).readOnly = true; }],
+  [undefined, (p) => { p.metadata.annotations["paseo.dev/git-admin"] = "worktrees/other"; }],
+  [undefined, (p) => { p.metadata.annotations["paseo.dev/git-admin"] = "worktrees/../x"; }],
+  [undefined, (p) => { p.metadata.annotations["paseo.dev/git-layout"] = "none"; }],
+  [undefined, (p) => { delete p.metadata.annotations["paseo.dev/git-layout"]; }],
+  [{ layout: "standalone" }, (p) => { delete protectedMounts(p).at(-1).readOnly; }],
+]) {
+  const changed = git ? pod(undefined, profile, git) : pod(gitPath);
+  change(changed);
+  if (process.env.DEBUG_CASE) console.error("case", String(change));
   dryRun(changed, { denied: policyDenial });
 }
 dryRun(pod(), { user: "test-author", denied: policyDenial });

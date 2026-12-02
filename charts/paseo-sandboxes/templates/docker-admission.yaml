@@ -110,6 +110,32 @@ spec:
     - name: repositorySubPath
       expression: >-
         {{ if $repository }}{{ with $repository.subPath }}{{ printf "%s/" . | toJson }} + {{ end }}variables.repositoryPath.substring(size({{ printf "%s/" $repository.basePath | toJson }})){{ else }}''{{ end }}
+    # The Git metadata a sandbox must not write is mounted read-only (controller/pod.mjs protectedGitPaths).
+    - name: gitLayout
+      expression: "('paseo.dev/git-layout' in object.metadata.annotations) ? object.metadata.annotations['paseo.dev/git-layout'] : ''"
+    - name: gitAdmin
+      expression: "('paseo.dev/git-admin' in object.metadata.annotations) ? object.metadata.annotations['paseo.dev/git-admin'] : ''"
+    - name: gitLayoutValid
+      expression: >-
+        (variables.gitLayout == 'linked' && variables.repositoryPath != '' &&
+          variables.gitAdmin.matches('^(worktrees|paseo-sandbox-reserved)/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')) ||
+        ((variables.gitLayout == 'standalone' || variables.gitLayout == 'none') &&
+          variables.repositoryPath == '' && variables.gitAdmin == '')
+    - name: gitAdminPath
+      expression: >-
+        variables.gitLayout == 'linked' ? variables.repositoryPath + '/worktrees/' + variables.gitAdmin.split('/')[1] : ''
+    - name: protectedGitMounts
+      expression: >-
+        variables.gitLayout == 'linked' ?
+          ['config', 'hooks', 'info', 'modules', 'worktrees', 'paseo-sandbox-reserved'].map(e,
+            ['repository', variables.repositoryPath + '/' + e, variables.repositorySubPath + '/' + e]) +
+          ['commondir', 'gitdir'].map(e, ['repository', variables.gitAdminPath + '/' + e,
+            variables.repositorySubPath + '/' + variables.gitAdmin + '/' + e]) +
+          [['worktree', variables.workspacePath + '/.git', variables.workspaceSubPath + '/.git']] :
+        variables.gitLayout == 'standalone' ?
+          ['config', 'hooks', 'info', 'modules', 'worktrees'].map(e,
+            ['worktree', variables.workspacePath + '/.git/' + e, variables.workspaceSubPath + '/.git/' + e]) :
+        []
   validations:
     - expression: >-
         (!has(request.subResource) || request.subResource == '') &&
@@ -237,6 +263,7 @@ spec:
           (!has(variables.pod.securityContext) || !has(variables.pod.securityContext.fsGroup)) &&
           variables.workspaceMount &&
           (variables.repositoryPath == '' || variables.repositoryMount) &&
+          variables.gitLayoutValid &&
           size(variables.pod.volumes) == (variables.repositoryPath == '' ? 3 : 4) +
             (size(variables.sharedHomeMounts) == 0 ? 0 : 1) + 1 + 1 &&
           variables.pod.volumes.all(v,
@@ -304,7 +331,10 @@ spec:
                 (has(variables.pod.securityContext) && has(variables.pod.securityContext.runAsUser) ? variables.pod.securityContext.runAsUser : 0)) == {{ int $sandboxSecurity.runAsUser }} &&
               (has(c.securityContext.runAsGroup) ? c.securityContext.runAsGroup :
                 (has(variables.pod.securityContext) && has(variables.pod.securityContext.runAsGroup) ? variables.pod.securityContext.runAsGroup : 0)) == {{ int $sessions.gid }} &&
-              size(c.volumeMounts) == (variables.repositoryPath == '' ? 2 : 4) + size(variables.sharedHomeMounts) + 1 &&
+              size(c.volumeMounts) == (variables.repositoryPath == '' ? 2 : 5) + size(variables.sharedHomeMounts) + 1 +
+                size(variables.protectedGitMounts) &&
+              variables.protectedGitMounts.all(p, c.volumeMounts.exists(m, m.name == p[0] && m.mountPath == p[1] &&
+                has(m.subPath) && m.subPath == p[2] && has(m.readOnly) && m.readOnly)) &&
               c.volumeMounts.exists(m, m.name == 'session-storage' &&
                 m.mountPath == '/var/run/paseo-sessions' &&
                 has(m.subPath) && m.subPath == 'data/slots/' + object.metadata.name &&
@@ -315,7 +345,11 @@ spec:
                  m.subPath == variables.sharedHomeMounts[m.mountPath][0] &&
                  (has(m.readOnly) && m.readOnly) == (variables.sharedHomeMounts[m.mountPath][1] == 'ro'))) &&
               (variables.repositoryPath == '' || (
-                c.volumeMounts.filter(m, m.name == 'repository').size() == 2 &&
+                c.volumeMounts.filter(m, m.name == 'repository').size() == 11 &&
+                c.volumeMounts.exists(m, m.name == 'repository' &&
+                  m.mountPath == variables.gitAdminPath && has(m.subPath) &&
+                  m.subPath == variables.repositorySubPath + '/' + variables.gitAdmin &&
+                  (!has(m.readOnly) || !m.readOnly)) &&
                 c.volumeMounts.exists(m, m.name == 'repository' &&
                   m.mountPath == variables.repositoryPath && has(m.subPath) && m.subPath == variables.repositorySubPath &&
                   (!has(m.readOnly) || !m.readOnly)) &&

@@ -78,7 +78,34 @@ function addMcpRelay(relay, sidecars, volumes) {
   }));
 }
 
-export function buildPod(name, principal, profileName, profile, { root, gitDir }, owner, trustedMounts, optionalMounts = []) {
+// Git metadata a sandbox must not write. Its main container runs as the daemon's UID and shares the
+// checkout's .git, and the daemon later runs Git there. Hooks, config (core.hooksPath, core.fsmonitor,
+// core.sshCommand, filters, credential helpers, includes), info/attributes, submodule repositories,
+// other worktrees' admin directories and the parked admin directories of prepared checkouts would all
+// let a sandbox run code as the daemon. They are mounted read-only over the read-write .git. Objects,
+// refs, logs and the sandbox's own index and HEAD stay writable, so commits and fetches work.
+export const protectedGitPaths = ["config", "hooks", "info", "modules", "worktrees", "paseo-sandbox-reserved"];
+export const gitAdminName = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const parkedAdmin = "paseo-sandbox-reserved";
+
+// Validates the Git layout a launch or reservation reports: none, a standalone checkout (.git directory
+// inside the worktree), or a linked worktree whose admin directory is <gitDir>/worktrees/<admin>, or
+// parked in <gitDir>/paseo-sandbox-reserved/<admin> while a prepared checkout is reserved.
+export function parseGitLayout(git, gitDir) {
+  const layout = git?.layout;
+  if (layout === "none" || layout === "standalone") {
+    if (gitDir !== undefined || Object.keys(git).length !== 1) throw new Error("Invalid Git layout.");
+    return { layout };
+  }
+  if (layout === "linked" && typeof gitDir === "string" && gitAdminName.test(git.admin ?? "") &&
+      (git.parked === undefined || typeof git.parked === "boolean") &&
+      Object.keys(git).every((key) => ["layout", "admin", "parked"].includes(key))) {
+    return { layout, admin: git.admin, ...(git.parked && { parked: true }) };
+  }
+  throw new Error("This controller requires the workspace's Git layout. Upgrade the Paseo Kubernetes Sandbox plugin.");
+}
+
+export function buildPod(name, principal, profileName, profile, { root, gitDir, git }, owner, trustedMounts, optionalMounts = []) {
   const volumes = [];
   const volumeMounts = [];
   function mount(name, volume, path) {
@@ -95,6 +122,14 @@ export function buildPod(name, principal, profileName, profile, { root, gitDir }
     mount("worktree", profile.worktree, root);
   }
   const worktreeMount = volumeMounts[0];
+  const layout = trustedMounts ? undefined : parseGitLayout(git, gitDir);
+  // A read-only mount of a path below another mount of the same volume.
+  const protect = (base, suffix) => volumeMounts.push({
+    name: base.name, mountPath: `${base.mountPath}/${suffix}`, subPath: `${base.subPath}/${suffix}`, readOnly: true,
+  });
+  if (layout?.layout === "standalone") {
+    for (const entry of protectedGitPaths.slice(0, -1)) protect(worktreeMount, `.git/${entry}`);
+  }
   if (!trustedMounts && gitDir !== undefined) {
     if (!profile.repository) throw new Error("This profile requires a repository volume for linked worktrees.");
     if (typeof gitDir !== "string" || !gitDir.endsWith("/.git") ||
@@ -130,6 +165,18 @@ export function buildPod(name, principal, profileName, profile, { root, gitDir }
       throw new Error("The source checkout overlaps mapped storage or is a whole volume; this Docker profile cannot launch it.");
     }
     volumeMounts.push(gitMount);
+    for (const entry of protectedGitPaths) protect(gitMount, entry);
+    // The workspace's own admin directory stays writable (HEAD, index, logs), except the files that
+    // locate the common directory and the checkout. A reserved checkout's admin directory is mounted
+    // from where it is parked; the mount follows it when the claim moves it into worktrees/.
+    const adminPath = `${gitDir}/worktrees/${layout.admin}`;
+    const adminSubPath = `${gitMount.subPath}/${layout.parked ? parkedAdmin : "worktrees"}/${layout.admin}`;
+    volumeMounts.push({ name: "repository", mountPath: adminPath, subPath: adminSubPath });
+    for (const file of ["commondir", "gitdir"]) {
+      volumeMounts.push({ name: "repository", mountPath: `${adminPath}/${file}`, subPath: `${adminSubPath}/${file}`, readOnly: true });
+    }
+    // The checkout's .git file, which would otherwise redirect the daemon's Git to any directory.
+    protect(worktreeMount, ".git");
   }
   if (profile.sharedHome) {
     const { claimName, mounts } = profile.sharedHome;
@@ -179,6 +226,8 @@ export function buildPod(name, principal, profileName, profile, { root, gitDir }
         "paseo.dev/profile-revision": podProfileRevision(profile),
         "paseo.dev/worktree": root,
         "paseo.dev/repository": gitDir ?? "",
+        "paseo.dev/git-layout": layout?.layout ?? "none",
+        "paseo.dev/git-admin": layout?.layout === "linked" ? `${layout.parked ? parkedAdmin : "worktrees"}/${layout.admin}` : "",
       },
     },
     spec: {
@@ -210,7 +259,7 @@ export function requiredProfileMounts(profile) {
   }
   // Use the pod builder for fixed volumes, omitting workspace-dependent mounts.
   const fixedProfile = { ...profile, docker: undefined };
-  const { spec } = buildPod("inventory", "inventory", "inventory", fixedProfile, { root: "/" },
+  const { spec } = buildPod("inventory", "inventory", "inventory", fixedProfile, { root: "/", git: { layout: "none" } },
     { name: "inventory" }, []);
   if (profile.docker?.enabled) {
     const { socket, name, stateMounts } = dockerShape;

@@ -1,3 +1,4 @@
+import type { GitLayout } from "./git.js";
 import { readFileSync } from "node:fs";
 import { request as httpsRequest } from "node:https";
 import { z } from "zod";
@@ -109,12 +110,14 @@ export const stopSandbox = (c: Connection, workspaceId: string) => call(c, "DELE
 export async function ensureSandbox(
   c: Connection & { profile: string; privileged?: boolean },
   workspaceId: string,
-  paths: { root: string; gitDir: string | null },
+  paths: { root: string; gitDir: string | null; git: GitLayout },
   { timeoutMs = 25_000, intervalMs = 1000, credentialRevision }: { timeoutMs?: number; intervalMs?: number; credentialRevision?: string } = {},
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   const body = {
     profile: c.profile, privileged: c.privileged, root: paths.root, ...(paths.gitDir ? { gitDir: paths.gitDir } : {}),
+    // The pod mounts this layout's code-execution paths read-only; the controller refuses launches without it.
+    git: paths.git,
     // Lets the controller refuse a warm pod built from older provider credentials and start cold.
     ...(credentialRevision ? { credentialRevision } : {}),
   };

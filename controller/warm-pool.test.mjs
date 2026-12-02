@@ -18,7 +18,7 @@ const docker = {
 const rev = (c) => c.repeat(64);
 const reservation = (n, claimed = false) => ({
   id: String(n).repeat(32).slice(0, 32), root: `/home/paseo/.paseo/worktrees/abcd1234/${String(n).repeat(32).slice(0, 32)}`,
-  gitDir: "/home/paseo/src/repo/.git", claimed,
+  gitDir: "/home/paseo/src/repo/.git", git: { layout: "linked", admin: String(n).repeat(32).slice(0, 32) }, claimed,
 });
 
 const slots = new Set();
@@ -82,7 +82,8 @@ for (const [name, profile] of [["standard", standard], ["docker", docker]]) {
     assert.match(standby.metadata.name, /^sbx-[0-9a-f]{32}$/);
     assert.ok(slots.has(standby.metadata.name), "every warm pod is created with its session slot");
     assert.equal(standby.metadata.labels[label.reservation], one.id);
-    const cold = buildPod("sbx-cold", "daemon", name, profile, one, owner);
+    // The same pod as a cold launch of the reserved checkout, whose admin directory is still parked.
+    const cold = buildPod("sbx-cold", "daemon", name, profile, { ...one, git: { ...one.git, parked: true } }, owner);
     // Exact worktree mount in every container that mounts the worktree (main and the Docker sidecar).
     assert.deepEqual(standby.spec.containers.map((c) => [c.name, c.volumeMounts]),
       cold.spec.containers.map((c) => [c.name, c.volumeMounts]));
@@ -97,7 +98,7 @@ for (const [name, profile] of [["standard", standard], ["docker", docker]]) {
     }
 
     // Other paths never claim the reserved pod.
-    assert.equal(await pool.claim("daemon", name, "elsewhere", { root: reservation(2).root, gitDir: one.gitDir }), null);
+    assert.equal(await pool.claim("daemon", name, "elsewhere", { root: reservation(2).root, gitDir: one.gitDir, git: reservation(2).git }), null);
     assert.equal(await pool.claim("daemon", name, "elsewhere", { root: one.root }), null);
     ready(kube, standby);
     const [first, retry, other] = await Promise.all([
@@ -149,7 +150,7 @@ test("retires dropped reservations and migrates unreserved standbys, keeping cla
   const kube = fakeKube();
   const pool = createWarmPool({ kube, owner, storage, selector: "instance", owns: () => true });
   // A pre-reservation standby (the previous broad-mount Standard pool) has no reservation label.
-  const legacy = buildPod("sbx-" + "e".repeat(32), "daemon", "standard", standard, { root: "/" }, owner, []);
+  const legacy = buildPod("sbx-" + "e".repeat(32), "daemon", "standard", standard, { root: "/", git: { layout: "none" } }, owner, []);
   legacy.metadata.labels[label.pool] = "standard";
   await kube.createPod(legacy);
   const one = reservation(1);
@@ -198,7 +199,7 @@ test("a Kubernetes failure while creating keeps the valid inventory and the pods
   assert.equal(standbys(kube).length, 2);
   assert.ok(!kube.removed.includes(first.metadata.uid));
   ready(kube, first);
-  const claimed = await pool.claim("daemon", "standard", "ws", { root: first.metadata.annotations["paseo.dev/worktree"], gitDir: reservation(1).gitDir });
+  const claimed = await pool.claim("daemon", "standard", "ws", { root: first.metadata.annotations["paseo.dev/worktree"], gitDir: reservation(1).gitDir, git: reservation(1).git });
   assert.equal(claimed.metadata.uid, first.metadata.uid);
 });
 
@@ -239,7 +240,7 @@ test("a claim that carries newer provider credentials than its warm pod falls ba
   await pool.publish("daemon", "standard", standard, [one], rev("a"));
   const [warm] = standbys(kube);
   ready(kube, warm);
-  const paths = { root: one.root, gitDir: one.gitDir };
+  const paths = { root: one.root, gitDir: one.gitDir, git: one.git };
   // The daemon refreshed its credentials (revision "b") before the plugin's next publish.
   assert.equal(await pool.claim("daemon", "standard", "sbx-" + "a".repeat(32), paths, rev("b")), null);
   assert.equal(standbys(kube).length, 1, "the stale warm pod stays unclaimed and is replaced on the next publish");
@@ -253,6 +254,6 @@ test("a claim that carries newer provider credentials than its warm pod falls ba
   const [next] = standbys(kube);
   ready(kube, next);
   const legacy = await pool.claim("daemon", "standard", "sbx-" + "c".repeat(32),
-    { root: reservation(2).root, gitDir: reservation(2).gitDir });
+    { root: reservation(2).root, gitDir: reservation(2).gitDir, git: reservation(2).git });
   assert.equal(legacy.metadata.uid, next.metadata.uid);
 });
