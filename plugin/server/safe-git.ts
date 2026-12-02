@@ -180,8 +180,9 @@ async function overrides(cwd: string, location: string[], allowProtocols: readon
   // Programs are trusted only for a repository the caller identified itself: Git's own answer comes
   // from metadata files (commondir, .git) a sandbox can rewrite to point at a repository it planted.
   let known: Record<string, string[]> = {};
+  // Without an explicit --git-dir a failed lookup means no repository, and the Git command fails too.
   const dirs = await run(cwd, [...fixed, ...location, "rev-parse", "--absolute-git-dir", "--path-format=absolute", "--git-common-dir"],
-    { timeoutMs: 10_000 }).catch(() => "");
+    { timeoutMs: 10_000 }).catch((error) => { if (location.length) throw error; return ""; });
   const [gitDir, commonDirectory] = dirs.split("\n");
   if (gitDir && commonDirectory) {
     const planted = await plantedLink(gitDir, commonDirectory);
