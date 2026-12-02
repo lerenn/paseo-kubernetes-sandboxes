@@ -74,7 +74,7 @@ test("a local-branch base is never fetched", async () => {
       git: async (_repo, args) => { calls.push(args); return args[0] === "remote" ? "origin" : ""; },
     });
     await fetcher.tick([{ repo: f.repo, ref: "refs/heads/main" }]);
-    assert.ok(!calls.some((args) => args[0] === "fetch"));
+    assert.deepEqual(calls, [], "a local-branch base runs no Git command at all");
     assert.equal(fetcher.status({ repo: f.repo, ref: "refs/heads/main" }).next, Number.POSITIVE_INFINITY);
   } finally {
     await f.cleanup();
@@ -128,6 +128,53 @@ test("a reserved checkout follows a fetched base through the planner's refresh",
     assert.equal(movedRef, reserved.ref);
     await store.refresh(reserved.id);
     assert.deepEqual(store.list().map((r) => [r.id, r.phase, r.commit]), [[reserved.id, "ready", newMain]]);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("never writes through a symbolic remote-tracking ref or a configured refmap, even with a mirror remote", async () => {
+  const f = await fixture();
+  try {
+    const target = { repo: f.repo, ref: "refs/remotes/origin/main" };
+    const main = run(f.repo, "rev-parse", "main");
+    await f.push("main", "two");
+    // A symbolic remote-tracking ref pointing at the checked-out branch is skipped.
+    run(f.repo, "symbolic-ref", "refs/remotes/origin/main", "refs/heads/main");
+    await createBaseFetcher().tick([target]);
+    assert.equal(run(f.repo, "rev-parse", "main"), main);
+    assert.equal(run(f.repo, "symbolic-ref", "refs/remotes/origin/main"), "refs/heads/main");
+    run(f.repo, "symbolic-ref", "--delete", "refs/remotes/origin/main");
+    run(f.repo, "update-ref", "refs/remotes/origin/main", main);
+    // A configured mapping onto local branches (including the checked-out one) and mirror mode.
+    run(f.repo, "branch", "keep", main);
+    run(f.repo, "config", "--add", "remote.origin.fetch", "+refs/heads/main:refs/heads/keep");
+    run(f.repo, "config", "--add", "remote.origin.fetch", "+refs/heads/main:refs/heads/main");
+    run(f.repo, "config", "remote.origin.mirror", "true");
+    const fetcher = createBaseFetcher();
+    await fetcher.tick([target]);
+    assert.equal(fetcher.status(target).failures, 0);
+    assert.equal(run(f.repo, "rev-parse", "refs/remotes/origin/main"), run(f.upstream, "rev-parse", "main"));
+    assert.equal(run(f.repo, "rev-parse", "keep"), main);
+    assert.equal(run(f.repo, "rev-parse", "main"), main);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("uses the user's own SSH command, never prompts, and logs Git's reason", async () => {
+  const f = await fixture();
+  try {
+    const marker = join(f.root, "ssh-used");
+    const ssh = join(f.root, "ssh.sh");
+    await writeFile(ssh, `#!/bin/sh\necho "$@" > ${marker}\necho "Permission denied (publickey)." >&2\nexit 255\n`, { mode: 0o755 });
+    run(f.repo, "config", "core.sshCommand", ssh);
+    run(f.repo, "remote", "set-url", "origin", "ssh://git@example.invalid/repo.git");
+    const logs: string[] = [];
+    await createBaseFetcher({ log: (m) => logs.push(m) }).tick([{ repo: f.repo, ref: "refs/remotes/origin/main" }]);
+    assert.equal(await exists(marker), true, "the configured core.sshCommand was used");
+    assert.equal(logs.length, 1);
+    assert.match(logs[0]!, /Could not read from remote repository|Permission denied/);
   } finally {
     await f.cleanup();
   }

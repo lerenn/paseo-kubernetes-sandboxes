@@ -53,6 +53,7 @@ test("each controller profile keeps warmPoolCount checkouts for its most recent 
     let counts: Record<string, number> = { docker: 2 };
     const assigned = new Set<string>();
     const planner = createWarmPlanner({
+      fetcher: false,
       syncCredentials: async () => {},
       credentialRevision: async () => "0".repeat(64),
       configuration: async () => ({ connections: [connection] }) as unknown as Configuration,
@@ -103,6 +104,7 @@ test("each controller profile keeps warmPoolCount checkouts for its most recent 
     // Disabling the pool retires its unclaimed checkouts.
     counts = {};
     const restarted = createWarmPlanner({
+      fetcher: false,
       syncCredentials: async () => {},
       credentialRevision: async () => "0".repeat(64),
       configuration: async () => ({ connections: [connection] }) as unknown as Configuration,
@@ -130,6 +132,7 @@ test("a Local draft prepares one unbound checkout and is preferred for claims", 
     execFileSync("git", ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "i"]);
     const { store } = fakeStore();
     const planner = createWarmPlanner({
+      fetcher: false,
       syncCredentials: async () => {},
       credentialRevision: async () => "0".repeat(64),
       configuration: async () => ({ connections: [] }) as unknown as Configuration,
@@ -155,6 +158,7 @@ test("the planner keeps the credential mirror current even without warm pools", 
   const root = await mkdtemp(join(await realpath(tmpdir()), "planner-sync-"));
   let syncs = 0;
   const planner = createWarmPlanner({
+      fetcher: false,
     syncCredentials: async () => { syncs++; },
     credentialRevision: async () => "0".repeat(64),
     configuration: async () => ({ connections: [] }) as unknown as Configuration,
@@ -188,6 +192,7 @@ test("a moving base never changes the published reservation, so its Ready warm p
     const connection = { id: "lab", name: "Lab", controllerUrl: "https://gateway.test", tokenFile: "/token", gateway: true };
     const published: string[][] = [];
     const planner = createWarmPlanner({
+      fetcher: false,
       syncCredentials: async () => {},
       credentialRevision: async () => "0".repeat(64),
       credentialIntervalMs: 3_600_000,
@@ -229,6 +234,30 @@ test("a moving base never changes the published reservation, so its Ready warm p
     assert.ok(published.slice(first).every((entries) => entries.some((entry) => entry.startsWith(reserved.id))),
       "never dropped from a publish once prepared");
     assert.ok(published.at(-1)!.includes(`${reserved.id}:true`));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("the planner hands ready remote-tracking bases to the background fetcher, once each", async () => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), "planner-fetch-"));
+  try {
+    const { store, reservations } = fakeStore();
+    const base = { projectId: "p", commonDir: "/r/.git", commit: "c", pool: null, created: Date.now() };
+    for (const [id, ref, phase] of [["1", "refs/remotes/origin/main", "ready"], ["2", "refs/remotes/origin/main", "ready"],
+      ["3", "refs/heads/main", "ready"], ["4", "refs/remotes/origin/dev", "claimed"]] as const) {
+      reservations.set(id, { ...base, id, repo: "/r", ref, phase, path: `/wt/${id}` });
+    }
+    const ticks: unknown[] = [];
+    const planner = createWarmPlanner({
+      fetcher: { tick: async (targets) => { ticks.push(targets); }, status: () => ({}), stop() {} },
+      syncCredentials: async () => {}, credentialRevision: async () => "0".repeat(64), credentialIntervalMs: 3_600_000,
+      configuration: async () => ({ connections: [] }) as unknown as Configuration,
+      store, stateDirectory: join(root, "state"), intervalMs: 3_600_000,
+    });
+    await planner.reconcileNow();
+    planner.stop();
+    assert.deepEqual(ticks[0], [{ repo: "/r", ref: "refs/remotes/origin/main" }]);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

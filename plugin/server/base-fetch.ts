@@ -15,14 +15,25 @@ const exec = promisify(execFile);
 export type FetchTarget = { repo: string; ref: string };
 type RunGit = (repo: string, args: string[], timeoutMs: number) => Promise<string>;
 
+// Options given as configuration so that older Git, which ignores unknown keys, still fetches.
+const quiet = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "fetch.recurseSubmodules=false",
+  "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-c", "credential.interactive=false"];
+
 const runGit: RunGit = async (repo, args, timeoutMs) => {
-  const { stdout } = await exec("git", ["-C", repo, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
-    "-c", "fetch.recurseSubmodules=false", ...args], {
-    timeout: timeoutMs,
-    maxBuffer: 4 * 1024 * 1024,
-    env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "", GIT_SSH_COMMAND: process.env.GIT_SSH_COMMAND ?? "ssh -o BatchMode=yes" },
-  });
-  return stdout.trim();
+  try {
+    const { stdout } = await exec("git", ["-C", repo, ...quiet, ...args], {
+      timeout: timeoutMs,
+      maxBuffer: 4 * 1024 * 1024,
+      // Never prompt, while keeping the user's own SSH and credential configuration.
+      env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "", SSH_ASKPASS_REQUIRE: "never", GCM_INTERACTIVE: "never" },
+    });
+    return stdout.trim();
+  } catch (error) {
+    // Keep Git's own reason: its fatal or error lines, else its first line.
+    const lines = String((error as { stderr?: unknown }).stderr ?? "").split("\n").map((line) => line.trim()).filter(Boolean);
+    const reason = lines.filter((line) => /^(fatal|error):/.test(line)).join(" ") || lines[0];
+    throw new Error(reason || (error instanceof Error ? error.message.split("\n")[0] : String(error)));
+  }
 };
 
 export function createBaseFetcher(options: {
@@ -45,6 +56,8 @@ export function createBaseFetcher(options: {
   const git = options.git ?? runGit;
   const log = options.log ?? ((message) => console.error(message));
   const state = new Map<string, { next: number; failures: number }>();
+  // `--no-write-fetch-head` needs Git 2.29; older Git rejects it, and then writes FETCH_HEAD.
+  let noWriteFetchHead = true;
   const repos = new Map<string, Promise<unknown>>();
   let stopped = false;
 
@@ -59,8 +72,10 @@ export function createBaseFetcher(options: {
     const rest = target.ref.slice("refs/remotes/".length);
     const remote = remotes.find((name) => rest.startsWith(name + "/"));
     const branch = remote && rest.slice(remote.length + 1);
-    if (!remote || !branch || branch === "HEAD") return;
+    if (!remote || remote.startsWith("-") || !branch || branch === "HEAD") return;
     await git(target.repo, ["check-ref-format", `refs/heads/${branch}`], timeoutMs);
+    // A symbolic ref would let the fetch write through to whatever it points at, such as a local branch.
+    if (await git(target.repo, ["symbolic-ref", "-q", target.ref], timeoutMs).then(() => true, () => false)) return;
     return { remote, branch };
   }
 
@@ -75,8 +90,15 @@ export function createBaseFetcher(options: {
         return;
       }
       const before = await git(target.repo, ["rev-parse", "--verify", "--quiet", target.ref], timeoutMs).catch(() => "");
-      await git(target.repo, ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
-        "--no-auto-maintenance", parts.remote, `+refs/heads/${parts.branch}:${target.ref}`], timeoutMs);
+      // `--refmap=` stops the remote's configured fetch mappings (or mirror setting) from also
+      // updating other refs from the fetched branch.
+      const fetch = () => git(target.repo, ["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--refmap=",
+        ...(noWriteFetchHead ? ["--no-write-fetch-head"] : []), parts.remote, `+refs/heads/${parts.branch}:${target.ref}`], timeoutMs);
+      await fetch().catch(async (error) => {
+        if (!noWriteFetchHead || !/unknown option|no-write-fetch-head/i.test(String(error))) throw error;
+        noWriteFetchHead = false;
+        await fetch();
+      });
       const after = await git(target.repo, ["rev-parse", "--verify", "--quiet", target.ref], timeoutMs).catch(() => "");
       if (entry.failures) log(`Kubernetes Sandbox can fetch ${target.ref} in ${target.repo} again.`);
       entry.failures = 0;
@@ -84,13 +106,13 @@ export function createBaseFetcher(options: {
       if (after && after !== before) options.onMoved?.(target);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      if (/cannot lock ref|unable to update local ref|\.lock': File exists/i.test(message)) {
+      if (/\.lock'?: File exists|Unable to create '.*\.lock'/i.test(message)) {
         // Someone else is updating the ref right now; try again at the normal interval.
         entry.next = now() + jittered(intervalMs);
         return;
       }
       if (!entry.failures) {
-        log(`Kubernetes Sandbox could not fetch ${target.ref} in ${target.repo}; prepared checkouts keep the last fetched base. ${message.split("\n")[0]}`);
+        log(`Kubernetes Sandbox could not fetch ${target.ref} in ${target.repo}; prepared checkouts keep the last fetched base: ${message}`);
       }
       entry.failures++;
       entry.next = now() + Math.min(maxBackoffMs, intervalMs * 2 ** entry.failures);
