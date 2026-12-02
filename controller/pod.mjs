@@ -154,6 +154,32 @@ const parkedAdmin = "paseo-sandbox-reserved";
 // Validates the Git layout a launch or reservation reports: none, a standalone checkout (.git directory
 // inside the worktree), or a linked worktree whose admin directory is <gitDir>/worktrees/<admin>, or
 // parked in <gitDir>/paseo-sandbox-reserved/<admin> while a prepared checkout is reserved.
+// Submodule repositories of a linked worktree, under <gitDir>/modules, whose worktrees for this workspace
+// were created on the daemon (worktreeSetup). Each gets the main repository's treatment: the repository
+// stays read-only (it is inside the read-only Git directory), with objects and refs read-write, reflogs
+// pod-local, and this workspace's own admin directory read-write apart from its commondir and gitdir.
+export const maxSubmodules = 128;
+export const gitSubmoduleLogsVolume = "git-submodule-logs";
+const modulePath = /^[A-Za-z0-9_][A-Za-z0-9._-]*(\/[A-Za-z0-9_][A-Za-z0-9._-]*)*$/;
+export function parseSubmodules(submodules) {
+  if (submodules === undefined) return [];
+  if (!Array.isArray(submodules)) throw new Error("Invalid Git layout: submodules must be a list.");
+  if (submodules.length > maxSubmodules) {
+    throw new Error(`This workspace has ${submodules.length} submodule repositories; sandboxes support at most ${maxSubmodules}.`);
+  }
+  const list = submodules.map((entry) => {
+    const { module, admin } = entry ?? {};
+    if (typeof module !== "string" || !modulePath.test(module) || module.split("/").some((part) => part === "." || part === "..") ||
+        !gitAdminName.test(admin ?? "") || Object.keys(entry).some((key) => !["module", "admin"].includes(key))) {
+      throw new Error("Invalid Git layout: each submodule needs its repository path under .git/modules and its admin directory name.");
+    }
+    return { module, admin };
+  }).sort((a, b) => a.module.localeCompare(b.module));
+  if (new Set(list.map(({ module }) => module)).size !== list.length) throw new Error("Invalid Git layout: duplicate submodule.");
+  return list;
+}
+export const submoduleAnnotation = (list) => list.map(({ module, admin }) => `${module}:${admin}`).join(",");
+
 export function parseGitLayout(git, gitDir) {
   const layout = git?.layout;
   if (layout === "none" || layout === "standalone") {
@@ -162,8 +188,9 @@ export function parseGitLayout(git, gitDir) {
   }
   if (layout === "linked" && typeof gitDir === "string" && gitAdminName.test(git.admin ?? "") &&
       (git.parked === undefined || typeof git.parked === "boolean") &&
-      Object.keys(git).every((key) => ["layout", "admin", "parked"].includes(key))) {
-    return { layout, admin: git.admin, ...(git.parked && { parked: true }) };
+      Object.keys(git).every((key) => ["layout", "admin", "parked", "submodules"].includes(key))) {
+    const submodules = parseSubmodules(git.submodules);
+    return { layout, admin: git.admin, ...(git.parked && { parked: true }), ...(submodules.length && { submodules }) };
   }
   throw new Error("This controller requires the workspace's Git layout. Upgrade the Paseo Kubernetes Sandbox plugin and the Gateway to v0.8.10 or later.");
 }
@@ -251,6 +278,18 @@ export function buildPod(name, principal, profileName, profile, { root, gitDir, 
     }
     volumes.push({ name: gitAdminLogsVolume, emptyDir: {} });
     volumeMounts.push({ name: gitAdminLogsVolume, mountPath: `${adminPath}/logs` });
+    // Submodule repositories, each like the main one (see parseSubmodules). Their reflogs share one
+    // pod-local volume.
+    if (layout.submodules?.length) volumes.push({ name: gitSubmoduleLogsVolume, emptyDir: {} });
+    for (const [index, { module, admin }] of (layout.submodules ?? []).entries()) {
+      const base = { name: "repository", mountPath: `${gitDir}/modules/${module}`, subPath: `${gitMount.subPath}/modules/${module}` };
+      for (const entry of writableGitPaths) below(base, entry, false);
+      volumeMounts.push({ name: gitSubmoduleLogsVolume, mountPath: `${base.mountPath}/logs`, subPath: `${index}/logs` });
+      const moduleAdmin = { name: "repository", mountPath: `${base.mountPath}/worktrees/${admin}`, subPath: `${base.subPath}/worktrees/${admin}` };
+      volumeMounts.push({ ...moduleAdmin });
+      for (const file of ["commondir", "gitdir"]) below(moduleAdmin, file, true);
+      volumeMounts.push({ name: gitSubmoduleLogsVolume, mountPath: `${moduleAdmin.mountPath}/logs`, subPath: `${index}/admin-logs` });
+    }
     // The checkout's .git file, which would otherwise redirect the daemon's Git to any directory.
     below(worktreeMount, ".git", true);
   }
@@ -310,6 +349,7 @@ export function buildPod(name, principal, profileName, profile, { root, gitDir, 
         "paseo.dev/repository": gitDir ?? "",
         "paseo.dev/git-layout": layout?.layout ?? "none",
         "paseo.dev/ssh-files": sshFiles.join(","),
+        "paseo.dev/git-submodules": submoduleAnnotation(layout?.submodules ?? []),
         "paseo.dev/git-admin": layout?.layout === "linked" ? `${layout.parked ? parkedAdmin : "worktrees"}/${layout.admin}` : "",
       },
     },

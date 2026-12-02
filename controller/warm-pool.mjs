@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { KubernetesError } from "./kubernetes.mjs";
-import { buildPod, sameGitAdmin, label } from "./pod.mjs";
+import { buildPod, label, parseSubmodules, sameGitAdmin, submoduleAnnotation } from "./pod.mjs";
 import { parseSshFiles, sshMounts } from "./ssh.mjs";
 import { absolutePath, pathsOverlap, podProfileRevision, profileRevision } from "./policy.mjs";
 
@@ -125,7 +125,7 @@ export function parseReservations(input, warmPoolCount) {
   const seen = new Set();
   let unclaimed = 0;
   const reservations = input.map((entry) => {
-    const { id, root, gitDir, claimed } = entry ?? {};
+    const { id, root, gitDir, claimed, submodules } = entry ?? {};
     if (!reservationId.test(id ?? "") || seen.has(id) || !absolutePath(root) || typeof claimed !== "boolean" ||
         (gitDir !== undefined && (!absolutePath(gitDir) || !gitDir.endsWith("/.git") || pathsOverlap(root, gitDir)))) {
       throw new Error("Invalid warm pool reservation.");
@@ -133,7 +133,8 @@ export function parseReservations(input, warmPoolCount) {
     seen.add(id);
     if (!claimed) unclaimed++;
     // A reserved checkout's admin directory is parked under its id until the claim moves it into worktrees/.
-    const git = gitDir ? { layout: "linked", admin: id, parked: true } : { layout: "none" };
+    const git = gitDir ? { layout: "linked", admin: id, parked: true, ...(submodules?.length && { submodules: parseSubmodules(submodules) }) }
+      : { layout: "none" };
     return { id, root, ...(gitDir && { gitDir }), git, claimed };
   });
   if (unclaimed > warmPoolCount) throw new Error("More unclaimed reservations than the profile's warmPoolCount.");
@@ -236,6 +237,7 @@ export function createWarmPool({ kube, owner, selector, owns, storage, effective
       annotations["paseo.dev/git-layout"] !== (git?.layout ?? "") && "git-layout",
       git?.layout === "linked" && !sameGitAdmin(annotations["paseo.dev/git-admin"], `worktrees/${git.admin}`) && "git-admin",
       annotations["paseo.dev/ssh-files"] !== sshFiles && "ssh-files",
+      annotations["paseo.dev/git-submodules"] !== submoduleAnnotation(parseSubmodules(git?.submodules)) && "git-submodules",
     ].filter(Boolean);
   };
 

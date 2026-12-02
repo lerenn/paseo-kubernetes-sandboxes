@@ -270,3 +270,39 @@ test("every sandbox with Git metadata turns off automatic gc and maintenance, co
     assert.throws(() => createPolicy({ profiles: { standard: { ...base, container: { env: bad } } } }), /GIT_CONFIG/);
   }
 });
+
+test("submodule repositories get objects and refs writable, pod-local reflogs and their own admin directory, in main", async () => {
+  const { buildPod, parseSubmodules } = await import("./pod.mjs");
+  const profile = { image: "i", worktree: { claimName: "wt", basePath: "/w" }, repository: { claimName: "repos", basePath: "/home/paseo/src", subPath: "src" } };
+  const git = "/home/paseo/src/r/.git";
+  const submodules = [{ module: "ops/pre", admin: "a" }, { module: "ops/pre/modules/nested", admin: "a" }];
+  const pod = buildPod("sbx-a", "p", "standard", profile, { root: "/w/a", gitDir: git, git: { layout: "linked", admin: "a", submodules } },
+    { name: "o", uid: "u" });
+  const mounts = pod.spec.containers[0].volumeMounts.filter(({ mountPath }) => mountPath.startsWith(`${git}/modules/`));
+  const expect = (module, index) => {
+    const base = `${git}/modules/${module}`;
+    const sub = `src/r/.git/modules/${module}`;
+    return [
+      { name: "repository", mountPath: `${base}/objects`, subPath: `${sub}/objects` },
+      { name: "repository", mountPath: `${base}/refs`, subPath: `${sub}/refs` },
+      { name: "git-submodule-logs", mountPath: `${base}/logs`, subPath: `${index}/logs` },
+      { name: "repository", mountPath: `${base}/worktrees/a`, subPath: `${sub}/worktrees/a` },
+      { name: "repository", mountPath: `${base}/worktrees/a/commondir`, subPath: `${sub}/worktrees/a/commondir`, readOnly: true },
+      { name: "repository", mountPath: `${base}/worktrees/a/gitdir`, subPath: `${sub}/worktrees/a/gitdir`, readOnly: true },
+      { name: "git-submodule-logs", mountPath: `${base}/worktrees/a/logs`, subPath: `${index}/admin-logs` },
+    ];
+  };
+  assert.deepEqual(mounts, [...expect("ops/pre", 0), ...expect("ops/pre/modules/nested", 1)]);
+  assert.deepEqual(pod.spec.volumes.filter(({ name }) => name === "git-submodule-logs"), [{ name: "git-submodule-logs", emptyDir: {} }]);
+  assert.equal(pod.metadata.annotations["paseo.dev/git-submodules"], "ops/pre:a,ops/pre/modules/nested:a");
+  assert.ok(pod.spec.containers.slice(1).every((c) => !c.volumeMounts?.some(({ mountPath }) => mountPath.includes("/modules/"))));
+  // The list is validated, and capped: above 128 the launch fails with a clear message.
+  for (const bad of [[{ module: "../x", admin: "a" }], [{ module: "/abs", admin: "a" }], [{ module: "a/./b", admin: "a" }],
+    [{ module: "a", admin: ".." }], [{ module: "a", admin: "a" }, { module: "a", admin: "b" }], [{ module: "a", admin: "a", extra: 1 }], "x"]) {
+    assert.throws(() => parseSubmodules(bad), /Invalid Git layout/);
+  }
+  assert.throws(() => parseSubmodules(Array.from({ length: 129 }, (_, i) => ({ module: `m${i}`, admin: "a" }))), /at most 128/);
+  assert.equal(parseSubmodules(Array.from({ length: 128 }, (_, i) => ({ module: `m${i}`, admin: "a" }))).length, 128);
+  assert.equal(buildPod("sbx-a", "p", "standard", profile, { root: "/w/a", gitDir: git, git: { layout: "linked", admin: "a" } }, { name: "o", uid: "u" })
+    .metadata.annotations["paseo.dev/git-submodules"], "");
+});

@@ -279,7 +279,7 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
         desiredProfile = profile;
         desired = buildPod(name, principal, body.profile, profile, body, owner);
       } catch (error) {
-        if (/Git layout/.test(error?.message)) return send(response, 400, { error: error.message });
+        if (/Git layout|submodule repositories/.test(error?.message)) return send(response, 400, { error: error.message });
         return send(response, 400, { error: "Invalid shared-worktree request. Check the profile's volume paths." });
       }
     }
@@ -358,8 +358,8 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
         return send(response, 409, { error: "This sandbox was started before Git metadata protection (v0.8.10). Stop it and launch again." });
       }
       // A claimed warm pod mounted its admin directory while it was parked; the directory is the same.
-      // A running sandbox keeps the SSH files it started with until it is relaunched.
-      const sameAnnotation = (key, value) => key === "paseo.dev/ssh-files" ||
+      // A running sandbox keeps the SSH files and submodule mounts it started with until it is relaunched.
+      const sameAnnotation = (key, value) => key === "paseo.dev/ssh-files" || key === "paseo.dev/git-submodules" ||
         (key === "paseo.dev/git-admin" ? sameGitAdmin(pod.metadata.annotations?.[key], value) : pod.metadata.annotations?.[key] === value);
       if (Object.entries(desired.metadata.annotations).some(([key, value]) => !sameAnnotation(key, value)) || !owns(pod, principal)) {
         return send(response, 409, { error: "Remove the existing sandbox before changing its profile or workspace paths." });
