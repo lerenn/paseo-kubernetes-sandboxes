@@ -1,5 +1,5 @@
 import { runSafeGit } from "./safe-git.js";
-import { gitLayout, prepareGitProtection, type GitLayout } from "./git.js";
+import { discoverSubmodules, gitLayout, prepareGitProtection, type GitLayout } from "./git.js";
 import { readFile, stat } from "node:fs/promises";
 import { join, isAbsolute } from "node:path";
 
@@ -47,5 +47,15 @@ export async function resolveRepo(cwd: string): Promise<RepoInfo> {
     root, commonDir: layout.layout === "standalone" ? join(root, ".git") : gitDir ?? "", layout: layout.layout,
     ...(layout.layout === "linked" && { admin: layout.admin }),
   });
+  // Submodule repositories whose worktrees the daemon set up for this workspace: each gets the same checks.
+  if (layout.layout === "linked" && gitDir) {
+    const submodules = await discoverSubmodules(root, gitDir);
+    for (const { module, admin, checkout } of submodules) {
+      await prepareGitProtection({ root: checkout, commonDir: join(gitDir, "modules", module), layout: "linked", admin });
+    }
+    if (submodules.length) {
+      return { root, gitDir, git: { ...layout, submodules: submodules.map(({ module, admin }) => ({ module, admin })) } };
+    }
+  }
   return { root, gitDir, git: layout };
 }

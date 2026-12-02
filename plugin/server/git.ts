@@ -10,7 +10,7 @@ import { runSafeGit } from "./safe-git.js";
 export type GitLayout =
   | { layout: "none" }
   | { layout: "standalone" }
-  | { layout: "linked"; admin: string };
+  | { layout: "linked"; admin: string; submodules?: Submodule[] };
 
 // A linked worktree's admin directory, verified: its .git file must point directly under
 // <commonDir>/worktrees, and that directory's gitdir and commondir files must point back at the checkout
@@ -171,4 +171,51 @@ export async function prepareGitProtection(
     await mkdir(join(adminDir, "logs"), { recursive: true, mode: 0o700 });
     await expect(join(adminDir, "logs"), "directory");
   }
+}
+
+export type Submodule = { module: string; admin: string };
+const maxSubmodules = 128;
+const maxSubmoduleDepth = 8;
+
+// The workspace's submodule checkouts that are linked worktrees of repositories under
+// <commonDir>/modules (as a daemon-side worktree setup such as `asdev worktree adopt` makes them),
+// recursively. A sandbox can edit .gitmodules and the checkouts, so each one is verified: inside the
+// workspace without symlinks, its .git file pointing directly into <commonDir>/modules/<module>/worktrees,
+// and that admin directory's gitdir and commondir pointing back. Anything else is left out (not mounted).
+export async function discoverSubmodules(root: string, commonDir: string): Promise<(Submodule & { checkout: string })[]> {
+  const found: (Submodule & { checkout: string })[] = [];
+  const modulesRoot = join(commonDir, "modules");
+  const walk = async (checkout: string, depth: number) => {
+    if (depth > maxSubmoduleDepth) return;
+    const listing = await runSafeGit(tmpdir(), ["config", "--file", join(checkout, ".gitmodules"), "--get-regexp", "^submodule\\..*\\.path$"],
+      { timeoutMs: 10_000 }).catch(() => "");
+    for (const line of listing.split("\n").filter(Boolean)) {
+      const path = line.slice(line.indexOf(" ") + 1);
+      if (isAbsolute(path) || path.split("/").some((part) => part === "" || part === "." || part === "..")) continue;
+      const directory = join(checkout, path);
+      if (await realpath(directory).catch(() => "") !== directory || !inside(root, directory)) continue;
+      const pointerFile = await lstat(join(directory, ".git")).catch(() => undefined);
+      if (!pointerFile?.isFile()) continue;
+      const pointer = /^gitdir:\s*(.+?)\s*$/m.exec(await readFile(join(directory, ".git"), "utf8"))?.[1];
+      if (!pointer || !isAbsolute(pointer) || !inside(modulesRoot, pointer)) continue;
+      const admin = basename(pointer);
+      const repository = dirname(dirname(pointer));
+      if (basename(dirname(pointer)) !== "worktrees" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(admin)) continue;
+      const module = relative(modulesRoot, repository);
+      if (!module || module.split("/").some((part) => !/^[A-Za-z0-9_][A-Za-z0-9._-]*$/.test(part))) continue;
+      const back = (await readFile(join(pointer, "gitdir"), "utf8").catch(() => "")).trim();
+      const common = (await readFile(join(pointer, "commondir"), "utf8").catch(() => "")).trim();
+      if (back !== join(directory, ".git") || !common ||
+          await realpath(isAbsolute(common) ? common : join(pointer, common)).catch(() => "") !== await realpath(repository).catch(() => repository)) {
+        continue;
+      }
+      if (found.length >= maxSubmodules) {
+        throw new Error(`This workspace has more than ${maxSubmodules} submodule repositories; sandboxes support at most ${maxSubmodules}.`);
+      }
+      found.push({ module, admin, checkout: directory });
+      await walk(directory, depth + 1);
+    }
+  };
+  await walk(root, 0);
+  return found;
 }
