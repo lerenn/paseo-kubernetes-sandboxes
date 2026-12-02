@@ -130,18 +130,18 @@ spec:
     - name: gitMounts
       expression: >-
         variables.gitLayout == 'linked' ?
-          [['repository', variables.repositoryPath, variables.repositorySubPath, 'ro']] +
+          [['repository', string(variables.repositoryPath), string(variables.repositorySubPath), 'ro']] +
           ['objects', 'refs', 'logs'].map(e,
-            ['repository', variables.repositoryPath + '/' + e, variables.repositorySubPath + '/' + e, 'rw']) +
-          [['git-worktrees', variables.repositoryPath + '/worktrees', '', 'rw'],
-           ['repository', variables.gitAdminPath, variables.repositorySubPath + '/' + variables.gitAdmin, 'rw']] +
-          ['commondir', 'gitdir'].map(e, ['repository', variables.gitAdminPath + '/' + e,
-            variables.repositorySubPath + '/' + variables.gitAdmin + '/' + e, 'ro']) +
-          [['worktree', variables.workspacePath + '/.git', variables.workspaceSubPath + '/.git', 'ro']] :
+            ['repository', string(variables.repositoryPath) + '/' + e, string(variables.repositorySubPath) + '/' + e, 'rw']) +
+          [['git-worktrees', string(variables.repositoryPath) + '/worktrees', '', 'rw'],
+           ['repository', string(variables.gitAdminPath), string(variables.repositorySubPath) + '/' + string(variables.gitAdmin), 'rw']] +
+          ['commondir', 'gitdir'].map(e, ['repository', string(variables.gitAdminPath) + '/' + e,
+            string(variables.repositorySubPath) + '/' + string(variables.gitAdmin) + '/' + e, 'ro']) +
+          [['worktree', string(variables.workspacePath) + '/.git', string(variables.workspaceSubPath) + '/.git', 'ro']] :
         variables.gitLayout == 'standalone' ?
-          [['worktree', variables.workspacePath + '/.git', variables.workspaceSubPath + '/.git', 'ro']] +
+          [['worktree', string(variables.workspacePath) + '/.git', string(variables.workspaceSubPath) + '/.git', 'ro']] +
           ['objects', 'refs', 'logs'].map(e,
-            ['worktree', variables.workspacePath + '/.git/' + e, variables.workspaceSubPath + '/.git/' + e, 'rw']) :
+            ['worktree', string(variables.workspacePath) + '/.git/' + e, string(variables.workspaceSubPath) + '/.git/' + e, 'rw']) :
         []
   validations:
     - expression: >-

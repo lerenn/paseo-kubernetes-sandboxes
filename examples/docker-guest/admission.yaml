@@ -61,18 +61,18 @@ spec:
     - name: gitMounts
       expression: >-
         variables.gitLayout == 'linked' ?
-          [['repository', variables.repositoryPath, variables.repositoryPath.substring(size('/shared/')), 'ro']] +
-          ['objects', 'refs', 'logs'].map(e, ['repository', variables.repositoryPath + '/' + e,
-            variables.repositoryPath.substring(size('/shared/')) + '/' + e, 'rw']) +
-          [['git-worktrees', variables.repositoryPath + '/worktrees', '', 'rw'],
-           ['repository', variables.gitAdminPath, variables.repositoryPath.substring(size('/shared/')) + '/' + variables.gitAdmin, 'rw']] +
-          ['commondir', 'gitdir'].map(e, ['repository', variables.gitAdminPath + '/' + e,
-            variables.repositoryPath.substring(size('/shared/')) + '/' + variables.gitAdmin + '/' + e, 'ro']) +
-          [['worktree', variables.workspacePath + '/.git', variables.workspacePath.substring(size('/shared/')) + '/.git', 'ro']] :
+          [['repository', string(variables.repositoryPath), string(variables.repositoryPath).substring(size('/shared/')), 'ro']] +
+          ['objects', 'refs', 'logs'].map(e, ['repository', string(variables.repositoryPath) + '/' + e,
+            string(variables.repositoryPath).substring(size('/shared/')) + '/' + e, 'rw']) +
+          [['git-worktrees', string(variables.repositoryPath) + '/worktrees', '', 'rw'],
+           ['repository', string(variables.gitAdminPath), string(variables.repositoryPath).substring(size('/shared/')) + '/' + string(variables.gitAdmin), 'rw']] +
+          ['commondir', 'gitdir'].map(e, ['repository', string(variables.gitAdminPath) + '/' + e,
+            string(variables.repositoryPath).substring(size('/shared/')) + '/' + string(variables.gitAdmin) + '/' + e, 'ro']) +
+          [['worktree', string(variables.workspacePath) + '/.git', string(variables.workspacePath).substring(size('/shared/')) + '/.git', 'ro']] :
         variables.gitLayout == 'standalone' ?
-          [['worktree', variables.workspacePath + '/.git', variables.workspacePath.substring(size('/shared/')) + '/.git', 'ro']] +
-          ['objects', 'refs', 'logs'].map(e, ['worktree', variables.workspacePath + '/.git/' + e,
-            variables.workspacePath.substring(size('/shared/')) + '/.git/' + e, 'rw']) :
+          [['worktree', string(variables.workspacePath) + '/.git', string(variables.workspacePath).substring(size('/shared/')) + '/.git', 'ro']] +
+          ['objects', 'refs', 'logs'].map(e, ['worktree', string(variables.workspacePath) + '/.git/' + e,
+            string(variables.workspacePath).substring(size('/shared/')) + '/.git/' + e, 'rw']) :
         []
   validations:
     - expression: >-

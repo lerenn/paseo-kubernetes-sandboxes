@@ -104,7 +104,7 @@ dryRun(sandbox({ layout: "standalone" }), users.controller);
 const gitDenied = /mount the workspace's Git directory read-only/;
 const mainMounts = (p) => p.spec.containers[0].volumeMounts;
 const at = (p, path) => mainMounts(p).find((m) => m.mountPath === path);
-const root = profile.worktree.basePath + "/example";
+const workspaceRoot = profile.worktree.basePath + "/example";
 for (const [make, change] of [
   [linked, (p) => { delete at(p, gitDir).readOnly; }],
   [linked, (p) => { mainMounts(p).splice(mainMounts(p).indexOf(at(p, gitDir + "/refs")), 1); }],
@@ -112,12 +112,12 @@ for (const [make, change] of [
   [linked, (p) => { mainMounts(p).splice(mainMounts(p).indexOf(at(p, gitDir + "/worktrees")), 1); }],
   [linked, (p) => { delete at(p, gitDir + "/worktrees/example/commondir").readOnly; }],
   [linked, (p) => { mainMounts(p).splice(mainMounts(p).indexOf(at(p, gitDir + "/worktrees/example/gitdir")), 1); }],
-  [linked, (p) => { delete at(p, root + "/.git").readOnly; }],
+  [linked, (p) => { delete at(p, workspaceRoot + "/.git").readOnly; }],
   [linked, (p) => { p.metadata.annotations["paseo.dev/git-layout"] = "none"; }],
   [linked, (p) => { delete p.metadata.annotations["paseo.dev/git-layout"]; }],
   [linked, (p) => { p.metadata.annotations["paseo.dev/git-admin"] = "worktrees/other"; }],
-  [() => sandbox({ layout: "standalone" }), (p) => { delete at(p, root + "/.git").readOnly; }],
-  [() => sandbox({ layout: "standalone" }), (p) => { mainMounts(p).splice(mainMounts(p).indexOf(at(p, root + "/.git")), 1); }],
+  [() => sandbox({ layout: "standalone" }), (p) => { delete at(p, workspaceRoot + "/.git").readOnly; }],
+  [() => sandbox({ layout: "standalone" }), (p) => { mainMounts(p).splice(mainMounts(p).indexOf(at(p, workspaceRoot + "/.git")), 1); }],
   [() => sandbox(), (p) => { p.metadata.annotations["paseo.dev/git-layout"] = "standalone"; }],
 ]) {
   const pod = make();
