@@ -275,9 +275,16 @@ export function requiredProfileMounts(profile) {
   const harnesses = Object.entries(profile.sessionPersistence?.harnesses ?? {})
     .map(([harness, { configDir }]) => ({ harness, group: harnessName(harness), configDir }));
   const harnessOf = (path) => harnesses.find(({ configDir }) => path === configDir || path.startsWith(configDir + "/"));
-  const groupFor = (path) => harnessOf(path)?.group ?? "Other";
+  // Well-known home directories that are not a harness's: SSH material.
+  const sshDir = (path) => /\/\.ssh(\/|$)/.test(path);
+  const groupFor = (path) => harnessOf(path)?.group ?? (sshDir(path) ? "SSH" : "Other");
   // A file in a harness's configuration directory: credentials, settings, or its file name.
   const fileName = (path) => {
+    if (sshDir(path)) {
+      const file = path.slice(path.lastIndexOf("/") + 1);
+      return file === "known_hosts" ? "SSH known hosts" : file === "config" ? "SSH config"
+        : /^id_/.test(file) ? `SSH key (${file.replace(/\.pub$/, "")}${file.endsWith(".pub") ? ", public" : ""})` : `SSH ${file}`;
+    }
     const owner = harnessOf(path);
     if (!owner) return path.slice(path.lastIndexOf("/") + 1);
     const relative = `${owner.configDir.slice(owner.configDir.lastIndexOf("/") + 1)}${path.slice(owner.configDir.length)}`;

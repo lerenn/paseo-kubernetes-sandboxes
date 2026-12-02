@@ -125,11 +125,15 @@ export function MountDetails({ theme, revision, target, refreshToken }: {
   const columns = [["group", "Group"], ["name", "Mount"], ["daemon", "Daemon"], ["sandbox", "Sandbox"],
     ...(showContainer ? [["container", "Container"] as const] : []), ["requirement", "Requirement"],
     ...(showActions ? [["actions", "Actions"] as const] : [])] as const;
-  const path = (value: string, readOnly: boolean, key: string) => (
+  // In a group mixing read-only and writable mounts, writable ones are tagged too.
+  const mixed = new Set(groups.filter(([, members]) => members.some(({ readOnly }) => readOnly) &&
+    members.some(({ readOnly }) => !readOnly)).map(([group]) => group));
+  const path = (value: string, readOnly: boolean, key: string, group = "") => (
     <View key={key} role="cell" style={[styles.pathCell, styles[key as "daemon"]]}>
       {/* Wrap long paths only after a separator. */}
       <Text style={[text, styles.path, { color: theme.colors.foreground }]}>{value.replace(/\//g, "/\u200b")}</Text>
-      {readOnly && key === "sandbox" && <Text style={[styles.tag, { color: theme.colors.foregroundMuted, borderColor: theme.colors.border }]}>read-only</Text>}
+      {key === "sandbox" && (readOnly || mixed.has(group)) &&
+        <Text style={[styles.tag, { color: theme.colors.foregroundMuted, borderColor: theme.colors.border }]}>{readOnly ? "read-only" : "writable"}</Text>}
     </View>
   );
   // In a group whose summary already says "Required" (locked), a member repeats only what differs.
@@ -144,7 +148,7 @@ export function MountDetails({ theme, revision, target, refreshToken }: {
           <Icon name="Lock" size={13} color={theme.colors.foregroundMuted} />
           <Text style={text}>{item.requirement}</Text>
         </View>
-      ) : key === "daemon" || key === "sandbox" ? path(item[key], item.readOnly, key) : (
+      ) : key === "daemon" || key === "sandbox" ? path(item[key], item.readOnly, key, item.group) : (
         <Text key={key} role="cell" style={[text, styles[key], key === "name" && { color: theme.colors.foreground }]}>
           {key === "group" ? label : item[key]}
         </Text>
