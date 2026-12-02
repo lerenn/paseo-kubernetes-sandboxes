@@ -163,3 +163,7 @@ export function compatibleSandboxApi(value: string | string[] | undefined): bool
   if (value === undefined) return true;
   return typeof value === "string" && /^[1-9][0-9]{0,3}$/.test(value) && supportedSandboxApis.includes(Number(value));
 }
+
+// Controllers may append "(privileged)" to a label; views that mark privilege separately drop it.
+export const displayLabel = ({ label, privileged }: { label: string; privileged: boolean }) =>
+  privileged ? label.replace(/\s*\(privileged\)$/i, "") : label;

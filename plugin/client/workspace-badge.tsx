@@ -3,7 +3,7 @@ import {
   usePaseo, useRpc, useSettings, type PluginWorkspaceRowBadgeItemProps,
 } from "@getpaseo/plugin/client";
 import { WorkspaceRowBadge } from "@getpaseo/plugin/client/ui";
-import { executionOptions } from "../shared/contracts.js";
+import { displayLabel, executionOptions } from "../shared/contracts.js";
 import { executionChoice, executionKey } from "../shared/execution.js";
 import { sandboxSettings } from "../shared/settings.js";
 
@@ -42,7 +42,7 @@ export function SandboxWorkspaceBadge({ host, workspaceId }: PluginWorkspaceRowB
   const route = saved ?? (choice.success && choice.data !== "local" ? choice.data : undefined);
   const connectionId = route?.connectionId;
   const profileId = route?.profile;
-  const [label, setLabel] = useState<{ key: string; value: string }>();
+  const [label, setLabel] = useState<{ key: string; value: string; privileged: boolean }>();
   const key = JSON.stringify([host.id, revision, connectionId, profileId, route?.privileged]);
   const privileged = route?.privileged;
 
@@ -52,12 +52,15 @@ export function SandboxWorkspaceBadge({ host, workspaceId }: PluginWorkspaceRowB
     void discover({ connectionId }).then((options) => {
       const profile = options.profiles.find(({ id, privileged: actual }) =>
         id === profileId && (privileged === undefined || privileged === actual));
-      if (current && profile?.label.trim()) setLabel({ key, value: profile.label });
+      if (current && profile?.label.trim()) setLabel({ key, value: displayLabel(profile), privileged: profile.privileged });
     }, () => {});
     return () => { current = false; };
   }, [connectionId, discover, key, privileged, profileId]);
 
   if (!profileId) return null;
-  const text = label?.key === key ? label.value : profileId;
-  return <WorkspaceRowBadge icon={profileBadgeIcon} label={text} accessibilityLabel={`Kubernetes profile: ${text}`} />;
+  // Paseo keeps the badge to one line, so the privileged suffix is left to the accessibility label.
+  const known = label?.key === key ? label : undefined;
+  const text = known?.value ?? profileId;
+  const privilegedText = (known?.privileged ?? privileged) ? ", privileged" : "";
+  return <WorkspaceRowBadge icon={profileBadgeIcon} label={text} accessibilityLabel={`Kubernetes profile: ${text}${privilegedText}`} />;
 }

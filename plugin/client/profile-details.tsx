@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { StyleSheet, Text, View } from "react-native";
 import { Icon, SettingsSelect } from "@getpaseo/plugin/client/ui";
-import type { SandboxProfile } from "../shared/contracts.js";
+import { displayLabel, type SandboxProfile } from "../shared/contracts.js";
 import type { Configuration, NamedConnection } from "../shared/settings.js";
 import { Badge, Button, type Theme } from "./components.js";
 import { MountDetails } from "./profile-mounts.js";
@@ -26,8 +26,6 @@ const isDefault = (row: Row, config: Configuration) => {
     current.profile === row.profile.id && current.privileged === row.profile.privileged);
 };
 
-// The controller may append "(privileged)" to a label; this page shows a Privileged tag instead.
-const displayLabel = ({ label, privileged }: SandboxProfile) => privileged ? label.replace(/\s*\(privileged\)$/i, "") : label;
 const containerName = ({ kind, name }: { kind: string; name: string }) =>
   kind === "main" ? "Main" : kind === "init" ? `Init (${name})`
     : name === "docker" ? "Docker sidecar" : name === "mcp-relay" ? "MCP relay" : `Sidecar (${name})`;
