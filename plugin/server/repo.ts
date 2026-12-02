@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { runSafeGit } from "./safe-git.js";
 import { readFile, stat } from "node:fs/promises";
 import { join, isAbsolute } from "node:path";
 
@@ -9,10 +9,8 @@ export type RepoInfo = {
   gitDir: string | null;
 };
 
-const git = (cwd: string, args: string[]) =>
-  new Promise<string>((resolve, reject) =>
-    execFile("git", ["-C", cwd, ...args], { timeout: 10_000 }, (e, out) => (e ? reject(e) : resolve(out.trim()))),
-  );
+// Hardened like every daemon-side Git call: the workspace's repository is writable by sandboxes.
+const git = (cwd: string, args: string[]) => runSafeGit(cwd, args, { timeoutMs: 10_000 });
 
 // `gitdir: /repo/.git/worktrees/name` -> `/repo/.git`; null when the text is not such a pointer.
 export function parseGitdirPointer(text: string): string | null {

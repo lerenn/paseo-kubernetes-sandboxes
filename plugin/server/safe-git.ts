@@ -1,0 +1,243 @@
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
+import { mkdir, readFile, realpath, rename, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+
+// Git run by the daemon in repositories a sandbox can write.
+//
+// A sandbox pod can write the repository's Git directory, so it can plant configuration that makes
+// the daemon's Git execute commands or leak credentials: hooks (files or `hook.*` config),
+// fsmonitor, credential helpers, SSH/askpass/proxy commands, filter, merge, diff and LFS programs,
+// upload-pack overrides, extra transports, TLS and proxy settings. Before every command, the
+// effective configuration is read once (includes followed), and command-line overrides, which Git
+// reads after every file, pin each such key: to a harmless value, or to the daemon's own global or
+// system value. Filter, diff, merge and LFS programs a repository legitimately uses (git-crypt,
+// nbstripout, LFS) are kept only if they match what the repository had the first time the plugin
+// saw it. This is defence in depth: the configuration can change between the read and the run, so
+// the sandbox's read-only view of .git (config, hooks, refs) remains the primary protection.
+
+type Options = { timeoutMs?: number; maxBuffer?: number; env?: NodeJS.ProcessEnv };
+type Entry = { scope: string; key: string; lower: string; value: string };
+
+// Keys a repository may set that make Git (or git-lfs) execute something.
+const executing = [
+  /^core\.(hookspath|fsmonitor|sshcommand|askpass|gitproxy|editor|pager|alternaterefscommand)$/,
+  /^hook\..+\.(command|event|enabled)$/,
+  /^credential\..*helper$/,
+  /^remote\..+\.(uploadpack|receivepack|vcs|proxy)$/,
+  /^(sequence\.editor|diff\.external|gpg\..*program|gpg\.ssh\.defaultkeycommand|uploadpack\.packobjectshook)$/,
+  // LFS endpoints: an LFS smudge must not contact (or read files from) a location the repository chooses.
+  /^lfs\.(url|pushurl|.+\.access|.+\.url)$/, /^remote\..+\.(lfsurl|lfspushurl)$/,
+];
+// Programs a repository's own tooling installs locally; trusted on first use.
+const toolPrograms = [
+  /^filter\..+\.(clean|smudge|process)$/,
+  /^diff\..+\.(command|textconv)$/,
+  /^merge\..+\.driver$/,
+  /^lfs\.(customtransfer\..+\.path|extension\..+\.(clean|smudge)|standalonetransferagent)$/,
+];
+// HTTP settings that could redirect or intercept the daemon's authenticated requests.
+const httpPins: Record<string, string> = {
+  sslverify: "true", proxy: "", sslcert: "", sslkey: "", cookiefile: "", extraheader: "", curloptresolve: "",
+};
+
+function run(cwd: string, args: string[], { timeoutMs = 60_000, maxBuffer = 16 * 1024 * 1024, env }: Options = {}) {
+  return new Promise<string>((resolve, reject) => {
+    // Its own session, so no prompt can reach the daemon's terminal; a timeout ends the group.
+    const child = spawn("git", ["-C", cwd, ...args], {
+      detached: true,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { ...baseEnv(), ...env },
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => { if (stdout.length < maxBuffer) stdout += chunk; });
+    child.stderr.on("data", (chunk) => { if (stderr.length < 64 * 1024) stderr += chunk; });
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try { process.kill(-child.pid!, "SIGKILL"); } catch { /* already gone */ }
+    }, timeoutMs);
+    child.on("error", (error) => { clearTimeout(timer); reject(error); });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      if (code === 0) return resolve(stdout.trim());
+      // Keep Git's own reason: its fatal or error lines, else its first line.
+      const lines = stderr.split("\n").map((line) => line.trim()).filter(Boolean);
+      const reason = lines.filter((line) => /^(fatal|error):/.test(line)).join(" ") || lines[0];
+      reject(new Error(timedOut ? `git ${args.find((arg) => !arg.startsWith("-")) ?? ""} timed out after ${timeoutMs / 1000} s`
+        : reason || `git exited with ${code}`));
+    });
+  });
+}
+
+const systemBundle = ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem",
+  "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"].find((path) => existsSync(path));
+
+function baseEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "", SSH_ASKPASS_REQUIRE: "never",
+    GCM_INTERACTIVE: "never", GIT_PROTOCOL_FROM_USER: "0", GIT_OPTIONAL_LOCKS: "0",
+    // Wins over every core.gitProxy value, which is multi-valued (first match wins).
+    GIT_PROXY_COMMAND: "",
+    // No on-demand fetch from a partial-clone promisor remote the repository names.
+    GIT_NO_LAZY_FETCH: "1",
+  };
+  delete env.GIT_SSL_NO_VERIFY;
+  return env;
+}
+
+const fixed = [
+  "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.askPass=",
+  "-c", "core.alternateRefsCommand=", "-c", "credential.interactive=false",
+  "-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "-c", "protocol.ssh.allow=always",
+  "-c", "protocol.git.allow=never", "-c", "protocol.ext.allow=never", "-c", "protocol.fd.allow=never",
+  "-c", "fetch.recurseSubmodules=false", "-c", "submodule.recurse=false", "-c", "safe.bareRepository=explicit",
+  "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-c", "http.sslVerify=true",
+  "-c", "fetch.bundleURI=", "-c", "transfer.bundleURI=false",
+];
+
+const systemCaPath = ["/etc/ssl/certs", "/etc/pki/tls/certs"].find((path) => existsSync(path));
+
+// Programs recorded the first time the plugin saw a repository, by common Git directory.
+let trustFile: string | undefined;
+let trustCache: Promise<Record<string, Record<string, string[]>>> | undefined;
+export function configureSafeGit(options: { trustFile?: string }) {
+  trustFile = options.trustFile;
+  trustCache = undefined;
+}
+async function trustedPrograms(commonDir: string, local: Entry[]) {
+  if (!trustFile) return {};
+  const file = trustFile;
+  trustCache ??= readFile(file, "utf8").then((text) => JSON.parse(text), () => ({}));
+  const all = await trustCache;
+  const id = createHash("sha256").update(commonDir).digest("hex");
+  if (!all[id]) {
+    const programs: Record<string, string[]> = {};
+    for (const { lower, value } of local) if (toolPrograms.some((pattern) => pattern.test(lower))) (programs[lower] ??= []).push(value);
+    all[id] = programs;
+    await mkdir(dirname(file), { recursive: true, mode: 0o700 });
+    await writeFile(file + ".tmp", JSON.stringify(all), { mode: 0o600 });
+    await rename(file + ".tmp", file);
+  }
+  return all[id]!;
+}
+
+// Command-line overrides for this repository, from one read of its effective configuration.
+async function overrides(cwd: string, location: string[], allowProtocols: readonly string[], expectedCommonDir?: string) {
+  const listing = await run(cwd, [...fixed, ...location, "config", "--list", "--show-scope", "--includes", "-z"], { timeoutMs: 10_000 });
+  // With -z, each entry is "<scope>\0<key>\n<value>\0" (no newline and value for a bare boolean).
+  const tokens = listing.split("\0");
+  const entries: Entry[] = [];
+  for (let index = 0; index + 1 < tokens.length; index += 2) {
+    const record = tokens[index + 1]!;
+    const newline = record.indexOf("\n");
+    const key = newline < 0 ? record : record.slice(0, newline);
+    entries.push({ scope: tokens[index]!, key, lower: key.toLowerCase(), value: newline < 0 ? "" : record.slice(newline + 1) });
+  }
+  const local = entries.filter(({ scope }) => scope === "local" || scope === "worktree");
+  const trusted = entries.filter(({ scope }) => scope === "global" || scope === "system");
+  // Programs are trusted only for a repository the caller identified itself: Git's own answer comes
+  // from metadata files (commondir, .git) a sandbox can rewrite to point at a repository it planted.
+  let known: Record<string, string[]> = {};
+  if (expectedCommonDir) {
+    const commonDir = await run(cwd, [...fixed, ...location, "rev-parse", "--path-format=absolute", "--git-common-dir"], { timeoutMs: 10_000 });
+    if (await realpath(commonDir).catch(() => commonDir) !== expectedCommonDir) {
+      throw new Error(`The Git metadata of ${cwd} points at another repository; not running Git there.`);
+    }
+    known = await trustedPrograms(expectedCommonDir, local);
+  }
+  const out: string[] = [];
+  const pinned = new Set<string>();
+  for (const { key, lower, value } of local) {
+    if (pinned.has(lower)) continue;
+    if (toolPrograms.some((pattern) => pattern.test(lower))) {
+      const values = local.filter((entry) => entry.lower === lower).map((entry) => entry.value);
+      if (JSON.stringify(values) === JSON.stringify(known[lower] ?? null)) continue;
+      out.push("-c", `${key}=`);
+      if (lower.startsWith("filter.")) out.push("-c", `${key.slice(0, key.lastIndexOf("."))}.required=false`);
+    } else if (/^hook\./.test(lower)) {
+      const name = key.slice(0, key.lastIndexOf("."));
+      out.push("-c", `${name}.command=`, "-c", `${name}.event=`, "-c", `${name}.enabled=false`);
+    } else if (/^credential\..*helper$/.test(lower)) {
+      // Reset the list, then put back the daemon's own helpers for this key.
+      out.push("-c", `${key}=`, ...trusted.filter((entry) => entry.lower === lower).flatMap((entry) => ["-c", `${key}=${entry.value}`]));
+    } else if (/^protocol\..+\.allow$/.test(lower)) {
+      const name = lower.slice("protocol.".length, -".allow".length);
+      out.push("-c", `${key}=${allowProtocols.includes(name) ? "always" : "never"}`);
+    } else if (/^http\./.test(lower)) {
+      const pin = httpPins[lower.slice(lower.lastIndexOf(".") + 1)];
+      if (pin !== undefined) out.push("-c", `${key}=${pin}`);
+    } else if (executing.some((pattern) => pattern.test(lower))) {
+      if (/\.uploadpack$/.test(lower)) out.push("-c", `${key}=git-upload-pack`);
+      else if (/\.receivepack$/.test(lower)) out.push("-c", `${key}=git-receive-pack`);
+      else if (lower !== "core.sshcommand") out.push("-c", `${key}=`);
+    } else {
+      continue;
+    }
+    pinned.add(lower);
+  }
+  // The daemon's SSH command, only when the repository sets one (otherwise Git's own choice stands).
+  if (local.some(({ lower }) => lower === "core.sshcommand")) {
+    const own = trusted.filter(({ lower }) => lower === "core.sshcommand").at(-1)?.value;
+    out.push("-c", `core.sshCommand=${own ?? "ssh"}`);
+  }
+  // Credential helpers: the repository's own list is dropped; the daemon's is kept.
+  out.push("-c", "credential.helper=", ...trusted.filter(({ lower }) => lower === "credential.helper")
+    .flatMap(({ value }) => ["-c", `credential.helper=${value}`]));
+  for (const name of allowProtocols) out.push("-c", `protocol.${name}.allow=always`);
+  // TLS trust from the daemon's own configuration, else the system bundle; environment beats any file.
+  const caInfo = trusted.filter(({ lower }) => lower === "http.sslcainfo").at(-1)?.value ?? systemBundle;
+  const caPath = trusted.filter(({ lower }) => lower === "http.sslcapath").at(-1)?.value ?? systemCaPath;
+  // The environment beats every file, but also the daemon's own per-host CA settings; when it has
+  // some, pin each CA key on the command line instead.
+  const perHostCa = trusted.filter(({ lower }) => /^http\..+\.sslca(info|path)$/.test(lower));
+  let env: NodeJS.ProcessEnv = {};
+  if (!perHostCa.length) {
+    env = { ...(caInfo && { GIT_SSL_CAINFO: caInfo }), ...(caPath && { GIT_SSL_CAPATH: caPath }) };
+  } else {
+    if (caInfo) out.push("-c", `http.sslCAInfo=${caInfo}`);
+    if (caPath) out.push("-c", `http.sslCAPath=${caPath}`);
+    for (const { key, lower } of local.filter(({ lower }) => /^http\..+\.sslca(info|path)$/.test(lower))) {
+      const generic = lower.endsWith("info") ? caInfo : caPath;
+      if (generic && !perHostCa.some((entry) => entry.lower === lower)) out.push("-c", `${key}=${generic}`);
+    }
+    for (const { key, value } of perHostCa) out.push("-c", `${key}=${value}`);
+  }
+  const proxy = trusted.filter(({ lower }) => lower === "http.proxy").at(-1)?.value ?? "";
+  out.push("-c", `http.proxy=${proxy}`);
+  return { args: out, env, local };
+}
+
+export type SafeGitOptions = Options & {
+  // Transports allowed beyond https and ssh (file:// only where the caller fixed the URL itself).
+  allowProtocols?: readonly string[];
+  // The repository's common Git directory as the daemon knows it. Required to trust the
+  // repository's own filter, diff, merge and LFS programs; the call fails if Git resolves another.
+  commonDir?: string;
+};
+
+// Paths whose common Git directory the daemon established itself (a project's checkout and the
+// reservations prepared from it), so calls there are verified and may trust its tool programs.
+const known = new Map<string, string>();
+export function knowRepository(path: string, commonDir: string) {
+  known.set(path, commonDir);
+}
+
+export async function runSafeGit(cwd: string, args: string[], options: SafeGitOptions = {}) {
+  // Leading --git-dir/--work-tree options select the repository; the configuration read uses them too.
+  let split = 0;
+  while (["--git-dir", "--work-tree"].includes(args[split] ?? "")) split += 2;
+  const location = args.slice(0, split);
+  const allowProtocols = options.allowProtocols ?? [];
+  const { args: pins, env } = await overrides(cwd, location, allowProtocols, options.commonDir ?? known.get(cwd));
+  return run(cwd, [...fixed, ...pins, ...location, ...args.slice(split)], { ...options, env: { ...env, ...options.env } });
+}
+
+// The repository's local configuration, read the same hardened way (used to refuse unsafe fetches).
+export async function localGitConfig(cwd: string) {
+  return (await overrides(cwd, [], [])).local;
+}
+
+export const trustFileName = (paseoHome: string) => join(paseoHome, "worktrees", ".sandbox-reservations", "git-trust.json");

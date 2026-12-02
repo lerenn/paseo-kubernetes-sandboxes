@@ -12,6 +12,7 @@ import type { PaseoApi } from "@getpaseo/client";
 import { createWarmPlanner } from "./server/warm-pool.js";
 import { prepareWorkspaceCreation, workspaceCreationExecution } from "./server/workspace-creation.js";
 import { createReservationStore } from "./server/prepared-worktree.js";
+import { configureSafeGit, trustFileName } from "./server/safe-git.js";
 import { checkRoutingChange } from "./server/routing.js";
 
 function state(sandbox: SandboxStatus): SandboxState {
@@ -30,6 +31,8 @@ export default function contribute(server: PluginServerContext) {
   }
   // Prepared checkouts are built into New workspace; warm pods of every profile mount one each.
   const paseoHome = process.env.PASEO_HOME ?? join(homedir(), ".paseo");
+  // Programs a repository legitimately configures (git-crypt, LFS…) are trusted as first seen.
+  configureSafeGit({ trustFile: trustFileName(paseoHome) });
   const worktreesBase = join(paseoHome, "worktrees");
   const reservations = createReservationStore(worktreesBase);
   const planner = createWarmPlanner({
