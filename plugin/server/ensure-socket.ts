@@ -5,7 +5,8 @@ import { join } from "node:path";
 
 // A launcher started by Paseo without the launch hook (a harness respawned with its saved wrap) finds
 // no sandbox: it asks here, and the plugin runs the same launch as the hook, with all its checks.
-// The socket lives in a directory only the daemon user can enter.
+// The socket lives in a directory only the daemon user can enter. One daemon per PASEO_HOME: a second
+// daemon sharing it would remove the first one's socket.
 //
 // Wraps name the fixed path ensure.sock, a symlink to the current instance's own socket. A plugin
 // reload points it at the new instance atomically; the old one removes only its own socket (Node
@@ -14,7 +15,7 @@ export async function serveEnsureSocket(
   directory: string,
   ensure: (request: { workspaceId: string; cwd: string }) => Promise<void>,
   log: (message: string) => void = (message) => console.error(message),
-): Promise<{ path: string; close(): Promise<void> } | undefined> {
+): Promise<{ path: string; owner: string; close(): Promise<void> } | undefined> {
   const path = join(directory, "ensure.sock");
   const name = `ensure-${randomBytes(6).toString("hex")}.sock`;
   const own = join(directory, name);
@@ -65,8 +66,11 @@ export async function serveEnsureSocket(
   }
   return {
     path,
+    owner: name,
     close: async () => {
-      if (await readlink(path).catch(() => undefined) === name) await rm(path, { force: true });
+      // Checked again right before removing, so a newer instance's link is very unlikely to be hit.
+      const ours = async () => await readlink(path).catch(() => undefined) === name;
+      if (await ours() && await ours()) await rm(path, { force: true });
       await new Promise<void>((resolve) => server.close(() => resolve()));
       await rm(own, { force: true });
     },

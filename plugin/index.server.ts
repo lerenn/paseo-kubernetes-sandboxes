@@ -6,7 +6,7 @@ import { isConfigured, workspaceRoute, sandboxSettings, type Configuration } fro
 import { call, getSandbox, getSandboxFailure, health, profiles, stopSandbox, type SandboxStatus } from "./server/controller.js";
 import { createCrashRecovery } from "./server/crash-recovery.js";
 import { serveEnsureSocket } from "./server/ensure-socket.js";
-import { setEnsureSocket } from "./server/launch.js";
+import { clearEnsureSocket, setEnsureSocket } from "./server/launch.js";
 import { checkController } from "./server/check.js";
 import { wrapFor, type LaunchInput } from "./server/hooks.js";
 
@@ -403,7 +403,7 @@ export default function contribute(server: PluginServerContext) {
     console.error(`Kubernetes Sandbox: a respawned process in workspace ${workspaceId} found no sandbox; starting it again.`);
     await launch({ workspaceId, cwd, env: {} }, recoveryApi, { timeoutMs: 90_000 });
   }).then((socket) => {
-    setEnsureSocket(socket?.path);
+    if (socket) setEnsureSocket(socket.path, socket.owner);
     return socket;
   }, (error: unknown) => {
     console.error(`Kubernetes Sandbox could not open its launch socket: ${error instanceof Error ? error.message : String(error)}`);
@@ -415,7 +415,7 @@ export default function contribute(server: PluginServerContext) {
     for (const remove of removers) remove();
     void ensureSocket.then((socket) => {
       if (!socket) return;
-      setEnsureSocket(undefined, socket.path);
+      clearEnsureSocket(socket.owner);
       return socket.close();
     });
   };

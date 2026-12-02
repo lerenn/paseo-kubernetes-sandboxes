@@ -138,3 +138,15 @@ test("the launch socket is private to the daemon user and rejects malformed requ
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("a disposed plugin instance never clears the socket a newer instance set for new wraps", async () => {
+  const { buildWrap, clearEnsureSocket, setEnsureSocket } = await import("./launch.js");
+  const connection = { controllerUrl: "https://g", tokenFile: "/t", caFile: "" } as never;
+  const wrapOf = () => buildWrap(connection, "w", { cwd: "/wt", envNames: [], profile: "standard" });
+  setEnsureSocket("/home/.kubernetes-sandbox/ensure.sock", "ensure-old.sock");
+  setEnsureSocket("/home/.kubernetes-sandbox/ensure.sock", "ensure-new.sock");
+  clearEnsureSocket("ensure-old.sock");
+  assert.ok(wrapOf().includes("--ensure-socket"), "the new instance's socket stays");
+  clearEnsureSocket("ensure-new.sock");
+  assert.ok(!wrapOf().includes("--ensure-socket"));
+});
