@@ -94,13 +94,53 @@ export const gitWorktreesVolume = "git-worktrees";
 // Git settings for every sandbox with Git metadata, from the environment, which takes precedence over
 // every config file: no automatic gc or maintenance, which would try to pack refs in the read-only Git
 // directory after a commit or fetch.
-export const sandboxGitEnvironment = Object.freeze([
-  { name: "GIT_CONFIG_COUNT", value: "2" },
-  { name: "GIT_CONFIG_KEY_0", value: "gc.auto" },
-  { name: "GIT_CONFIG_VALUE_0", value: "0" },
-  { name: "GIT_CONFIG_KEY_1", value: "maintenance.auto" },
-  { name: "GIT_CONFIG_VALUE_1", value: "false" },
-]);
+// An administrator's own GIT_CONFIG_COUNT/KEY_n/VALUE_n in container.env (such as a url.insteadOf) are
+// kept, and these are appended after them.
+export const sandboxGitSettings = Object.freeze([["gc.auto", "0"], ["maintenance.auto", "false"]]);
+const gitConfigName = /^GIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+)$/;
+
+// The main container's environment with the sandbox Git settings composed into any GIT_CONFIG_* entries
+// the profile sets. Refuses entries Git would read inconsistently: a missing or non-literal count, or
+// keys and values that don't match it.
+export function composeGitEnvironment(env = []) {
+  const own = env.filter(({ name }) => gitConfigName.test(name));
+  const literal = (name) => {
+    const entry = own.find((item) => item.name === name);
+    if (!entry) return undefined;
+    if (typeof entry.value !== "string" || entry.valueFrom !== undefined) {
+      throw new Error(`container.env ${name} must be a literal value to combine with the sandbox's Git settings.`);
+    }
+    return entry.value;
+  };
+  let count = 0;
+  if (own.length) {
+    const value = literal("GIT_CONFIG_COUNT");
+    if (value === undefined || !/^(0|[1-9][0-9]?)$/.test(value)) {
+      throw new Error("container.env sets GIT_CONFIG_KEY_n or GIT_CONFIG_VALUE_n without a GIT_CONFIG_COUNT from 0 to 99.");
+    }
+    count = Number(value);
+    const expected = new Set(["GIT_CONFIG_COUNT", ...Array.from({ length: count }, (_, i) => [`GIT_CONFIG_KEY_${i}`, `GIT_CONFIG_VALUE_${i}`]).flat()]);
+    if (own.length !== expected.size || own.some(({ name }) => !expected.has(name)) ||
+        [...expected].some((name) => literal(name) === undefined)) {
+      throw new Error(`container.env GIT_CONFIG_KEY_n and GIT_CONFIG_VALUE_n must be set for every n below GIT_CONFIG_COUNT (${count}), and only those.`);
+    }
+  }
+  return [
+    ...env.filter(({ name }) => !gitConfigName.test(name)),
+    ...own.filter(({ name }) => name !== "GIT_CONFIG_COUNT"),
+    ...sandboxGitSettings.flatMap(([key, value], index) => [
+      { name: `GIT_CONFIG_KEY_${count + index}`, value: key }, { name: `GIT_CONFIG_VALUE_${count + index}`, value },
+    ]),
+    { name: "GIT_CONFIG_COUNT", value: String(count + sandboxGitSettings.length) },
+  ];
+}
+
+// Git variables a launch's forwarded environment may not replace: the pod's own (unset or composed)
+// values win, so a client can't drop the sandbox's Git settings, config files or ssh command.
+export const keptGitEnvironment = Object.freeze(["GIT_CONFIG_PARAMETERS", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM",
+  "GIT_CONFIG_GLOBAL", "GIT_SSH_COMMAND", "GIT_SSH", "GIT_CONFIG_COUNT"]);
+export const keptEnvironmentFor = (pod) => [...new Set([...keptGitEnvironment,
+  ...(pod.spec.containers.find(({ name }) => name === "main")?.env ?? []).map(({ name }) => name).filter((name) => /^GIT_/.test(name))])];
 export const gitLogsVolume = "git-logs";
 export const gitAdminLogsVolume = "git-admin-logs";
 // Whether two git-admin annotations name the same admin directory: a warm pod records where it was
@@ -245,8 +285,7 @@ export function buildPod(name, principal, profileName, profile, { root, gitDir, 
     volumeMounts: [...(profile.container?.volumeMounts ?? []), ...volumeMounts],
   });
   if (layout && layout.layout !== "none") {
-    const names = new Set(sandboxGitEnvironment.map(({ name }) => name));
-    main.env = [...(main.env ?? []).filter(({ name }) => !names.has(name)), ...sandboxGitEnvironment];
+    main.env = composeGitEnvironment(main.env);
   }
   // SSH key files from the shared home, read-only and in main only (controller/ssh.mjs).
   const sshFiles = sshMounts(profile, ssh);

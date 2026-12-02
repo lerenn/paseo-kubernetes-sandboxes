@@ -227,14 +227,45 @@ test("SSH files in the shared home get their own group and names", async () => {
     ["SSH", "SSH key (id_ed25519)"], ["SSH", "SSH known hosts"], ["SSH", "SSH config"], ["SSH", "SSH allowed_signers"],
   ]);
 
-test("every sandbox with Git metadata turns off automatic gc and maintenance, from the environment", async () => {
-  const { buildPod } = await import("./pod.mjs");
-  const profile = { image: "i", worktree: { claimName: "wt", basePath: "/w" }, repository: { claimName: "repos", basePath: "/home/paseo/src" } };
-  const env = (paths) => buildPod("sbx-a", "p", "standard", profile, paths, { name: "o", uid: "u" }).spec.containers[0].env ?? [];
-  const pinned = [["GIT_CONFIG_COUNT", "2"], ["GIT_CONFIG_KEY_0", "gc.auto"], ["GIT_CONFIG_VALUE_0", "0"],
-    ["GIT_CONFIG_KEY_1", "maintenance.auto"], ["GIT_CONFIG_VALUE_1", "false"]];
-  for (const paths of [{ root: "/w/a", gitDir: "/home/paseo/src/r/.git", git: { layout: "linked", admin: "a" } }, { root: "/w/a", git: { layout: "standalone" } }]) {
-    assert.deepEqual(env(paths).map(({ name, value }) => [name, value]), pinned);
+test("every sandbox with Git metadata turns off automatic gc and maintenance, composed with the profile's own Git settings", async () => {
+  const { buildPod, composeGitEnvironment, keptEnvironmentFor } = await import("./pod.mjs");
+  const { createPolicy } = await import("./policy.mjs");
+  const base = { image: "i", worktree: { claimName: "wt", basePath: "/w" }, repository: { claimName: "repos", basePath: "/home/paseo/src" } };
+  const linked = { root: "/w/a", gitDir: "/home/paseo/src/r/.git", git: { layout: "linked", admin: "a" } };
+  const build = (profile, paths = linked) => buildPod("sbx-a", "p", "standard", profile, paths, { name: "o", uid: "u" });
+  const env = (profile, paths) => Object.fromEntries((build(profile, paths).spec.containers[0].env ?? []).map(({ name, value }) => [name, value]));
+  assert.deepEqual(env(base), {
+    GIT_CONFIG_KEY_0: "gc.auto", GIT_CONFIG_VALUE_0: "0", GIT_CONFIG_KEY_1: "maintenance.auto", GIT_CONFIG_VALUE_1: "false", GIT_CONFIG_COUNT: "2",
+  });
+  assert.deepEqual(env(base, { root: "/w/a", git: { layout: "standalone" } }).GIT_CONFIG_COUNT, "2");
+  assert.deepEqual(env(base, { root: "/w/a", git: { layout: "none" } }), {});
+  // An administrator's own entries, like Lab's monorepo insteadOf and ssh command, are kept and renumbered around.
+  const overlay = { ...base, container: { env: [
+    { name: "GIT_SSH_COMMAND", value: "ssh -i /home/paseo/.ssh/deploy" },
+    { name: "GIT_CONFIG_COUNT", value: "1" },
+    { name: "GIT_CONFIG_KEY_0", value: "url.git@github.com:org/.insteadOf" },
+    { name: "GIT_CONFIG_VALUE_0", value: "https://github.com/org/" },
+  ] } };
+  assert.deepEqual(env(overlay), {
+    GIT_SSH_COMMAND: "ssh -i /home/paseo/.ssh/deploy",
+    GIT_CONFIG_KEY_0: "url.git@github.com:org/.insteadOf", GIT_CONFIG_VALUE_0: "https://github.com/org/",
+    GIT_CONFIG_KEY_1: "gc.auto", GIT_CONFIG_VALUE_1: "0", GIT_CONFIG_KEY_2: "maintenance.auto", GIT_CONFIG_VALUE_2: "false",
+    GIT_CONFIG_COUNT: "3",
+  });
+  // Every Git variable the pod sets, and those it relies on, keep the pod's values over a launch's forwarded ones.
+  const kept = keptEnvironmentFor(build(overlay));
+  for (const name of ["GIT_SSH_COMMAND", "GIT_SSH", "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_2", "GIT_CONFIG_VALUE_0",
+    "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL"]) assert.ok(kept.includes(name), name);
+  // Entries Git would read inconsistently are refused, at startup and at build.
+  for (const bad of [
+    [{ name: "GIT_CONFIG_KEY_0", value: "a.b" }, { name: "GIT_CONFIG_VALUE_0", value: "c" }],
+    [{ name: "GIT_CONFIG_COUNT", value: "2" }, { name: "GIT_CONFIG_KEY_0", value: "a.b" }, { name: "GIT_CONFIG_VALUE_0", value: "c" }],
+    [{ name: "GIT_CONFIG_COUNT", value: "1" }, { name: "GIT_CONFIG_KEY_0", value: "a.b" }, { name: "GIT_CONFIG_VALUE_0", value: "c" },
+      { name: "GIT_CONFIG_KEY_5", value: "x.y" }],
+    [{ name: "GIT_CONFIG_COUNT", valueFrom: { configMapKeyRef: { name: "c", key: "k" } } }],
+    [{ name: "GIT_CONFIG_COUNT", value: "x" }],
+  ]) {
+    assert.throws(() => composeGitEnvironment(bad), /GIT_CONFIG/);
+    assert.throws(() => createPolicy({ profiles: { standard: { ...base, container: { env: bad } } } }), /GIT_CONFIG/);
   }
-  assert.deepEqual(env({ root: "/w/a", git: { layout: "none" } }), []);
 });

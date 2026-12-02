@@ -2,6 +2,7 @@ import { validateOptionalMounts } from "./profile-mounts.mjs";
 import { knownSessionHarness, sessionControllerUID, sessionMappings, sessionMount, sessionVolume } from "./session-storage.mjs";
 import { parseUpstream, relayShape } from "./mcp-relay.mjs";
 import { validateSsh } from "./ssh.mjs";
+import { composeGitEnvironment } from "./pod.mjs";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { posix } from "node:path";
 
@@ -164,6 +165,8 @@ function validateProfile(name, profile) {
   if (profile.repository) validateVolume(profile.repository);
   if (profile.sharedHome !== undefined) validateSharedHome(profile);
   validateSsh(profile);
+  // GIT_CONFIG_* in container.env must compose with the sandbox's Git settings (controller/pod.mjs).
+  composeGitEnvironment(profile.container?.env ?? []);
   validateOptionalMounts(profile);
   if (profile.sessionPersistence !== undefined) {
     const { claimName, gid, harnesses } = profile.sessionPersistence ?? {};
