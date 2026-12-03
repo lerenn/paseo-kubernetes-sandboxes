@@ -18,10 +18,11 @@ import (
 )
 
 type Owner struct {
+	APIVersion string `json:"apiVersion,omitempty"`
 	UID        string `json:"uid"`
 	Name       string `json:"name"`
 	Kind       string `json:"kind"`
-	Controller bool   `json:"controller"`
+	Controller bool   `json:"controller,omitempty"`
 }
 
 type Metadata struct {
@@ -29,6 +30,7 @@ type Metadata struct {
 	UID               string            `json:"uid,omitempty"`
 	ResourceVersion   string            `json:"resourceVersion,omitempty"`
 	Annotations       map[string]string `json:"annotations,omitempty"`
+	Labels            map[string]string `json:"labels,omitempty"`
 	Owners            []Owner           `json:"ownerReferences,omitempty"`
 	DeletionTimestamp *time.Time        `json:"deletionTimestamp,omitempty"`
 }
@@ -55,10 +57,10 @@ type Lease struct {
 	Metadata   Metadata `json:"metadata"`
 	Spec       struct {
 		Holder          string `json:"holderIdentity"`
-		DurationSeconds int    `json:"leaseDurationSeconds"`
+		DurationSeconds int    `json:"leaseDurationSeconds,omitempty"`
 		Acquired        string `json:"acquireTime,omitempty"`
-		Renewed         string `json:"renewTime"`
-		Transitions     int    `json:"leaseTransitions"`
+		Renewed         string `json:"renewTime,omitempty"`
+		Transitions     int    `json:"leaseTransitions,omitempty"`
 	} `json:"spec"`
 }
 
