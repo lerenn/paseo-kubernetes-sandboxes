@@ -1,4 +1,4 @@
-import { chmod, lstat, mkdir, open, readdir, readlink, rename, rmdir, stat, symlink, unlink } from "node:fs/promises";
+import { chmod, lstat, mkdir, open, readdir, readFile, readlink, rename, rmdir, stat, symlink, unlink } from "node:fs/promises";
 import { join } from "node:path";
 
 export const sessionVolume = "session-storage";
@@ -103,6 +103,8 @@ export async function sessionStorage(root, { uid, gid, directorySync = "fsync" }
   const slots = join(root, "slots");
   const workspaces = join(root, "workspaces");
   const bindings = join(root, "bindings");
+  const handoff = join(root, "rolling-replacement.json");
+  const pendingHandoff = join(root, "rolling-replacement.tmp");
   for (const directory of [slots, workspaces, bindings]) {
     await ensureDirectory(directory, 0o2700);
     await syncDirectory(directory);
@@ -189,6 +191,31 @@ export async function sessionStorage(root, { uid, gid, directorySync = "fsync" }
       await move(workspace(name), target, workspaces, parent);
     },
     retire,
+    rollingHandoff: {
+      async load() {
+        try { return JSON.parse(await readFile(handoff, "utf8")); }
+        catch (error) {
+          if (error.code === "ENOENT") return undefined;
+          throw error;
+        }
+      },
+      async save(item) {
+        const file = await open(pendingHandoff, "w", 0o600);
+        try {
+          await file.writeFile(JSON.stringify(item));
+          await file.sync();
+        } finally {
+          await file.close();
+        }
+        await rename(pendingHandoff, handoff);
+        await syncDirectory(root);
+      },
+      async clear() {
+        try { await unlink(handoff); }
+        catch (error) { if (error.code !== "ENOENT") throw error; }
+        await syncDirectory(root);
+      },
+    },
     // The pod a workspace's session state is bound to, or undefined.
     boundPod: (name) => activeSlot(name),
     // A missing Pod object is insufficient evidence to fence a bound writer.

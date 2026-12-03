@@ -224,18 +224,31 @@ test("profileChange is graceful by default, immediate on request, and nothing el
   assert.throws(() => createPolicy(with_("sometimes")), /profileChange must be graceful or immediate/);
 });
 
-test("a pod is stale only when what shapes it changed, and older pods compare their whole profile", async () => {
-  const { podProfileRevision, podSettingsRevision, podStale } = await import("./policy.mjs");
+test("a rollout distinguishes profile and controller release changes", async (t) => {
+  const { podProfileRevision, podSettingsRevision, podStalenessReason } = await import("./policy.mjs");
   const base = { ...profile, container: { resources: { limits: { memory: "1Gi" } } } };
   const pod = (annotations) => ({ metadata: { annotations } });
-  const current = pod({ "paseo.dev/profile-revision": podProfileRevision(base), "paseo.dev/settings-revision": podSettingsRevision(base) });
-  assert.equal(podStale(current, base), false);
-  // Cosmetic and pool edits don't make it stale.
-  assert.equal(podStale(current, { ...base, label: "Pod", description: "x", idleMinutes: 5, warmPoolCount: 3, profileChange: "immediate" }), false);
-  // Resources do.
-  assert.equal(podStale(current, { ...base, container: { resources: { limits: { memory: "2Gi" } } } }), true);
-  // A pod from before settings revisions: any profile edit counts, as before.
-  const older = pod({ "paseo.dev/profile-revision": podProfileRevision(base) });
-  assert.equal(podStale(older, base), false);
-  assert.equal(podStale(older, { ...base, label: "Pod" }), true);
+  const legacy = pod({ "paseo.dev/profile-revision": podProfileRevision(base) });
+  const preRollout = pod({ ...legacy.metadata.annotations, "paseo.dev/settings-revision": podSettingsRevision(base) });
+  const resourcesChanged = { ...base, container: { resources: { limits: { memory: "2Gi" } } } };
+  const cosmetic = { ...base, label: "Pod", description: "x", idleMinutes: 5, warmPoolCount: 3, profileChange: "immediate" };
+
+  const original = process.env.PASEO_SANDBOX_POD_REVISION;
+  t.after(() => {
+    if (original === undefined) delete process.env.PASEO_SANDBOX_POD_REVISION;
+    else process.env.PASEO_SANDBOX_POD_REVISION = original;
+  });
+  delete process.env.PASEO_SANDBOX_POD_REVISION;
+  assert.equal(podStalenessReason(preRollout, base), undefined);
+  assert.equal(podStalenessReason(legacy, cosmetic), "ProfileChanged");
+  assert.equal(podStalenessReason(preRollout, cosmetic), undefined);
+  assert.equal(podStalenessReason(preRollout, resourcesChanged), "ProfileChanged");
+
+  process.env.PASEO_SANDBOX_POD_REVISION = "new-release";
+  const current = pod({ ...preRollout.metadata.annotations, "paseo.dev/sandbox-pod-revision": "new-release" });
+  assert.equal(podStalenessReason(current, base), undefined);
+  assert.equal(podStalenessReason(current, resourcesChanged), "ProfileChanged");
+  assert.equal(podStalenessReason(preRollout, base), "SandboxUpdated");
+  assert.equal(podStalenessReason(preRollout, resourcesChanged), "SandboxUpdated");
+  assert.equal(podStalenessReason(pod({ ...current.metadata.annotations, "paseo.dev/sandbox-pod-revision": "old-release" }), base), "SandboxUpdated");
 });

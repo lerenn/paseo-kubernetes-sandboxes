@@ -241,12 +241,15 @@ spec:
             !has(c.command) && !has(c.args) && !has(c.lifecycle) && !has(c.envFrom) &&
             !has(c.livenessProbe) && !has(c.startupProbe) &&
             (!has(c.readinessProbe) || !has(c.readinessProbe.exec)) &&
-            has(c.env) && size(c.env) == {{ ternary 5 4 (eq (toString (default dict (default dict $.Values.controller).sessionStorage).nfsSyncExport) "true") }} &&
+            has(c.env) && size(c.env) == {{ add 4 (ternary 1 0 (eq (toString (default dict (default dict $.Values.controller).sessionStorage).nfsSyncExport) "true")) (ternary 1 0 (default false (default dict (default dict $.Values.controller).rollingUpdate).enabled)) }} &&
             c.env.all(e,
               {{- if eq (toString (default dict (default dict $.Values.controller).sessionStorage).nfsSyncExport) "true" }}
               (e.name == 'SESSION_STORAGE_NFS_SYNC_EXPORT' && e.value == 'true' && !has(e.valueFrom)) ||
               {{- end }}
               (e.name == 'CONTROLLER_CONFIG' && e.value == '/config/config.json' && !has(e.valueFrom)) ||
+              {{- if (default dict (default dict $.Values.controller).rollingUpdate).enabled }}
+              (e.name == 'PASEO_SANDBOX_POD_REVISION' && e.value == {{ include "sandbox.podRevision" $ | toJson }} && !has(e.valueFrom)) ||
+              {{- end }}
               (e.name == 'CONTROLLER_SERVICE' && e.value == variables.controller && !has(e.valueFrom)) ||
               (e.name == 'GATEWAY_CLIENT_CA_FILE' && e.value == '/gateway-trust/ca.crt' && !has(e.valueFrom)) ||
               (e.name == 'SANDBOX_NAMESPACE' && has(e.valueFrom) && has(e.valueFrom.fieldRef) &&

@@ -4,13 +4,14 @@ import { readFileSync } from "node:fs";
 import { createSecureServer } from "node:http2";
 import { kubeOpener, serveExec } from "./exec.mjs";
 import { inCluster, kubeClient, KubernetesError, sandboxOperationError } from "./kubernetes.mjs";
-import { createPolicy, podStale, requireMcpRelay, sandboxName } from "./policy.mjs";
+import { createPolicy, podStalenessReason, requireMcpRelay, sandboxName, sandboxPodRevision } from "./policy.mjs";
 import { readTLS, reloadTLS } from "./tls.mjs";
 import { createMountSelections, MountUpdateError } from "./profile-mounts.mjs";
 import { buildPod, keptEnvironmentFor, label, managedBy, mountedSubmodules, requiredProfileMounts, sameGitAdmin } from "./pod.mjs";
 import { createCrashTracker, describeFailure, podFailure } from "./crash.mjs";
 import { claimOrCold, createReporter, createWarmPool, createWithSlot, strandedClaims } from "./warm-pool.mjs";
 import { slotWorkspace, stuckMessage, stuckTerminatingSeconds } from "./fencing.mjs";
+import { createStaleReplacementQueue, staleHandoffComplete } from "./rolling-replacement.mjs";
 
 const config = JSON.parse(readFileSync(process.env.CONTROLLER_CONFIG, "utf8"));
 requireMcpRelay(config.profiles);
@@ -85,6 +86,8 @@ const report = createReporter({
 });
 // Workspace pods that died (OOMKilled, evicted, a container that exited), and the crash-loop guard.
 const crashes = createCrashTracker();
+const staleReplacements = createStaleReplacementQueue(storage.rollingHandoff);
+const rollAssignments = Boolean(sandboxPodRevision());
 
 // A dead workspace pod: report it once, then delete it so the next launch replaces it, unless it was
 // itself a replacement that died within the crash-loop window. Run inside withSandbox(workspace).
@@ -111,25 +114,69 @@ async function retireDead(pod, workspace) {
 }
 const reportedFailures = new Set();
 
-// A workspace pod built from older profile settings (resources, env, mounts changed by its operator).
-// It is replaced through the normal delete path, like a dead pod, once nothing runs in it; with the
-// profile's profileChange: immediate, at once. Returns undefined while the pod is current.
-// A launch may replace it under running commands when the profile says immediate; a status check never does.
-async function retireStale(pod, workspace, principal, { launch = false } = {}) {
-  if (!pod || pod.metadata.deletionTimestamp) return undefined;
+function staleAssignment(pod, workspace, principal) {
   const profileName = pod.metadata.annotations?.["paseo.dev/profile"];
   const profile = policy.profileFor(principal, profileName);
-  if (!profile || !podStale(pod, profile)) return undefined;
-  const failure = { reason: "ProfileChanged" };
-  const immediate = launch && policy.profileChange(profileName) === "immediate";
-  if (!immediate && activity.get(workspace)?.active > 0) return { failure, replaced: false };
+  const reason = profile && podStalenessReason(pod, profile);
+  return reason && { workspace, principal, podName: pod.metadata.name, podUid: pod.metadata.uid, reason };
+}
+
+function keepsServing(item, pod) {
+  return activity.get(item.workspace)?.active > 0 && (item.reason !== "ProfileChanged" ||
+    policy.profileChange(pod.metadata.annotations?.["paseo.dev/profile"]) === "graceful");
+}
+
+// Runs inside withSandbox(workspace). Never wait on the finalizer with that lock held.
+async function advanceStaleReplacement(item, handoff, launch = false) {
+  const { workspace, podName, podUid, principal, reason } = item;
+  const current = await kube.getPod(podName);
+  const failure = { reason };
+  if (current?.metadata.uid !== podUid || current.metadata.deletionTimestamp) {
+    if (!handoff.started) return { refresh: true };
+    crashes.replacing(workspace, podUid, failure);
+    const retired = await staleHandoffComplete(item, current, storage);
+    return { failure, retiring: true, pending: !retired };
+  }
+  // Recheck the assignment under its workspace lock. A persisted handoff is already committed to
+  // this UID, including if that controller was interrupted after persisting it and before DELETE.
+  if (!owns(current, principal)) return handoff.started ? { pending: true } : { refresh: true };
+  const stale = staleAssignment(current, workspace, principal);
+  if (!handoff.started && stale?.reason !== reason) return { refresh: true };
+  const immediate = launch && reason === "ProfileChanged" &&
+    policy.profileChange(current.metadata.annotations?.["paseo.dev/profile"]) === "immediate";
+  if (!immediate && activity.get(workspace)?.active > 0) {
+    return { failure, retry: true, serving: !handoff.started && keepsServing(item, current) };
+  }
+  await handoff.begin();
   try {
-    if (await kube.deletePod(pod) !== null) report.pod(pod, "profile-changed", undefined, "deleted");
+    if (await kube.deletePod(current) !== null) {
+      report.pod(current, reason === "ProfileChanged" ? "profile-changed" : "controller-updated", undefined, "deleted");
+    }
   } catch (error) {
     if (!(error instanceof KubernetesError) || error.status !== 409) throw error;
   }
-  crashes.replacing(workspace, pod.metadata.uid, failure);
-  return { failure, replaced: true };
+  crashes.replacing(workspace, podUid, failure);
+  return { failure, retiring: true, pending: true };
+}
+
+// Assigned pods from older profile settings or an older release retire when idle. Only an explicit
+// profileChange: immediate may interrupt an active exec, and only on a launch request.
+async function retireStale(pod, workspace, principal, launch = false) {
+  if (!pod || pod.metadata.deletionTimestamp) return undefined;
+  const item = staleAssignment(pod, workspace, principal);
+  if (!item) return undefined;
+  staleReplacements.enqueue(item);
+  if (keepsServing(item, pod)) return { serving: true };
+  const result = await staleReplacements.run(workspace, (queued, handoff) => advanceStaleReplacement(queued, handoff, launch));
+  return result.result ?? { pending: true };
+}
+
+async function drainStaleReplacements() {
+  for (;;) {
+    const result = await staleReplacements.runNext((item, handoff) => withSandbox(item.workspace,
+      () => advanceStaleReplacement(item, handoff)), ({ workspace }) => !(activity.get(workspace)?.active > 0));
+    if (result.state !== "processed" || result.result?.pending || result.result?.retry) return;
+  }
 }
 const warmPool = createWarmPool({ kube, owner, selector, owns, storage, effectiveMounts: mounts.effective, report });
 const hasWarmPools = Object.values(config.profiles).some((profile) => profile.warmPoolCount > 0);
@@ -141,6 +188,7 @@ const touch = (name, delta = 0) => {
   entry.active = Math.max(0, entry.active + delta);
   entry.last = Date.now();
   activity.set(name, entry);
+  return entry;
 };
 async function sweep() {
   const names = new Set();
@@ -169,18 +217,29 @@ async function sweep() {
       if (!fresh || fresh.metadata.uid !== pod.metadata.uid || fresh.metadata.deletionTimestamp) return;
       // A replaced pod is gone; a kept crash-looping pod still idles out.
       const dead = await retireDead(fresh, name);
-      if (dead?.replaced) return;
+      if (dead?.replaced) {
+        staleReplacements.remove(name);
+        return;
+      }
+      const item = rollAssignments && !dead && staleAssignment(fresh, name, fresh.metadata.labels?.[label.principal]);
+      if (item) staleReplacements.enqueue(item);
+      else staleReplacements.remove(name);
       if (!activity.has(name)) touch(name);
       const idle = policy.idleMs(pod.metadata.annotations?.["paseo.dev/profile"]);
       const entry = activity.get(name);
       if (idle && !pod.metadata.deletionTimestamp && !entry.active && Date.now() - entry.last >= idle) {
-        if (await kube.deletePod(pod) !== null) report.pod(pod, "idle-timeout", `${Math.round(idle / 60_000)} min`, "deleted");
-        activity.delete(name);
-        // A kept crash-looping pod that idled out is gone like a stop: the next launch starts fresh.
-        if (dead) crashes.clear(name);
+        // Stale pods use the serialized replacement path below, which performs the session-writer
+        // hand-off one workspace at a time. Do not let the idle timeout bypass that queue.
+        if (!item) {
+          if (await kube.deletePod(pod) !== null) report.pod(pod, "idle-timeout", `${Math.round(idle / 60_000)} min`, "deleted");
+          activity.delete(name);
+          // A kept crash-looping pod that idled out is gone like a stop: the next launch starts fresh.
+          if (dead) crashes.clear(name);
+        }
       }
     });
   }
+  await drainStaleReplacements();
   for (const name of activity.keys()) if (!names.has(name) && !activity.get(name).active) activity.delete(name);
   crashes.prune();
   const uids = new Set(pods.map(({ metadata }) => metadata.uid));
@@ -377,17 +436,25 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
         if (expectedPrivilege !== undefined && expectedPrivilege !== String(Boolean(profile.docker?.enabled))) {
           return send(response, 409, { error: "Sandbox profile privilege changed. Reopen the session in Paseo." });
         }
-        if (podStale(pod, profile)) {
-          // Graceful: commands keep starting in the old pod while one still runs in it; it is replaced
-          // at the first launch after they all end.
-          const graceful = policy.profileChange(sandbox.profile) === "graceful" && activity.get(name)?.active > 0;
-          if (!graceful) return send(response, 409, { error: "Profile settings changed. Launch again to restart the sandbox with them." });
+        const staleReason = podStalenessReason(pod, profile);
+        if (staleReason) {
+          // A stale release keeps serving until idle. An explicitly immediate profile change refuses
+          // new commands while a replacement is requested, but cannot be triggered by GET/status.
+          const item = { workspace: name, reason: staleReason };
+          if (!keepsServing(item, pod) || await staleReplacements.handoffFor(name)) {
+            return send(response, 409, { error: "Sandbox settings or release changed. Launch again to refresh the sandbox." });
+          }
         }
         if (response.destroyed) return;
         const mappings = sessionMappings(profile.sessionPersistence);
         await storage.activate(pod.metadata.name, name, mappings);
         touch(name, 1);
-        response.once("close", () => touch(name, -1));
+        response.once("close", () => {
+          const entry = touch(name, -1);
+          if (entry.active === 0 && staleReplacements.has(name)) {
+            void drainStaleReplacements().catch((error) => console.error("Sandbox replacement failed.", error.message));
+          }
+        });
         return serveExec(request, response, {
           root: pod.metadata.annotations["paseo.dev/worktree"], namespace, pod: pod.metadata.name, open: openExec,
           // The sandbox's own values win over what the client forwards.
@@ -403,7 +470,7 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
         if (pod && owns(pod, principal)) {
           // A crash-looping pod kept for inspection stays, whatever its profile.
           const dead = await retireDead(pod, name);
-          if (dead?.replaced || (!dead && (await retireStale(pod, name, principal))?.replaced)) pod = await kube.getPod(pod.metadata.name);
+          if (dead?.replaced || (!dead && (await retireStale(pod, name, principal))?.retiring)) pod = await kube.getPod(pod.metadata.name);
         }
         const lastFailure = crashes.last(name);
         return send(response, 200, { sandbox: status(pod), ...(lastFailure && { lastFailure }) });
@@ -434,7 +501,8 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
       // Whether a pod serves this launch: same profile, paths and Git layout. A running sandbox keeps
       // the SSH files and submodule mounts it started with until it is relaunched; its settings revisions
       // are judged by retireStale; a claimed warm pod mounted its admin directory while it was parked.
-      const revisionKeys = new Set(["paseo.dev/profile-revision", "paseo.dev/settings-revision", "paseo.dev/ssh-files", "paseo.dev/git-submodules"]);
+      const revisionKeys = new Set(["paseo.dev/profile-revision", "paseo.dev/settings-revision", "paseo.dev/sandbox-pod-revision",
+        "paseo.dev/ssh-files", "paseo.dev/git-submodules"]);
       const matchesDesired = (candidate) => owns(candidate, principal) &&
         Object.entries(desired.metadata.annotations).every(([key, value]) => revisionKeys.has(key) ||
           (key === "paseo.dev/git-admin" ? sameGitAdmin(candidate.metadata.annotations?.[key], value) : candidate.metadata.annotations?.[key] === value));
@@ -442,12 +510,23 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
       if (pod && owns(pod, principal) && pod.metadata.deletionTimestamp) return send(response, 200, { sandbox: status(pod) });
       // Built from older profile settings: replaced like a dead pod once nothing runs in it. Only for this
       // same workspace: another profile or other paths still need a stop first.
-      const stale = pod && matchesDesired(pod) ? await retireStale(pod, name, principal, { launch: true }) : undefined;
-      if (stale?.replaced) {
+      const stale = pod && matchesDesired(pod) ? await retireStale(pod, name, principal, true) : undefined;
+      if (stale?.retiring) {
         crashes.told(name);
         return send(response, 200, { sandbox: { ...status(pod), deleting: true }, start: { replaced: stale.failure } });
       }
-      if (!pod) await storage.requireUnbound(name);
+      // Older clients already poll a successful launch while its sandbox is not ready. Preserve that
+      // protocol so a busy replacement never activates or returns the stale pod as Ready.
+      if (stale && !stale.serving) {
+        return send(response, 200, { sandbox: { ...status(pod), ready: false }, pending: "replacement" });
+      }
+      if (!pod) {
+        if (await staleReplacements.handoffFor(name)) {
+          const { result } = await staleReplacements.run(name, advanceStaleReplacement);
+          if (!result?.retiring || result.pending) return send(response, 200, { sandbox: null, pending: "replacement" });
+        }
+        await storage.requireUnbound(name);
+      }
       if (!pod && desiredProfile.warmPoolCount > 0) {
         pod = await claimOrCold(warmPool, principal, body.profile, name, { root: body.root, gitDir: body.gitDir, git: body.git, ssh: body.ssh },
           undefined, body.credentialRevision, (summary) => { start = { cold: summary }; });
@@ -534,6 +613,9 @@ async function scheduleSessionRetirement() {
         console.error("Could not retire sandbox session storage:", candidate.metadata.name, error.message);
       }
     }
+    // Advance the queue after normal finalization. A lingering Pod UID or old binding continues
+    // to fence all other queued handoffs even when the DELETE request already succeeded.
+    await drainStaleReplacements();
     // Only unbound slots can be reclaimed from API absence alone.
     for (const podName of await storage.unboundOrphans(live)) {
       try {

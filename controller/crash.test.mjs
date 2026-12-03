@@ -113,3 +113,14 @@ test("a pod replaced because its profile changed is reported like a crash but ne
   clock += 60_000;
   assert.equal(crashes.died("ws", "p2", { reason: "OOMKilled", container: "main" }), "replace");
 });
+
+
+test("checking a rolling finalizer cannot make the same replacement notification repeat", () => {
+  const crashes = createCrashTracker();
+  const failure = { reason: "SandboxUpdated" };
+  crashes.replacing("ws", "old-uid", failure);
+  crashes.told("ws");
+  crashes.replacing("ws", "old-uid", failure);
+  assert.equal(crashes.replaced("ws"), undefined);
+  assert.equal(crashes.last("ws").podUid, "old-uid");
+});
