@@ -55,7 +55,14 @@ type warmInventory struct {
 	invalid                     string
 }
 
+type warmClient interface {
+	ListSandboxPods(context.Context, string) ([]leadership.SandboxPod, error)
+	ClaimSandbox(context.Context, *leadership.SandboxPod, map[string]string, map[string]string) (*leadership.SandboxPod, error)
+	DeleteSandbox(context.Context, *leadership.SandboxPod, bool) error
+}
+
 type warmPool struct {
+	client     warmClient
 	controller *Controller
 	started    time.Time
 	mu         sync.Mutex
@@ -74,7 +81,7 @@ func (w *warmPool) set(item *warmInventory) {
 	w.inventory[profileKey(item.principal, item.name)] = item
 }
 func (w *warmPool) list(ctx context.Context, principal, filter string) ([]leadership.SandboxPod, error) {
-	return w.controller.client.ListSandboxPods(ctx, managedLabel+"="+managedBy+","+instanceLabel+"="+w.controller.writers.serviceName+
+	return w.client.ListSandboxPods(ctx, managedLabel+"="+managedBy+","+instanceLabel+"="+w.controller.writers.serviceName+
 		","+principalLabel+"="+principal+","+filter)
 }
 func (w *warmPool) assigned(ctx context.Context, principal, workspace string) (*leadership.SandboxPod, error) {
@@ -269,7 +276,7 @@ func (w *warmPool) reconcile(ctx context.Context, current *warmInventory) (map[s
 			delete(pending, id)
 			continue
 		}
-		if err := c.client.DeleteSandbox(ctx, &pod, true); err != nil {
+		if err := w.client.DeleteSandbox(ctx, &pod, true); err != nil {
 			if errors.Is(err, leadership.ErrConflict) {
 				continue
 			}
@@ -369,8 +376,11 @@ func (w *warmPool) claim(ctx context.Context, call Request, profile controllerPr
 	}
 	defer release()
 	existing, err := w.assigned(ctx, call.Principal, workspace)
-	if existing != nil || err != nil {
-		return existing, "", err
+	if err != nil {
+		return w.recoverClaim(ctx, call.Principal, workspace, err)
+	}
+	if existing != nil {
+		return existing, "", nil
 	}
 	current := w.item(call.Principal, call.Profile)
 	switch {
@@ -384,7 +394,7 @@ func (w *warmPool) claim(ctx context.Context, call Request, profile controllerPr
 	rev, components, _ := w.revision(current, credential)
 	pods, err := w.list(ctx, call.Principal, poolLabel+"="+call.Profile+",!"+assignmentLabel)
 	if err != nil {
-		return nil, "", err
+		return w.recoverClaim(ctx, call.Principal, workspace, err)
 	}
 	summary := "no warm pod was available for this profile"
 	own := ""
@@ -410,7 +420,7 @@ func (w *warmPool) claim(ctx context.Context, call Request, profile controllerPr
 			w.controller.reportPod(&pod, problem.Reason, problem.Detail, "skipped")
 			continue
 		}
-		claimed, err := w.controller.client.ClaimSandbox(ctx, &pod, map[string]string{assignmentLabel: workspace}, nil)
+		claimed, err := w.client.ClaimSandbox(ctx, &pod, map[string]string{assignmentLabel: workspace}, nil)
 		if err == nil && claimed != nil {
 			return claimed, "", nil
 		}
@@ -418,11 +428,7 @@ func (w *warmPool) claim(ctx context.Context, call Request, profile controllerPr
 			own = "another launch claimed the warm pod"
 			continue
 		}
-		got, lookupErr := w.assigned(ctx, call.Principal, workspace)
-		if lookupErr != nil || got != nil {
-			return got, "", lookupErr
-		}
-		return nil, "the warm claim failed (" + limitMessage(err.Error()) + ")", nil
+		return w.recoverClaim(ctx, call.Principal, workspace, err)
 	}
 	if own != "" {
 		summary = own
@@ -430,11 +436,21 @@ func (w *warmPool) claim(ctx context.Context, call Request, profile controllerPr
 	return nil, summary, nil
 }
 
+// A failed warm lookup or PATCH can leave an assignment that already landed.
+// Only a successful empty recheck permits creating a cold Pod.
+func (w *warmPool) recoverClaim(ctx context.Context, principal, workspace string, claimErr error) (*leadership.SandboxPod, string, error) {
+	pod, err := w.assigned(ctx, principal, workspace)
+	if err != nil || pod != nil {
+		return pod, "", err
+	}
+	return nil, "the warm claim failed (" + limitMessage(claimErr.Error()) + ")", nil
+}
+
 func (w *warmPool) tick(ctx context.Context) error {
 	c := w.controller
 	if time.Since(w.started) > inventoryTTL {
 		selector := managedLabel + "=" + managedBy + "," + instanceLabel + "=" + c.writers.serviceName + "," + poolLabel + ",!" + assignmentLabel
-		pods, err := c.client.ListSandboxPods(ctx, selector)
+		pods, err := w.client.ListSandboxPods(ctx, selector)
 		if err != nil {
 			return err
 		}
@@ -448,7 +464,7 @@ func (w *warmPool) tick(ctx context.Context) error {
 				return err
 			}
 			if w.item(principal, name) == nil {
-				err = c.client.DeleteSandbox(ctx, &pod, true)
+				err = w.client.DeleteSandbox(ctx, &pod, true)
 				if err == nil {
 					c.reportPod(&pod, "no-inventory-after-restart", "", "discarded")
 				}
