@@ -15,6 +15,7 @@ import { sandboxName } from "../../controller/policy.mjs";
 const [kubeconfig, node, image] = process.argv.slice(2);
 assert.ok(kubeconfig && node && image, "Expected the kind kubeconfig, node container, and controller image.");
 const namespace = process.env.E2E_NAMESPACE ?? "rolling-handoff";
+const fixtureImage = process.env.E2E_FIXTURE_IMAGE ?? "node:22-bookworm-slim";
 assert.match(namespace, /^[a-z0-9-]+$/);
 const backend = "standard-sandbox-controller";
 const gateway = "edge-sandbox-gateway";
@@ -90,7 +91,7 @@ function provision() {
   // The relay needs a real TCP/TLS listener for its startup checks. These execs do not call it.
   const relay = `const fs=require('node:fs');require('node:https').createServer({key:fs.readFileSync('/tls/tls.key'),cert:fs.readFileSync('/tls/tls.crt')},(req,res)=>{res.statusCode=401;res.end();}).listen(8443);`;
   kubectlApply({ apiVersion: "v1", kind: "Pod", metadata: { namespace, name: "relay", labels: { app: "relay" } }, spec: {
-    containers: [{ name: "relay", image: process.env.E2E_FIXTURE_IMAGE ?? "node:22-bookworm-slim", imagePullPolicy: "IfNotPresent", command: ["node", "-e", relay],
+    containers: [{ name: "relay", image: fixtureImage, imagePullPolicy: "IfNotPresent", command: ["node", "-e", relay],
       volumeMounts: [{ name: "tls", mountPath: "/tls", readOnly: true }] }],
     volumes: [{ name: "tls", secret: { secretName: "relay-serving" } }],
   } });
@@ -275,7 +276,7 @@ async function verifyManagedGatewayState() {
   const legacyPod = "legacy-gateway-fixture";
   kubectlApply({ apiVersion: "v1", kind: "Pod", metadata: { name: legacyPod, namespace,
     labels: { "app.kubernetes.io/name": deployment } }, spec: {
-    containers: [{ name: "legacy", image, command: ["sleep", "120"] }],
+    containers: [{ name: "legacy", image: fixtureImage, command: ["sleep", "120"] }],
   } });
   rejectUpgrade(release, values, /Lease-unaware Pod legacy-gateway-fixture still exists/);
   k("delete", "pod", legacyPod, "--grace-period=1");
