@@ -300,6 +300,42 @@ async function fenceDeployments() {
   k("delete", `deployment/${gateway}`, `deployment/${backend}`, "--cascade=foreground");
 }
 
+async function stageSessionGuard(values, selectedChart) {
+  const render = (template) => run("helm", ["--kubeconfig", kubeconfig, "template", "standard",
+    selectedChart, "-n", namespace, "-f", "-", "--show-only", template], JSON.stringify(values));
+  const guard = render("templates/session-admission.yaml");
+  const deployed = run("kubectl", ["--kubeconfig", kubeconfig, "-n", namespace, "apply", "-f", "-", "-o", "name"], guard);
+  const policy = deployed.split("\n").find((name) => name.startsWith("validatingadmissionpolicy."));
+  assert.ok(policy);
+  await until("the target session guard has no CEL warnings", () => {
+    const current = get(policy);
+    return current.status?.observedGeneration === current.metadata.generation &&
+      current.status?.typeChecking && (current.status.typeChecking.expressionWarnings ?? []).length === 0;
+  });
+  const rawJob = render("templates/session-bootstrap.yaml");
+  const job = JSON.parse(run("kubectl", ["--kubeconfig", kubeconfig, "-n", namespace, "create", "-f", "-",
+    "--dry-run=client", "-o", "json"], rawJob));
+  const probe = {
+    apiVersion: "v1", kind: "Pod", metadata: {
+      name: "paseo-bootstrap-policy-proof", namespace,
+      ownerReferences: [{apiVersion:"batch/v1", kind:"Job", name:job.metadata.name,
+        uid:"3bb88083-a82b-4adc-8f02-d2063b0a735f", controller:true}],
+    }, spec: job.spec.template.spec,
+  };
+  const submit = (pod) => spawnSync("kubectl", ["--kubeconfig", kubeconfig, "-n", namespace,
+    "create", "--dry-run=server", "--as", "system:serviceaccount:kube-system:job-controller",
+    "-f", "-", "-o", "name"], {input: JSON.stringify(pod), encoding: "utf8", timeout: 10_000});
+  const wrongCommand = structuredClone(probe);
+  wrongCommand.spec.containers[0].command = ["/wrong-bootstrap-command"];
+  await until("the exact bootstrap shape is admitted while a different command is denied", () => {
+    const positive = submit(probe);
+    const negative = submit(wrongCommand);
+    if (positive.error || negative.error) throw positive.error ?? negative.error;
+    if (positive.status !== 0) throw new Error(positive.stderr);
+    return negative.status !== 0 && negative.stderr.includes("ValidatingAdmissionPolicy");
+  });
+}
+
 async function stopWorkspace(server, workspace) {
   const stopped = await call(server, "DELETE", path(workspace));
   assert.equal(stopped.status, 202, JSON.stringify(stopped.body));
@@ -430,6 +466,7 @@ async function verifyMaintenanceRollback(routeFiles, currentEdge) {
   if (forwardFromLegacy) copyRouteState("routes", "legacy-routes", { copyBack: true });
   const { backendValues, gatewayValues } = legacyValues();
 
+  if (forwardFromLegacy) await stageSessionGuard(backendValues, rollbackChart);
   helm("upgrade", "standard", backendValues, rollbackChart);
   await until("the v0.8.19 controller", () => podsFor(backend).find(ready));
   helm("upgrade", "edge", gatewayValues, rollbackChart);
@@ -463,6 +500,7 @@ try {
   provision();
   const legacyIdentities = forwardFromLegacy ? await startLegacyForwardFixture() : null;
   const bootstrap = forwardFromLegacy ? "upgrade" : "install";
+  if (forwardFromLegacy) await stageSessionGuard(initial, chart);
   helm(bootstrap, "standard", initial);
   helm(bootstrap, "edge", edge, nodeGatewayChart ?? chart);
   const previousBackend = await until("the bootstrap backend leader", () => active(backend));
