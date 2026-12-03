@@ -106,6 +106,9 @@ test("a still-present holder remains fenced against takeover after expiry, even 
   assert.equal(other.state().accepting, false);
   assert.equal(await stuck.enterMutation(), undefined);
   assert.equal(f.leases.get("controller").spec.holderIdentity, "stuck");
+  f.pods.get("stuck").status.phase = "Failed";
+  await delay(20);
+  assert.equal(other.state().accepting, false, "a Pod phase does not prove a disconnected process stopped");
   f.pods.delete("stuck");
   await until(() => other.state().accepting);
   await Promise.all([stuck.stop(), other.stop()]);

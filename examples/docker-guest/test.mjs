@@ -728,4 +728,22 @@ if (generated) {
   wrongSync.spec.containers[0].env.at(-1).value = "false";
   dryRun(wrongSync, { user: replicasetController, denied: policyDenial });
 }
+if (generated) {
+  const args = ["--set", "controller.rollingUpdate.enabled=true", "--set", "controller.rollingUpdate.bootstrap=true"];
+  const policies = helm({ ...optedIn, admission: { enabled: true } },
+    "--show-only", "templates/docker-admission.yaml", "--show-only", "templates/session-admission.yaml", ...args);
+  assert.equal(policies.status, 0, policies.stderr);
+  kubectl(["apply", "-f", "-"], { input: policies.stdout });
+  const rolling = structuredClone(storedController);
+  rolling.spec.containers[0].env.push(
+    { name: "CONTROLLER_LEADERSHIP_ENABLED", value: "true" },
+    { name: "CONTROLLER_DRAIN_GRACE_MS", value: "3540000" },
+    { name: "POD_NAME", valueFrom: { fieldRef: { fieldPath: "metadata.name" } } },
+    { name: "POD_UID", valueFrom: { fieldRef: { fieldPath: "metadata.uid" } } },
+  );
+  await eventually(() => dryRun(rolling, { user: replicasetController }));
+  const wrongIdentity = structuredClone(rolling);
+  wrongIdentity.spec.containers[0].env.at(-1).valueFrom.fieldRef.fieldPath = "metadata.namespace";
+  dryRun(wrongIdentity, { user: replicasetController, denied: policyDenial });
+}
 console.log("Docker guest allowed and denied admission cases passed with server-side dry-run.");

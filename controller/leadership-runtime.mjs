@@ -61,7 +61,7 @@ export function createLeadershipRuntime({
   async function holderGone(uid, name) {
     if (!name) return false;
     const pod = await kube.getPod(name);
-    return pod?.metadata.uid !== uid || ["Failed", "Succeeded"].includes(pod.status?.phase);
+    return pod?.metadata.uid !== uid;
   }
 
   function state() {
