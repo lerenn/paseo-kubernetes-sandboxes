@@ -1,0 +1,124 @@
+package gateway
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+const (
+	sandboxAPIHeader          = "X-Paseo-Sandbox-Api"
+	sandboxAPISupportedHeader = "X-Paseo-Sandbox-Api-Supported"
+	backendPrincipalHeader    = "X-Paseo-Backend-Principal"
+	initialSandboxAPI         = "2"
+)
+
+// Upstream owns the outbound mTLS configuration. Each call loads current
+// credentials before dialing, so secret rotations apply to the next stream.
+type Upstream struct {
+	CredentialsDirectory string
+}
+
+func (u Upstream) RoundTrip(ctx context.Context, route Route, method, path string, body io.Reader, contentType string) (*http.Response, error) {
+	if !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") {
+		return nil, fmt.Errorf("invalid controller request path")
+	}
+	cert, err := tls.LoadX509KeyPair(filepath.Join(u.CredentialsDirectory, "tls.crt"), filepath.Join(u.CredentialsDirectory, "tls.key"))
+	if err != nil {
+		return nil, err
+	}
+	ca, err := os.ReadFile(route.CAFile)
+	if err != nil {
+		return nil, err
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(ca) {
+		return nil, fmt.Errorf("invalid controller trust root")
+	}
+	transport := newUpstreamTransport(&tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{cert},
+		RootCAs:      roots,
+	})
+	req, err := http.NewRequestWithContext(ctx, method, route.Origin+path, body)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set(backendPrincipalHeader, route.Principal)
+	req.Header.Set(sandboxAPIHeader, initialSandboxAPI)
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	if contentType == "application/octet-stream" {
+		req.Header.Set("X-Paseo-Sandbox-Profile", route.Profile)
+		if route.Privileged {
+			req.Header.Set("X-Paseo-Sandbox-Privileged", "true")
+		} else {
+			req.Header.Set("X-Paseo-Sandbox-Privileged", "false")
+		}
+	}
+	return doUpstream(transport, req)
+}
+
+func newUpstreamTransport(config *tls.Config) *http.Transport {
+	protocols := new(http.Protocols)
+	protocols.SetHTTP2(true)
+	return &http.Transport{
+		Protocols:             protocols,
+		TLSClientConfig:       config,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		DisableCompression:    true,
+	}
+}
+
+func doUpstream(transport *http.Transport, req *http.Request) (*http.Response, error) {
+	resp, err := transport.RoundTrip(req)
+	if err != nil {
+		transport.CloseIdleConnections()
+		return nil, err
+	}
+	if resp.ProtoMajor != 2 {
+		resp.Body.Close()
+		transport.CloseIdleConnections()
+		return nil, fmt.Errorf("controller requires HTTP/2")
+	}
+	resp.Body = &upstreamBody{ReadCloser: resp.Body, idleCleanup: transport.CloseIdleConnections}
+	return resp, nil
+}
+
+type upstreamBody struct {
+	io.ReadCloser
+	idleCleanup func()
+}
+
+func (b *upstreamBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.idleCleanup()
+	return err
+}
+
+func controllerSupportsAPI(response *http.Response) bool {
+	echoed := response.Header.Values(sandboxAPIHeader)
+	if response.StatusCode != http.StatusConflict && len(echoed) > 0 &&
+		(len(echoed) != 1 || echoed[0] != initialSandboxAPI) {
+		return false
+	}
+	supported := response.Header.Values(sandboxAPISupportedHeader)
+	if len(supported) == 0 {
+		return true // Legacy peer, which uses level 2.
+	}
+	for _, part := range strings.Split(strings.Join(supported, ","), ",") {
+		if strings.TrimSpace(part) == initialSandboxAPI {
+			return true
+		}
+	}
+	return false
+}
