@@ -10,6 +10,7 @@ Jobs and debug containers that could otherwise mount the claim are denied.
 {{- $sessions := $first.sessionPersistence }}
 {{- $security := mergeOverwrite (deepCopy (default dict (default dict $first.podSpec).securityContext)) (default dict (default dict $first.container).securityContext) }}
 {{- $controller := include "sandbox.controllerName" . }}
+{{- $controllerRolling := (default false (default dict (default dict .Values.controller).rollingUpdate).enabled) }}
 {{- $tls := include "sandbox.backendTLSNames" . | fromJson }}
 {{- $mountsName := printf "%s-mounts" ($controller | trunc 56 | trimSuffix "-") }}
 {{- $bootstrap := include "sandbox.sessionBootstrap" . | fromJson }}
@@ -226,6 +227,12 @@ spec:
             (e.name == 'GATEWAY_CLIENT_CA_FILE' && e.value == '/gateway-trust/ca.crt' && !has(e.valueFrom)) ||
             (e.name == 'MOUNT_SELECTIONS_CONFIG_MAP' && e.value == {{ $mountsName | toJson }} && !has(e.valueFrom)) ||
             (e.name == 'SESSION_STORAGE_NFS_SYNC_EXPORT' && e.value == 'true' && !has(e.valueFrom)) ||
+            {{- if $controllerRolling }}
+            (e.name == 'CONTROLLER_LEADERSHIP_ENABLED' && e.value == 'true' && !has(e.valueFrom)) ||
+            (e.name == 'CONTROLLER_DRAIN_GRACE_MS' && e.value == {{ include "sandbox.rolloutDrainGrace" (dict "values" (default dict .Values.controller) "default" 3540000) | quote }} && !has(e.valueFrom)) ||
+            (e.name == 'POD_NAME' && has(e.valueFrom) && has(e.valueFrom.fieldRef) && e.valueFrom.fieldRef.fieldPath == 'metadata.name') ||
+            (e.name == 'POD_UID' && has(e.valueFrom) && has(e.valueFrom.fieldRef) && e.valueFrom.fieldRef.fieldPath == 'metadata.uid') ||
+            {{- end }}
             (e.name == 'SANDBOX_NAMESPACE' && has(e.valueFrom) && has(e.valueFrom.fieldRef) &&
               e.valueFrom.fieldRef.fieldPath == 'metadata.namespace')) &&
           has(c.volumeMounts) && c.volumeMounts.filter(m, m.name == 'session-storage').size() == 1 &&

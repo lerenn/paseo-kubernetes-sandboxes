@@ -59,6 +59,12 @@ spec:
 {{- $mountSelections := false }}
 {{- $mountsName := printf "%s-mounts" ($name | trunc 56 | trimSuffix "-") }}
 {{- $sessions := (first (values $workspaceProfiles)).sessionPersistence }}
+{{- $rollout := default dict $controller.rollingUpdate }}
+{{- $leadership := default false $rollout.enabled }}
+{{- $rolling := and $leadership (not $rollout.bootstrap) }}
+{{- $sessionStorageValues := default dict $controller.sessionStorage }}
+{{- $sessionAccessMode := include "sandbox.rolloutAccessMode" (dict "root" . "claim" $sessions.claimName "mode" $sessionStorageValues.accessMode "rolling" $rolling "setting" "controller.sessionStorage.accessMode") }}
+{{- $drainGrace := include "sandbox.rolloutDrainGrace" (dict "values" $controller "default" 3540000) }}
 {{- range $profile := $workspaceProfiles }}
 {{- if $profile.optionalMounts }}
 {{- $mountSelections = true }}
@@ -106,6 +112,14 @@ rules:
     resourceNames: [{{ $mountsName | quote }}]
     verbs: ["get", "patch"]
   {{- end }}
+  {{- if $leadership }}
+  - apiGroups: ["apps"]
+    resources: ["replicasets"]
+    verbs: ["get"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "create", "update", "list", "delete"]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -143,7 +157,14 @@ metadata:
 spec:
   replicas: 1
   strategy:
+    {{- if $rolling }}
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+    {{- else }}
     type: Recreate
+    {{- end }}
   selector:
     matchLabels:
       app.kubernetes.io/name: {{ $name }}
@@ -155,6 +176,18 @@ spec:
         checksum/config: {{ $config | sha256sum | quote }}
     spec:
       serviceAccountName: {{ $name }}
+      {{- if $leadership }}
+      terminationGracePeriodSeconds: 3600
+      {{- end }}
+      {{- if and $rolling (eq $sessionAccessMode "ReadWriteOnce") }}
+      affinity:
+        podAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: {{ $name }}
+              topologyKey: kubernetes.io/hostname
+      {{- end }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -181,12 +214,33 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            {{- if $leadership }}
+            - name: CONTROLLER_LEADERSHIP_ENABLED
+              value: "true"
+            - name: CONTROLLER_DRAIN_GRACE_MS
+              value: {{ $drainGrace | quote }}
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+            {{- end }}
           ports:
             - name: https
               containerPort: 8443
           readinessProbe:
+            {{- if $leadership }}
+            httpGet:
+              port: 8080
+              path: /readyz
+            periodSeconds: 2
+            {{- else }}
             tcpSocket:
               port: https
+            {{- end }}
           securityContext:
             runAsNonRoot: true
             runAsUser: 10001

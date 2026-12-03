@@ -17,6 +17,7 @@
 //
 // Releases before v0.8.3 send no header and are read as level 2, the level of v0.8.0 to v0.8.2.
 // v0.7.x controllers also send none but speak level 1; they cannot be detected and are unsupported.
+export const rolloutRetryHeader = "x-paseo-rollout-retry";
 export const sandboxApiHeader = "x-paseo-sandbox-api";
 export const sandboxApiSupportedHeader = "x-paseo-sandbox-api-supported";
 export const supportedSandboxApis = Object.freeze([2]);

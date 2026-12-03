@@ -41,7 +41,7 @@ test("expired leadership is taken with a higher epoch and fences the former hold
   f.advance(3_001);
   assert.deepEqual(await b.contend(), { held: true, epoch: 2 });
   assert.equal(await a.assertCurrent(), false);
-  assert.deepEqual(a.state(), { held: false, epoch: 1 });
+  assert.deepEqual(await a.contend({ acquire: false }), { held: false, epoch: 1 });
 });
 
 test("optimistic update conflict leaves the contender unheld", async () => {

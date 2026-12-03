@@ -1,7 +1,9 @@
-import { IncompatibleSandboxApi, negotiateSandboxApi, refusal, sandboxApiHeader, sandboxApiSupported, sandboxApiSupportedHeader } from "./sandbox-api.mjs";
+import { IncompatibleSandboxApi, negotiateSandboxApi, refusal, rolloutRetryHeader, sandboxApiHeader, sandboxApiSupported, sandboxApiSupportedHeader } from "./sandbox-api.mjs";
 import { directorySyncMode, storageMount, sessionControllerUID, sessionFinalizer, sessionMappings, sessionStorageRoot, sessionStorage, sessionWriterStopped } from "./session-storage.mjs";
 import { readFileSync } from "node:fs";
 import { createSecureServer } from "node:http2";
+import { createServer } from "node:http";
+import { trackConnections, drainServer, drainGrace } from "./http-drain.mjs";
 import { kubeOpener, serveExec } from "./exec.mjs";
 import { inCluster, kubeClient, KubernetesError, sandboxOperationError } from "./kubernetes.mjs";
 import { createPolicy, podStale, requireMcpRelay, sandboxName } from "./policy.mjs";
@@ -11,6 +13,7 @@ import { buildPod, keptEnvironmentFor, label, managedBy, mountedSubmodules, requ
 import { createCrashTracker, describeFailure, podFailure } from "./crash.mjs";
 import { claimOrCold, createReporter, createWarmPool, createWithSlot, strandedClaims } from "./warm-pool.mjs";
 import { slotWorkspace, stuckMessage, stuckTerminatingSeconds } from "./fencing.mjs";
+import { createLeadershipRuntime } from "./leadership-runtime.mjs";
 
 const config = JSON.parse(readFileSync(process.env.CONTROLLER_CONFIG, "utf8"));
 requireMcpRelay(config.profiles);
@@ -75,7 +78,8 @@ const directorySync = directorySyncMode(storageMountInfo, {
   nfsSyncExport: process.env.SESSION_STORAGE_NFS_SYNC_EXPORT === "true",
 });
 console.log("Session storage", storageMountInfo.fsType, "uses directory sync mode", directorySync + ".");
-const storage = await sessionStorage(sessionStorageRoot, { uid: sessionControllerUID, gid, directorySync });
+const leadershipEnabled = process.env.CONTROLLER_LEADERSHIP_ENABLED === "true";
+const storage = await sessionStorage(sessionStorageRoot, { uid: sessionControllerUID, gid, directorySync, initialize: !leadershipEnabled });
 // Why pods are discarded, skipped or deleted: a JSON log line each, and a Normal Event on the pod, or on
 // this controller's Deployment for a cold start (kubectl get events).
 const report = createReporter({
@@ -142,6 +146,31 @@ const touch = (name, delta = 0) => {
   entry.last = Date.now();
   activity.set(name, entry);
 };
+const leadership = leadershipEnabled ? createLeadershipRuntime({
+  kube,
+  leaseName: serviceName,
+  identity: process.env.POD_UID,
+  podName: process.env.POD_NAME,
+  enableDrainRecords: true,
+  async prepareToLead() {
+    await storage.initialize();
+    await mounts.reload();
+  },
+}) : undefined;
+let shutdownStarted = false;
+const ready = () => !shutdownStarted && (!leadership || leadership.state().accepting);
+
+async function withLeaderOperation(fn) {
+  const release = leadership ? await leadership.enterMutation() : () => {};
+  if (!release) return false;
+  try {
+    await fn();
+    return true;
+  } finally {
+    release();
+  }
+}
+
 async function sweep() {
   const names = new Set();
   const pods = [];
@@ -153,6 +182,7 @@ async function sweep() {
     if (pod.metadata.labels?.[label.pool] && !pod.metadata.labels?.[label.assignment]) continue;
     if (stranded.has(pod)) {
       const assignment = pod.metadata.labels[label.assignment];
+      if (leadership?.workspaceDraining(assignment)) continue;
       await withSandbox(assignment, async () => {
         if (!owns(pod, pod.metadata.labels?.[label.principal])) return;
         // A pod already gone (404) was deleted by someone else: not reported.
@@ -162,6 +192,7 @@ async function sweep() {
     }
     const name = pod.metadata.labels?.[label.assignment] ?? pod.metadata.name;
     names.add(name);
+    if (leadership?.workspaceDraining(name)) continue;
     await withSandbox(name, async () => {
       if (!owns(pod, pod.metadata.labels?.[label.principal])) return;
       // The list is a snapshot; a launch may have handled this pod since.
@@ -238,9 +269,14 @@ async function readBody(request) {
 }
 
 function send(response, status, body) {
-  if (response.destroyed) return;
+  if (response.destroyed || response.writableEnded) return;
   response.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
   response.end(JSON.stringify(body));
+}
+
+function refuseDuringRollout(response, error = "Controller is not the active leader.") {
+  if (!response.destroyed) response.setHeader(rolloutRetryHeader, "1");
+  return send(response, 503, { error });
 }
 
 const tlsOptions = () => ({
@@ -254,6 +290,10 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
   const path = request.url;
   response.setHeader(sandboxApiSupportedHeader, sandboxApiSupported);
   if (request.method === "GET" && path === "/healthz") return send(response, 200, { ok: true, type: "controller" });
+  if (request.method === "GET" && path === "/readyz") {
+    const ok = ready();
+    return send(response, ok ? 200 : 503, { ok, type: "controller" });
+  }
   // Serve the level the Gateway's request is written in and echo it on every response, including
   // command streams. Refuse before acting otherwise.
   const served = negotiateSandboxApi(request.headers[sandboxApiHeader]);
@@ -268,6 +308,21 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
     ? policy.authenticateDirect(request.headers.authorization)
     : policy.authenticateGateway(request.socket, asserted);
   if (!principal) return send(response, 401, { error: "Authentication required." });
+  if (!ready()) return refuseDuringRollout(response);
+  const releasePermit = leadership ? await leadership.enterMutation() : undefined;
+  if (leadership && !releasePermit) return refuseDuringRollout(response);
+  try {
+    if (!response.destroyed) await serveRequest(request, response, path, principal);
+  } catch (error) {
+    console.error(error.message);
+    const failure = sandboxOperationError(error);
+    send(response, failure.status, { error: failure.error });
+  } finally {
+    releasePermit?.();
+  }
+});
+
+async function serveRequest(request, response, path, principal) {
   if (request.method === "GET" && path === "/v1/profiles") {
     return send(response, 200, { profiles: policy.profilesFor(principal) });
   }
@@ -326,6 +381,9 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
   }
 
   const name = sandboxName(principal, workspace, serviceName);
+  if (leadership?.workspaceDraining(name)) {
+    return refuseDuringRollout(response, "This workspace is still running a command on the previous controller. Retry shortly.");
+  }
   try {
     let desired;
     let body;
@@ -386,8 +444,7 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
         if (response.destroyed) return;
         const mappings = sessionMappings(profile.sessionPersistence);
         await storage.activate(pod.metadata.name, name, mappings);
-        touch(name, 1);
-        response.once("close", () => touch(name, -1));
+        if (response.destroyed) return;
         return serveExec(request, response, {
           root: pod.metadata.annotations["paseo.dev/worktree"], namespace, pod: pod.metadata.name, open: openExec,
           // The sandbox's own values win over what the client forwards.
@@ -395,6 +452,11 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
           // variable it relies on or that the pod sets (composed GIT_CONFIG_* entries, ssh commands).
           keepEnvironment: [...(profile.docker?.enabled ? ["DOCKER_HOST", "DOCKER_CONTEXT"] : []), ...keptEnvironmentFor(pod)],
           sessions: { mappings, workspace: name },
+          onAttach() {
+            touch(name, 1);
+            const endExec = leadership?.execStarted(name);
+            return () => { touch(name, -1); endExec?.(); };
+          },
         });
       }
       if (request.method === "GET") {
@@ -485,12 +547,32 @@ const server = createSecureServer({ ...tlsOptions(), allowHTTP1: true }, async (
     const failure = sandboxOperationError(error);
     return send(response, failure.status, { error: failure.error });
   }
-});
+}
 reloadTLS(server, tlsOptions);
+const connections = trackConnections(server);
+const controllerDrainGraceMs = drainGrace(process.env.CONTROLLER_DRAIN_GRACE_MS, 25_000);
+// Kubernetes HTTPS probes cannot present the Gateway's client certificate.
+const health = leadership && createServer((request, response) => {
+  if (request.method === "GET" && request.url === "/readyz") {
+    const ok = ready();
+    return send(response, ok ? 200 : 503, { ok });
+  }
+  send(response, 404, { error: "Unknown endpoint." });
+});
+health?.listen(8080);
 server.listen(8443);
+if (leadership) void leadership.start();
+function shutdownController() {
+  if (shutdownStarted) return;
+  shutdownStarted = true;
+  health?.close();
+  void drainServer(server, connections, controllerDrainGraceMs, leadership?.stop());
+}
+process.once("SIGTERM", shutdownController);
+process.once("SIGINT", shutdownController);
 async function scheduleSweep() {
   try {
-    await sweep();
+    await withLeaderOperation(sweep);
   } catch (error) {
     console.error("Idle sweep failed.", error.message);
   }
@@ -500,7 +582,7 @@ void scheduleSweep();
 
 async function schedulePools() {
   try {
-    await warmPool.tick();
+    await withLeaderOperation(() => warmPool.tick());
   } catch (error) {
     console.error("Warm pool reconciliation failed.", error.message);
   }
@@ -515,12 +597,18 @@ function canRetireStorage(pod) {
 
 
 async function scheduleSessionRetirement() {
+  const release = leadership ? await leadership.enterMutation() : () => {};
+  if (!release) {
+    setTimeout(scheduleSessionRetirement, 1000).unref();
+    return;
+  }
   try {
     const live = new Set();
     for await (const candidate of kube.listPods(selector)) {
       live.add(candidate.metadata.name);
       if (!canRetireStorage(candidate)) continue;
       const workspace = slotWorkspace(candidate);
+      if (leadership?.workspaceDraining(workspace ?? candidate.metadata.name)) continue;
       try {
         await withSandbox(workspace ?? candidate.metadata.name, async () => {
           const pod = await kube.getPod(candidate.metadata.name);
@@ -537,6 +625,7 @@ async function scheduleSessionRetirement() {
     // Only unbound slots can be reclaimed from API absence alone.
     for (const podName of await storage.unboundOrphans(live)) {
       try {
+        if (leadership?.workspaceDraining(podName)) continue;
         await withSandbox(podName, async () => {
           if (await kube.getPod(podName) || storage.isCreating(podName)) return;
           await storage.retire(podName);
@@ -547,6 +636,8 @@ async function scheduleSessionRetirement() {
     }
   } catch (error) {
     console.error("Session storage retirement failed.", error.message);
+  } finally {
+    release();
   }
   setTimeout(scheduleSessionRetirement, 1000).unref();
 }

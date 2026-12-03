@@ -81,7 +81,7 @@ async function fsyncDirectory(path) {
   finally { await directory.close(); }
 }
 
-export async function sessionStorage(root, { uid, gid, directorySync = "fsync" }) {
+export async function sessionStorage(root, { uid, gid, directorySync = "fsync", initialize = true }) {
   if (!["fsync", "nfs-sync-export"].includes(directorySync)) throw new Error("Unknown session storage sync mode.");
   const syncDirectory = directorySync === "fsync" ? fsyncDirectory : async () => {};
   // The controller owns structural directories. The sandbox group can write only
@@ -103,11 +103,14 @@ export async function sessionStorage(root, { uid, gid, directorySync = "fsync" }
   const slots = join(root, "slots");
   const workspaces = join(root, "workspaces");
   const bindings = join(root, "bindings");
-  for (const directory of [slots, workspaces, bindings]) {
-    await ensureDirectory(directory, 0o2700);
-    await syncDirectory(directory);
+  async function initializeDirectories() {
+    for (const directory of [slots, workspaces, bindings]) {
+      await ensureDirectory(directory, 0o2700);
+      await syncDirectory(directory);
+    }
+    await syncDirectory(root);
   }
-  await syncDirectory(root);
+  if (initialize) await initializeDirectories();
 
   function workspace(name) { return sandboxDirectory(workspaces, name); }
   function slot(name) { return sandboxDirectory(slots, name); }
@@ -161,6 +164,7 @@ export async function sessionStorage(root, { uid, gid, directorySync = "fsync" }
   // Slots whose pod creation is still in flight in this controller process.
   const creating = new Set();
   return {
+    initialize: initializeDirectories,
     async requireUnbound(name) {
       if (await activeSlot(name)) throw new Error("Session storage is still bound to a previous sandbox pod.");
     },

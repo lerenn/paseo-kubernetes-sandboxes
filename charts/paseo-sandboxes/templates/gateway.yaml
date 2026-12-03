@@ -8,6 +8,11 @@
 {{- $serving := required "Set gateway.tlsSecretName." $gateway.tlsSecretName }}
 {{- $config := include "sandbox.gatewayConfig" . }}
 {{- $credentials := default (printf "%s-client" $name | trunc 63 | trimSuffix "-") $gateway.credentialsSecretName }}
+{{- $rollout := default dict $gateway.rollingUpdate }}
+{{- $leadership := default false $rollout.enabled }}
+{{- $rolling := and $leadership (not $rollout.bootstrap) }}
+{{- $stateAccessMode := include "sandbox.rolloutAccessMode" (dict "root" . "claim" $gateway.stateClaimName "mode" $gateway.stateAccessMode "rolling" $rolling "setting" "gateway.stateAccessMode") }}
+{{- $drainGrace := include "sandbox.rolloutDrainGrace" (dict "values" $gateway "default" (ternary 3540000 30000 $leadership)) }}
 {{- if eq $credentials $serving }}
 {{- fail "Gateway client and serving TLS must use separate Secrets." }}
 {{- end }}
@@ -36,6 +41,41 @@ metadata:
 data:
   config.json: {{ $config | quote }}
 ---
+{{- if $leadership }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get"]
+  - apiGroups: ["apps"]
+    resources: ["replicasets"]
+    verbs: ["get"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "create", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ .Release.Namespace }}
+---
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -43,7 +83,14 @@ metadata:
 spec:
   replicas: 1
   strategy:
+    {{- if $rolling }}
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+    {{- else }}
     type: Recreate
+    {{- end }}
   selector:
     matchLabels:
       app.kubernetes.io/name: {{ $name }}
@@ -54,7 +101,20 @@ spec:
       annotations:
         checksum/config: {{ $config | sha256sum | quote }}
     spec:
-      automountServiceAccountToken: false
+      automountServiceAccountToken: {{ $leadership }}
+      {{- if $leadership }}
+      terminationGracePeriodSeconds: 3600
+      serviceAccountName: {{ $name }}
+      {{- end }}
+      {{- if and $rolling (eq $stateAccessMode "ReadWriteOnce") }}
+      affinity:
+        podAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: {{ $name }}
+      {{- end }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000
@@ -77,7 +137,25 @@ spec:
             - name: GATEWAY_STATE
               value: /state
             - name: GATEWAY_DRAIN_GRACE_MS
-              value: {{ default 30000 $gateway.drainGraceMs | quote }}
+              value: {{ $drainGrace | quote }}
+            {{- if $leadership }}
+            - name: GATEWAY_LEADERSHIP_ENABLED
+              value: "true"
+            - name: GATEWAY_LEASE_NAME
+              value: {{ $name | quote }}
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            {{- end }}
           ports:
             - name: https
               containerPort: 8443
@@ -85,7 +163,12 @@ spec:
             httpGet:
               scheme: HTTPS
               port: https
+              {{- if $leadership }}
+              path: /readyz
+            periodSeconds: 2
+              {{- else }}
               path: /healthz
+              {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

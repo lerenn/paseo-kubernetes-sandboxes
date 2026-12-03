@@ -22,8 +22,14 @@ gateway:
   clientIdentity: ""
   # Existing, dedicated PVC. Use ReadWriteOncePod and retain across deployment changes.
   stateClaimName: ""
-  # Maximum time to let existing Gateway requests and exec streams finish after SIGTERM.
-  drainGraceMs: 30000
+  # Opt in only when the state claim is RWX, or RWO with same-node pod affinity.
+  # RWOP claims cannot overlap and keep Recreate; use RWX/RWO to enable rolling upgrades.
+  rollingUpdate:
+    enabled: false
+    bootstrap: false
+  stateAccessMode: ""
+  # Leave a one-minute kubelet termination margin after the application drain deadline.
+  drainGraceMs: null
   # The install helper generates this map from controllers in the shared installation values.
   # For a direct Gateway install, set one route per controller with its HTTPS origin (url).
   # The key defaults to the public alias and controller profile ID. Optional overrides:
@@ -41,6 +47,14 @@ gateway:
 # Define at least one backend under `controllers` in config/installation-values.example.yaml.
 # Each controller is a separate Helm release and exposes one execution profile.
 # See docs/setup.md#install-controllers for the installation steps.
+
+controller:
+  # Opt in only with a shared RWX claim or RWO claim plus same-node placement.
+  # RWOP storage requires Recreate and does not support a no-drain controller rollout.
+  rollingUpdate:
+    enabled: false
+    bootstrap: false
+  drainGraceMs: null
 
 # Use a dedicated private issuer restricted to this installation. Set issuerName on all releases
 # for cert-manager-managed leaf certificates, or provide existing Secrets below.

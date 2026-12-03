@@ -1,4 +1,4 @@
-import { compatibleSandboxApi, IncompatibleSandboxApi, initialSandboxApi, levelForPeer, negotiateSandboxApi, refusal,
+import { compatibleSandboxApi, IncompatibleSandboxApi, initialSandboxApi, levelForPeer, negotiateSandboxApi, refusal, rolloutRetryHeader,
   sandboxApiHeader, sandboxApiSupported, sandboxApiSupportedHeader } from "./sandbox-api.mjs";
 
 // The level to write each backend's requests at: the oldest level until the backend advertises
@@ -18,13 +18,16 @@ function recordLevel(route, headers) {
   backendLevels.set(route.backend, next);
   return next !== before;
 }
-import { createHash, timingSafeEqual, X509Certificate } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual, X509Certificate } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { open, readFile, rename } from "node:fs/promises";
+import { open, readFile, readdir, rename, unlink } from "node:fs/promises";
 import { connect, createSecureServer, constants } from "node:http2";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { readTLS, reloadTLS, validateTLS } from "./tls.mjs";
+import { createLeadershipRuntime } from "./leadership-runtime.mjs";
+import { inCluster, kubeClient } from "./kubernetes.mjs";
+import { trackConnections, drainServer, drainGrace } from "./http-drain.mjs";
 
 const id = /^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$/;
 const digest = (value) => createHash("sha256").update(value).digest("hex");
@@ -133,6 +136,8 @@ function upstream(load, route, method, path, headers = {}) {
   return stream;
 }
 
+class BackendHandoffError extends Error {}
+
 async function backendJson(load, route, method, path, data, retried = false) {
   const stream = upstream(load, route, method, path, data ? { "content-type": "application/json" } : {});
   const timer = setTimeout(() => stream.destroy(new Error("Controller request timed out.")), 12_000).unref();
@@ -147,6 +152,9 @@ async function backendJson(load, route, method, path, data, retried = false) {
     if (response === undefined) throw new Error("Missing controller response.");
     status = response[":status"];
     changed = recordLevel(route, response);
+    if (status === 503 && response[rolloutRetryHeader] === "1") {
+      throw new BackendHandoffError(result?.error ?? "Controller leadership is changing.");
+    }
   } finally {
     clearTimeout(timer);
     stream.destroy();
@@ -165,7 +173,7 @@ function send(response, status, body) {
   response.end(JSON.stringify(body));
 }
 
-function relayExec(request, response, load, route, path) {
+async function relayExec(request, response, load, route, path) {
   if (response.destroyed) return;
   const stream = upstream(load, route, "POST", path + "/exec", {
     "content-type": "application/octet-stream",
@@ -188,6 +196,7 @@ function relayExec(request, response, load, route, path) {
       stream.close(constants.NGHTTP2_CANCEL);
       return;
     }
+    if (headers[":status"] === 503 && headers[rolloutRetryHeader] === "1") response.setHeader(rolloutRetryHeader, "1");
     response.writeHead(headers[":status"], {
       "content-type": headers["content-type"] ?? "application/json",
       "cache-control": "no-store",
@@ -201,29 +210,49 @@ function relayExec(request, response, load, route, path) {
     if (!response.headersSent) send(response, 503, { error: "Controller stream unavailable." });
     else if (!stream.readableEnded && !response.destroyed) response.stream.close(constants.NGHTTP2_INTERNAL_ERROR);
   });
-  request.pipe(stream);
+  await new Promise((resolve) => {
+    stream.once("response", resolve);
+    stream.once("close", resolve);
+    request.pipe(stream);
+  });
 }
 
 async function saveRoute(file, record) {
-  // A single gateway pod owns the PVC. Publish the record before any request can create a sandbox.
-  const temp = file + ".tmp";
-  const handle = await open(temp, "w", 0o600);
+  // Publish the route before forwarding a request that can create a sandbox.
+  const temp = `${file}.${randomUUID()}.tmp`;
   try {
-    await handle.writeFile(JSON.stringify(record));
-    await handle.sync();
+    const handle = await open(temp, "wx", 0o600);
+    try {
+      await handle.writeFile(JSON.stringify(record));
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await rename(temp, file);
+    await syncDirectory(join(file, ".."));
   } finally {
-    await handle.close();
+    await unlink(temp).catch((error) => { if (error.code !== "ENOENT") throw error; });
   }
-  await rename(temp, file);
-  await syncDirectory(file);
 }
 
-async function syncDirectory(file) {
-  const directory = await open(join(file, ".."), "r");
+async function syncDirectory(path) {
+  const directory = await open(path, "r");
   try {
     await directory.sync();
   } finally {
     await directory.close();
+  }
+}
+
+async function checkRouteState(state) {
+  await syncDirectory(state);
+  // Reopen the authoritative state after the other holder has stopped writing.
+  // The request path reads each route under the in-process workspace lock.
+  for (const name of await readdir(state)) {
+    if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
+    const record = JSON.parse(await readFile(join(state, name), "utf8"));
+    if (![record?.alias, record?.backend, record?.profile, record?.origin, record?.principal].every((field) => typeof field === "string") ||
+        typeof record.privileged !== "boolean") throw new Error("Gateway route state contains an invalid record.");
   }
 }
 
@@ -232,10 +261,16 @@ function routeRecord(route) {
   return { alias, backend, profile, origin, privileged, principal };
 }
 
-export function createGateway({ config, state, tls, load = readFileSync }) {
+export function createGateway({ config, state, tls, load = readFileSync, leadership }) {
   const authenticate = gatewayPolicy(config);
   const locks = new Map();
   let draining = false;
+  const ready = () => !draining && (!leadership || leadership.state().accepting);
+
+  function refuseDuringRollout(response, error) {
+    if (!response.destroyed) response.setHeader(rolloutRetryHeader, "1");
+    return send(response, 503, { error });
+  }
 
   async function authorizedProfiles(route) {
     const { status, result } = await backendJson(load, route, "GET", "/v1/profiles");
@@ -254,16 +289,26 @@ export function createGateway({ config, state, tls, load = readFileSync }) {
     const { method } = request;
     const url = request.url?.replace(/^\/v1\/gateway(?=\/)/, "/v1");
     response.setHeader(sandboxApiSupportedHeader, sandboxApiSupported);
-    if (method === "GET" && (url === "/healthz" || request.url === "/v1/gateway/healthz")) return send(response, draining ? 503 : 200, { ok: !draining, type: "gateway" });
-    if (draining) return send(response, 503, { error: "Gateway is draining." });
+    if (method === "GET" && (url === "/healthz" || url === "/readyz" || request.url === "/v1/gateway/healthz")) {
+      const ok = ready();
+      if (!ok) response.setHeader(rolloutRetryHeader, "1");
+      return send(response, ok ? 200 : 503, { ok, type: "gateway" });
+    }
     // Serve the level the plugin's request is written in, and refuse before acting otherwise.
     const served = negotiateSandboxApi(request.headers[sandboxApiHeader]);
     if (served === undefined) {
       return send(response, 409, refusal(new IncompatibleSandboxApi("Paseo plugin", request.headers[sandboxApiHeader])));
     }
     response.setHeader(sandboxApiHeader, String(served));
+    if (!ready()) return refuseDuringRollout(response, draining ? "Gateway is draining." : "Gateway is not the active leader.");
     const principal = authenticate(request.headers.authorization);
     if (!principal) return send(response, 401, { error: "Authentication required." });
+
+    // The Lease permit serializes route-state reads and writes across Gateway
+    // processes. It is intentionally released as soon as an exec is attached;
+    // the old process keeps that already-established HTTP/2 stream draining.
+    const releasePermit = leadership ? await leadership.enterMutation() : undefined;
+    if (leadership && !releasePermit) return refuseDuringRollout(response, "Gateway leadership is changing.");
 
     try {
       if (method === "GET" && url === "/v1/profiles") {
@@ -278,6 +323,8 @@ export function createGateway({ config, state, tls, load = readFileSync }) {
           if (status === "rejected" && reason instanceof IncompatibleSandboxApi) console.error(reason.message);
         }
         if (settled.every(({ status }) => status === "rejected")) {
+          const handoff = settled.find(({ reason }) => reason instanceof BackendHandoffError);
+          if (handoff) throw handoff.reason;
           const skew = settled.find(({ reason }) => reason instanceof IncompatibleSandboxApi);
           if (skew) return send(response, 502, { error: skew.reason.message });
           throw new Error("Controller discovery failed.");
@@ -397,7 +444,7 @@ export function createGateway({ config, state, tls, load = readFileSync }) {
               (privilege !== undefined && privilege !== String(route.privileged))) {
             return send(response, 409, { error: "Sandbox profile changed. Reopen the session in Paseo." });
           }
-          return relayExec(request, response, load, route, path);
+          return await relayExec(request, response, load, route, path);
         }
 
         const { status, result } = await backendJson(load, route, method, path, data && {
@@ -414,42 +461,29 @@ export function createGateway({ config, state, tls, load = readFileSync }) {
         unlock();
       }
     } catch (error) {
+      if (error instanceof BackendHandoffError) return refuseDuringRollout(response, error.message);
       if (error instanceof IncompatibleSandboxApi) {
         console.error(error.message);
         return send(response, 502, { error: error.message });
       }
       return send(response, 503, { error: "Sandbox gateway operation failed. Check backend and storage availability." });
+    } finally {
+      releasePermit?.();
     }
   });
   server.beginDrain = () => { draining = true; };
   return server;
 }
 
-export function shutdownGateway(server, sessions, graceMs) {
+export function shutdownGateway(server, connections, graceMs, releaseLeadership) {
   server.beginDrain();
-  return new Promise((resolve) => {
-    let finished = false;
-    const finish = () => {
-      if (finished) return;
-      finished = true;
-      clearTimeout(deadline);
-      resolve();
-    };
-    const deadline = setTimeout(() => {
-      for (const session of sessions) session.destroy();
-      server.closeAllConnections?.();
-      finish();
-    }, graceMs).unref();
-    server.close(finish);
-  });
+  return drainServer(server, connections, graceMs, releaseLeadership);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const config = JSON.parse(readFileSync(process.env.GATEWAY_CONFIG, "utf8"));
   const state = process.env.GATEWAY_STATE;
-  const directory = await open(state, "r");
-  await directory.sync();
-  await directory.close();
+  await checkRouteState(state);
   const credentials = validateTLS(readTLS("/credentials"));
   requireConfig(new X509Certificate(credentials.cert).checkHost(config.clientIdentity, {
     subject: "never", wildcards: false,
@@ -458,21 +492,26 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     validateTLS({ ca: readFileSync(backend.caFile ?? "/credentials/ca.crt") });
   }
   const serving = () => readTLS("/tls");
-  const server = createGateway({ config, state, tls: serving() });
+  const leadershipEnabled = process.env.GATEWAY_LEADERSHIP_ENABLED === "true";
+  const leadership = leadershipEnabled ? createLeadershipRuntime({
+    kube: kubeClient({ namespace: process.env.POD_NAMESPACE, connection: inCluster() }),
+    leaseName: process.env.GATEWAY_LEASE_NAME,
+    identity: process.env.POD_UID,
+    podName: process.env.POD_NAME,
+    prepareToLead: () => checkRouteState(state),
+  }) : undefined;
+  const server = createGateway({ config, state, tls: serving(), leadership });
   reloadTLS(server, serving);
-  const sessions = new Set();
-  server.on("session", (session) => {
-    sessions.add(session);
-    session.once("close", () => sessions.delete(session));
-  });
-  const graceMs = Math.max(0, Number(process.env.GATEWAY_DRAIN_GRACE_MS ?? 30000));
+  const connections = trackConnections(server);
+  const graceMs = drainGrace(process.env.GATEWAY_DRAIN_GRACE_MS, 30_000);
   let stopping = false;
   const shutdown = () => {
     if (stopping) return;
     stopping = true;
-    shutdownGateway(server, sessions, graceMs).then(() => { process.exitCode = 0; });
+    void shutdownGateway(server, connections, graceMs, leadership?.stop());
   };
   process.once("SIGTERM", shutdown);
   process.once("SIGINT", shutdown);
   server.listen(8443);
+  if (leadership) void leadership.start();
 }

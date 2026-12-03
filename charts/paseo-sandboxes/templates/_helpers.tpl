@@ -377,8 +377,8 @@ whose claim holds the daemon's home; otherwise NOTES and the installation helper
   {{- if not (and (kindIs "map" $storage) (kindIs "string" $storage.claimName) (regexMatch (include "sandbox.profileIDPattern" $) $storage.claimName)) -}}
     {{- fail "Set controller.sessionStorage.claimName to a dedicated, initialized session PVC before installing or upgrading a backend." -}}
   {{- end -}}
-  {{- if omit $storage "claimName" "gid" "claudeConfigDir" "codexConfigDir" "nfsSyncExport" -}}
-    {{- fail "controller.sessionStorage accepts claimName, gid, claudeConfigDir, codexConfigDir and nfsSyncExport." -}}
+  {{- if omit $storage "claimName" "gid" "claudeConfigDir" "codexConfigDir" "nfsSyncExport" "accessMode" -}}
+    {{- fail "controller.sessionStorage accepts claimName, gid, claudeConfigDir, codexConfigDir, nfsSyncExport and accessMode." -}}
   {{- end -}}
   {{- if and (hasKey $storage "nfsSyncExport") (not (kindIs "bool" $storage.nfsSyncExport)) -}}
     {{- fail "controller.sessionStorage.nfsSyncExport must be true or false." -}}
@@ -562,4 +562,31 @@ object.spec.containers.all(c, c.name == 'bootstrap' &&
   has(c.securityContext.capabilities) && c.securityContext.capabilities.drop == ['ALL'] &&
   (!has(c.securityContext.capabilities.add) || size(c.securityContext.capabilities.add) == 0) &&
   (!has(c.securityContext.privileged) || !c.securityContext.privileged))
+{{- end -}}
+
+{{- define "sandbox.rolloutAccessMode" -}}
+{{- if .rolling -}}
+  {{- $declared := default dict (index (default dict .root.Values.persistentVolumeClaims) .claim) -}}
+  {{- $existing := lookup "v1" "PersistentVolumeClaim" .root.Release.Namespace .claim -}}
+  {{- $modes := default list $declared.accessModes -}}
+  {{- if $existing -}}{{- $modes = $existing.spec.accessModes -}}{{- end -}}
+  {{- $mode := default "" .mode -}}
+  {{- if and (not $mode) (has "ReadWriteMany" $modes) -}}{{- $mode = "ReadWriteMany" -}}{{- end -}}
+  {{- if and (not $mode) (has "ReadWriteOnce" $modes) -}}{{- $mode = "ReadWriteOnce" -}}{{- end -}}
+  {{- if or (not (has $mode (list "ReadWriteMany" "ReadWriteOnce"))) (and $modes (not (has $mode $modes))) -}}
+    {{- fail (printf "%s must match a ReadWriteMany or ReadWriteOnce claim for rolling updates. Set rollingUpdate.bootstrap=true to use Recreate." .setting) -}}
+  {{- end -}}
+  {{- $mode -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "sandbox.rolloutDrainGrace" -}}
+{{- $value := .default -}}
+{{- if and (hasKey .values "drainGraceMs") (ne .values.drainGraceMs nil) -}}
+  {{- $value = .values.drainGraceMs -}}
+{{- end -}}
+{{- if or (not (regexMatch "^[0-9]+$" (toString $value))) (gt (int $value) 3540000) -}}
+  {{- fail "drainGraceMs must be an integer between 0 and 3540000." -}}
+{{- end -}}
+{{- $value -}}
 {{- end -}}
