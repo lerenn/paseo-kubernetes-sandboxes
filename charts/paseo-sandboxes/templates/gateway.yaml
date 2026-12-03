@@ -178,9 +178,8 @@ spec:
       {{- end }}
       containers:
         - name: gateway
-          image: {{ default (printf "%s:v%s" .Values.imageRepository .Chart.AppVersion) .Values.image | quote }}
-          args: ["gateway.mjs"]
-          command: ["node"]
+          image: {{ include "sandbox.image" . | quote }}
+          command: ["/paseo-gateway"]
           env:
             - name: GATEWAY_CONFIG
               value: /config/config.json

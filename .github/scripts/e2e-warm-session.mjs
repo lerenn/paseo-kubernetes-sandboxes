@@ -10,6 +10,7 @@
 // The repository and its linked worktrees are real Git metadata, laid out as the plugin prepares and
 // parks them, and every sandbox is checked to be unable to write the Git paths that would run code as
 // the daemon, while commit, fetch and gc keep working.
+// E2E_FIXTURE_PREFIX isolates namespaces and shared paths when reusing a disposable kind cluster.
 // Usage: node e2e-warm-session.mjs <kubeconfig> <kind node container> <controller image>
 // Harness binaries are not run (no provider credentials in CI); the test exercises the exact
 // directories Claude (~/.claude/projects/<project>/<id>.jsonl) and Codex
@@ -30,6 +31,11 @@ const [kubeconfig, node, controllerImage] = process.argv.slice(2);
 const upgradedVersion = "999.0.0";
 if (!kubeconfig || !node || !controllerImage) throw new Error("Usage: e2e-warm-session.mjs <kubeconfig> <kind node> <controller image>");
 const runtime = process.env.CONTAINER_RUNTIME ?? "docker";
+const fixturePrefix = process.env.E2E_FIXTURE_PREFIX ?? "";
+assert.match(fixturePrefix, /^(?:[a-z][a-z0-9-]{0,18}[a-z0-9]|[a-z])?$/);
+const namespaceFor = (role) => fixturePrefix ? `${fixturePrefix}-${role}` : role;
+const backendService = (namespace) => `${fixturePrefix ? namespace.slice(fixturePrefix.length + 1) : namespace}-sandbox-controller`;
+const fixtureStorage = fixturePrefix ? `/e2e/${fixturePrefix}` : "/e2e";
 const chart = fileURLToPath(new URL("../../charts/paseo-sandboxes", import.meta.url));
 // Debian with Git, ssh and bash, and a paseo user (UID 1000, home /home/paseo) as sandbox images have,
 // since ssh finds ~/.ssh through the user's passwd entry: .github/e2e/workspace.Dockerfile.
@@ -90,7 +96,7 @@ function certificates(namespace, service) {
 
 // A stand-in for the daemon's private /mcp/agents route: HTTPS with its own CA, answering 401 without
 // credentials, as Paseo does, and echoing the credentials otherwise. Every sandbox relays to it.
-const mcp = { namespace: "mcp", service: "mcp-mock" };
+const mcp = { namespace: namespaceFor("mcp"), service: "mcp-mock" };
 function mcpUpstream() {
   const dir = join(work, "mcp");
   run("mkdir", ["-p", dir]);
@@ -113,7 +119,7 @@ function mcpUpstream() {
     }).listen(8443);`;
   apply({ apiVersion: "apps/v1", kind: "Deployment", metadata: { name: mcp.service, namespace: mcp.namespace },
     spec: { selector: { matchLabels: { app: mcp.service } }, template: { metadata: { labels: { app: mcp.service } }, spec: {
-      containers: [{ name: "mcp", image: controllerImage, imagePullPolicy: "IfNotPresent", command: ["node", "-e", server],
+      containers: [{ name: "mcp", image: process.env.E2E_FIXTURE_IMAGE ?? "node:22-bookworm-slim", imagePullPolicy: "IfNotPresent", command: ["node", "-e", server],
         ports: [{ containerPort: 8443 }], volumeMounts: [{ name: "tls", mountPath: "/tls", readOnly: true }] }],
       volumes: [{ name: "tls", secret: { secretName: "mcp-mock" } }] } } } });
   apply({ apiVersion: "v1", kind: "Service", metadata: { name: mcp.service, namespace: mcp.namespace },
@@ -124,14 +130,14 @@ function mcpUpstream() {
 
 function storage(namespace) {
   onNode(`set -e
-    mkdir -p /e2e/${namespace}/sessions/data /e2e/data/worktrees/abcd1234 /e2e/data/src
+    mkdir -p ${fixtureStorage}/${namespace}/sessions/data ${fixtureStorage}/data/worktrees/abcd1234 ${fixtureStorage}/data/src
     # Only data/ is initialized; the claim root is world-writable, as Longhorn's share manager leaves it.
-    chmod 0777 /e2e/${namespace}/sessions
-    chown 10001:1000 /e2e/${namespace}/sessions/data && chmod 2700 /e2e/${namespace}/sessions/data
-    chown 1000:1000 /e2e/data /e2e/data/src /e2e/data/worktrees /e2e/data/worktrees/abcd1234`);
+    chmod 0777 ${fixtureStorage}/${namespace}/sessions
+    chown 10001:1000 ${fixtureStorage}/${namespace}/sessions/data && chmod 2700 ${fixtureStorage}/${namespace}/sessions/data
+    chown 1000:1000 ${fixtureStorage}/data ${fixtureStorage}/data/src ${fixtureStorage}/data/worktrees ${fixtureStorage}/data/worktrees/abcd1234`);
   // Separate claims, as in real installations: a pod cannot mount one claim as two volumes.
-  for (const [name, path] of [["sessions", `/e2e/${namespace}/sessions`], ["worktrees", "/e2e/data"], ["repositories", "/e2e/data"],
-    ["home", "/e2e/home"]]) {
+  for (const [name, path] of [["sessions", `${fixtureStorage}/${namespace}/sessions`], ["worktrees", `${fixtureStorage}/data`], ["repositories", `${fixtureStorage}/data`],
+    ["home", `${fixtureStorage}/home`]]) {
     apply({
       apiVersion: "v1", kind: "PersistentVolume", metadata: { name: `e2e-${namespace}-${name}` },
       spec: {
@@ -149,7 +155,7 @@ function storage(namespace) {
 }
 
 async function install(id, port) {
-  const namespace = id;
+  const namespace = namespaceFor(id);
   const service = `${id}-sandbox-controller`;
   kubectl("create", "namespace", namespace);
   if (id === "docker") kubectl("label", "namespace", namespace, "pod-security.kubernetes.io/enforce=privileged");
@@ -202,7 +208,7 @@ const forwards = new Map();
 async function forward(namespace, port, podName, remotePort = podName ? 8443 : 443) {
   forwards.get(port)?.kill();
   const child = spawn("kubectl", ["--kubeconfig", kubeconfig, "-n", namespace, "port-forward",
-    podName ? `pod/${podName}` : `service/${namespace}-sandbox-controller`, `${port}:${remotePort}`], { stdio: "ignore" });
+    podName ? `pod/${podName}` : `service/${backendService(namespace)}`, `${port}:${remotePort}`], { stdio: "ignore" });
   forwards.set(port, child);
   children.push(child);
   await eventually("the controller port-forward", () => call(port, "GET", "/v1/profiles").then(() => true), 120_000);
@@ -321,11 +327,11 @@ async function scenario(id, port) {
 
 // Real Git metadata at the paths the daemon and the sandboxes share, made as UID 1000 by a helper pod
 // that mounts the storage where the daemon would.
-const gitHelper = { namespace: "e2e-git", name: "git" };
+const gitHelper = { namespace: namespaceFor("e2e-git"), name: "git" };
 const git = (script) => run("kubectl", ["--kubeconfig", kubeconfig, "-n", gitHelper.namespace, "exec", gitHelper.name, "--",
   "sh", "-c", `set -e; cd ${gitDir.slice(0, -5)} 2>/dev/null || true; ${script}`]).stdout.trim();
 async function gitFixture() {
-  onNode("mkdir -p /e2e/data/src /e2e/data/worktrees/abcd1234 && chown 1000:1000 /e2e/data /e2e/data/src /e2e/data/worktrees /e2e/data/worktrees/abcd1234");
+  onNode(`mkdir -p ${fixtureStorage}/data/src ${fixtureStorage}/data/worktrees/abcd1234 && chown 1000:1000 ${fixtureStorage}/data ${fixtureStorage}/data/src ${fixtureStorage}/data/worktrees ${fixtureStorage}/data/worktrees/abcd1234`);
   kubectl("create", "namespace", gitHelper.namespace);
   apply({
     apiVersion: "v1", kind: "Pod", metadata: { name: gitHelper.name, namespace: gitHelper.namespace },
@@ -333,8 +339,8 @@ async function gitFixture() {
       securityContext: { runAsUser: 1000, runAsGroup: 1000 },
       containers: [{ name: "git", image: workspaceImage, command: ["sleep", "infinity"], env: [{ name: "HOME", value: "/tmp" }],
         volumeMounts: [{ name: "src", mountPath: "/home/paseo/src" }, { name: "worktrees", mountPath: worktrees }] }],
-      volumes: [{ name: "src", hostPath: { path: "/e2e/data/src", type: "Directory" } },
-        { name: "worktrees", hostPath: { path: "/e2e/data/worktrees", type: "Directory" } }],
+      volumes: [{ name: "src", hostPath: { path: `${fixtureStorage}/data/src`, type: "Directory" } },
+        { name: "worktrees", hostPath: { path: `${fixtureStorage}/data/worktrees`, type: "Directory" } }],
     },
   });
   kubectl("-n", gitHelper.namespace, "wait", "--for=condition=Ready", `pod/${gitHelper.name}`, "--timeout=300s");
@@ -403,7 +409,8 @@ async function gitChecks(id, port, root, name) {
 
 // An SSH Git server in the cluster, reachable under two names. The daemon's known_hosts lists only the
 // first, so strict host key checking refuses the second. Keys are generated for the test.
-const sshServer = { namespace: "ssh", host: "git-ssh.ssh.svc", alias: "git-ssh-alias.ssh.svc" };
+const sshNamespace = namespaceFor("ssh");
+const sshServer = { namespace: sshNamespace, host: `git-ssh.${sshNamespace}.svc`, alias: `git-ssh-alias.${sshNamespace}.svc` };
 function sshFixture() {
   const dir = join(work, "ssh");
   run("mkdir", ["-p", dir]);
@@ -411,12 +418,12 @@ function sshFixture() {
   const hostKey = readFileSync(join(dir, "host.pub"), "utf8").split(" ").slice(0, 2).join(" ");
   writeFileSync(join(dir, "known_hosts"), `${sshServer.host} ${hostKey}\n`);
   // The daemon's home on the shared-home claim, with its ~/.ssh as ssh requires it.
-  onNode("mkdir -p /e2e/home/.ssh && touch /e2e/home/.e2e-marker");
+  onNode(`mkdir -p ${fixtureStorage}/home/.ssh && touch ${fixtureStorage}/home/.e2e-marker`);
   for (const [from, to] of [["client", "id_ed25519"], ["client.pub", "id_ed25519.pub"], ["known_hosts", "known_hosts"]]) {
-    run(runtime, ["cp", join(dir, from), `${node}:/e2e/home/.ssh/${to}`]);
+    run(runtime, ["cp", join(dir, from), `${node}:${fixtureStorage}/home/.ssh/${to}`]);
   }
-  onNode(`set -e; chown -R 1000:1000 /e2e/home; chmod 0700 /e2e/home/.ssh; chmod 0600 /e2e/home/.ssh/id_ed25519
-    chmod 0644 /e2e/home/.ssh/id_ed25519.pub /e2e/home/.ssh/known_hosts`);
+  onNode(`set -e; chown -R 1000:1000 ${fixtureStorage}/home; chmod 0700 ${fixtureStorage}/home/.ssh; chmod 0600 ${fixtureStorage}/home/.ssh/id_ed25519
+    chmod 0644 ${fixtureStorage}/home/.ssh/id_ed25519.pub ${fixtureStorage}/home/.ssh/known_hosts`);
   kubectl("create", "namespace", sshServer.namespace);
   kubectl("-n", sshServer.namespace, "create", "secret", "generic", "keys",
     "--from-file", `ssh_host_ed25519_key=${join(dir, "host")}`, "--from-file", `authorized_keys=${join(dir, "client.pub")}`);
@@ -470,7 +477,7 @@ async function sshChecks(id, port, root, dockerPod) {
   assert.deepEqual(result.stdout.trim().split("\n"), ["ssh-fetch-ok", "key-readable", "id_ed25519 id_ed25519.pub known_hosts"],
     `${id}: Git reaches the SSH remote with the read-only key, and refuses an unknown host`);
   if (dockerPod) {
-    const sidecar = run("kubectl", ["--kubeconfig", kubeconfig, "-n", "docker", "exec", dockerPod, "-c", "docker", "--",
+    const sidecar = run("kubectl", ["--kubeconfig", kubeconfig, "-n", namespaceFor("docker"), "exec", dockerPod, "-c", "docker", "--",
       "ls", "/home/paseo/.ssh"], { allowFailure: true });
     assert.notEqual(sidecar.status, 0, `${id}: the Docker sidecar has no SSH keys`);
   }
@@ -478,7 +485,7 @@ async function sshChecks(id, port, root, dockerPod) {
 }
 
 async function steps(id, port, stops) {
-  const namespace = id;
+  const namespace = namespaceFor(id);
   const privileged = id === "docker";
   const reservation = () => randomBytes(16).toString("hex");
   const checkout = preparedCheckout;
@@ -638,12 +645,12 @@ async function steps(id, port, stops) {
     echo end`);
   assert.match(probe, /Permission denied/);
   assert.doesNotMatch(probe, /^(reachable|found) /m, "the unclaimed warm pod reaches no workspace session data");
-  assert.equal(onNode(`ls -A /e2e/${namespace}/sessions/data/slots/${replenishedNow.metadata.name}`).stdout, "");
-  assert.match(onNode(`ls /e2e/${namespace}/sessions/data/bindings`).stdout, new RegExp(`^${sandbox}$`, "m"));
+  assert.equal(onNode(`ls -A ${fixtureStorage}/${namespace}/sessions/data/slots/${replenishedNow.metadata.name}`).stdout, "");
+  assert.match(onNode(`ls ${fixtureStorage}/${namespace}/sessions/data/bindings`).stdout, new RegExp(`^${sandbox}$`, "m"));
 
   // 7. Longhorn regression: the share manager resets the claim root to 0777 on every start.
   // The controller must still start, and the same sessions must still resume.
-  onNode(`chmod 0777 /e2e/${namespace}/sessions && chown 0:0 /e2e/${namespace}/sessions`);
+  onNode(`chmod 0777 ${fixtureStorage}/${namespace}/sessions && chown 0:0 ${fixtureStorage}/${namespace}/sessions`);
   kubectl("-n", namespace, "rollout", "restart", `deployment/${service}`);
   kubectl("-n", namespace, "rollout", "status", `deployment/${service}`, "--timeout=300s");
   await forward(namespace, port);
@@ -897,7 +904,7 @@ async function sandboxRevisionRoll(id, port, namespace, launch, starts, root, sa
     .replace(/^appVersion: .+$/m, `appVersion: "${upgradedVersion}"`);
   writeFileSync(chartFile, manifest);
 
-  const service = `${namespace}-sandbox-controller`;
+  const service = backendService(namespace);
   const controllers = () => pods(namespace, `app.kubernetes.io/name=${service}`);
   const oldController = controllers().find(ready);
   const marker = `rollout-handoff-${oldController.metadata.uid}`;
@@ -1062,6 +1069,8 @@ async function serializedReplacement(id, port, namespace, launch, root, sandbox)
 
 let relay;
 try {
+  assert.equal(kubectl("config", "current-context").trim(), `kind-${node.replace(/-control-plane(?:\d+)?$/, "")}`,
+    "The fixture requires its matching disposable kind context.");
   relay = mcpUpstream();
   await gitFixture();
   submoduleFixture();

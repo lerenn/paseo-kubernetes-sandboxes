@@ -228,7 +228,7 @@ spec:
           variables.pod.containers.all(c,
             (c.name == 'mcp-relay' &&
               c.image == 'registry.example.invalid/paseo-controller@sha256:1111111111111111111111111111111111111111111111111111111111111111' &&
-              has(c.command) && c.command == ['/usr/local/bin/node', '/controller/mcp-relay.mjs'] &&
+              has(c.command) && c.command == ['/paseo-mcp-relay'] &&
               !has(c.args) && !has(c.envFrom) && !has(c.lifecycle) && !has(c.workingDir) &&
               !has(c.ports) && !has(c.startupProbe) && !has(c.livenessProbe) &&
               (!has(c.stdin) || !c.stdin) && (!has(c.stdinOnce) || !c.stdinOnce) && (!has(c.tty) || !c.tty) &&
@@ -251,7 +251,7 @@ spec:
                 !has(m.subPath) && !has(m.subPathExpr) && !has(m.recursiveReadOnly) &&
                 (!has(m.mountPropagation) || m.mountPropagation == 'None')) &&
               has(c.readinessProbe) && has(c.readinessProbe.exec) &&
-              c.readinessProbe.exec.command == ['/usr/local/bin/node', '/controller/mcp-relay.mjs', '--probe'] &&
+              c.readinessProbe.exec.command == ['/paseo-mcp-relay', '--probe'] &&
               c.readinessProbe.periodSeconds == 5 && c.readinessProbe.timeoutSeconds == 4) ||
             (c.name != 'mcp-relay' &&
             has(c.volumeMounts) &&
@@ -330,7 +330,7 @@ spec:
           size(variables.pod.containers) == 1 &&
           variables.pod.containers.all(c, c.name == 'bootstrap' &&
             c.image == 'registry.example.invalid/paseo-controller@sha256:1111111111111111111111111111111111111111111111111111111111111111' &&
-            has(c.command) && c.command == ['sh', '/controller/session-bootstrap.sh', '1000'] && !has(c.args) &&
+            has(c.command) && c.command == ['/paseo-session-bootstrap', '1000'] && !has(c.args) &&
             !has(c.env) && !has(c.envFrom) && !has(c.lifecycle) && !has(c.ports) &&
             has(c.volumeMounts) && size(c.volumeMounts) == 1 &&
             c.volumeMounts[0].name == 'session-storage' && c.volumeMounts[0].mountPath == '/claim' &&

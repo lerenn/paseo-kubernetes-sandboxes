@@ -11,7 +11,9 @@ import { createPolicy } from "../../controller/policy.mjs";
 
 const [kubeconfig] = process.argv.slice(2);
 if (!kubeconfig) throw new Error("Pass the kubeconfig for a disposable Kubernetes cluster.");
-const namespace = "paseo-session-guard";
+const fixturePrefix = process.env.E2E_FIXTURE_PREFIX ?? "";
+assert.match(fixturePrefix, /^(?:[a-z][a-z0-9-]{0,18}[a-z0-9]|[a-z])?$/);
+const namespace = fixturePrefix ? `${fixturePrefix}-paseo-session-guard` : "paseo-session-guard";
 const release = "standard";
 const root = fileURLToPath(new URL("../..", import.meta.url));
 

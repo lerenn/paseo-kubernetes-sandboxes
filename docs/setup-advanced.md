@@ -604,9 +604,13 @@ Some NFS servers reject fsync on directories. Longhorn RWX volumes, for example,
 
 All session state lives in the claim's `data/` directory. The claim root's owner and mode don't matter: some RWX provisioners reset them, for example Longhorn's share-manager sets the export root to `0777` every time the share starts.
 
-The chart creates `data/` with a session bootstrap Job. It runs as a Helm `pre-install` and `pre-upgrade` hook, and as an Argo CD `PreSync` hook. The Job runs as UID `10001` and the session GID, with every capability dropped. It creates `data/` if it is missing, sets mode `2700`, and fails if `data/` ends up with any other owner, group or mode. The claim root must be writable by UID `10001`. Longhorn and NFS roots set to `0777`, and earlier Paseo roots owned by `10001`, already are. A fresh block-storage volume usually has a root owned by root with mode `0755`. There, the Job stops and prints the root's owner and mode, and nothing is changed. Prepare such a root once, either on the storage server or with a one-off pod that runs as root before the first install, when the session-claim policy doesn't exist yet. Create `data/` as `10001:<gid>` with mode `2700`, or give UID `10001` write access to the root.
+The chart creates `data/` with a session bootstrap Job. Helm runs it on first install. For a maintenance bootstrap, set `controller.rollingUpdate.bootstrap: true` in the backend values. This enables Helm's `pre-upgrade` hook and Argo CD's `PreSync` hook. Routine rolling upgrades reuse the prepared directory and skip the Job. For a fresh GitOps install, prepare the directory before the first normal sync.
 
-Argo CD runs the Job as a `PreSync` hook, both for charts and for manifests rendered with `helm template`, because `helm template` includes hooks. A selective sync skips hooks. If you use one, run the Job yourself after upgrading the rendered manifests and before the new controller rolls out:
+The Job runs as UID `10001` and the session GID, with every capability dropped. It creates `data/` if it is missing, sets mode `2700`, and fails if `data/` ends up with any other owner, group or mode. The claim root must be writable by UID `10001`. Longhorn and NFS roots set to `0777`, and earlier Paseo roots owned by `10001`, already are. On a fresh block-storage volume with a root-owned `0755` directory, the Job stops and prints the root's owner and mode. Prepare such a root once on the storage server or with a one-off root pod before the first install, while the session-claim policy is absent. Create `data/` as `10001:<gid>` with mode `2700`, or give UID `10001` write access to the root.
+
+**First Go upgrade or maintenance rollback.** Pause launches and automated sync. Retire the existing sandbox writers, then stop and fence the controllers and Gateway. In vCluster, verify that the corresponding host pods have also stopped. Apply and verify admission for the exact target image, bootstrap command and workload shapes before starting a hook. Stage host policies and their Deny bindings first where applicable, then guest policies and bindings. During rollback, use the same order with the previous release as the target and verify its legacy bootstrap command. Follow the [first Go upgrade admission procedure](go-port.md#admission-during-the-first-go-upgrade) and the [maintenance rollback procedure](controller-lease-leadership.md#maintenance-rollback-to-v0819).
+
+Argo CD skips hooks during a selective sync. When the target requires a bootstrap Job and you're syncing selectively, apply and verify the target policies first. Then run the Job from the target chart and values, wait for it to complete, and sync the controller workloads:
 
 ```sh
 helm template <release> <chart> -n <namespace> -f values.yaml --show-only templates/session-bootstrap.yaml |
@@ -621,11 +625,11 @@ The controller mounts only `data/`, at `/sessions`, and refuses to start if it i
 
 - sandbox pods created by the controller's ServiceAccount, named `sbx-<32 hex>`, carrying the session finalizer, where only `main` mounts the claim, once, at `/var/run/paseo-sessions` with subPath `data/slots/<own name>`, and runs as the sandbox UID and GID;
 - the controller's pods, created by the ReplicaSet controller for the controller's ReplicaSet. They must use the controller image's repository, the image's own entrypoint, the controller's environment, configuration ConfigMap and volumes, and the controller ServiceAccount. They run as UID `10001` with no capabilities and no host namespaces, with `/sessions` mounted from subPath `data`;
-- the bootstrap Job's pod, created by the Job controller for the chart's Job. It runs `sh /controller/session-bootstrap.sh <gid>` from the controller image's repository, as UID `10001` and the session GID, with no capabilities and the claim root at `/claim`.
+- the bootstrap Job's pod, created by the Job controller for the chart's Job. It runs `/paseo-session-bootstrap <gid>` from the controller image's repository, as UID `10001` and the session GID, with no capabilities and the claim root at `/claim`.
 
-The policies pin the controller image's repository rather than one tag, and the bootstrap script ships inside that image. Anyone who can push to that repository is therefore trusted with the session data. A new release's controller and bootstrap pods therefore still pass the previous release's policy during an upgrade.
+The chart's session-claim policy trusts the controller image repository, and the bootstrap executable ships inside that image. Treat anyone who can push to that repository as trusted with the session data. A repository match alone does not admit a different command or Pod shape. The policy from a Node.js release checks for the legacy shell command, so the v0.9.0 bootstrap Pod requires the target policy before it starts. Separately managed policies may also pin exact image digests.
 
-Any other pod that references the claim is denied, whether it comes from a workload controller, Argo CD, a Job or a person. Ephemeral containers are always denied on such pods, so `kubectl debug` cannot reach the claim through a sandbox pod's volume. Updates must leave the pod spec unchanged; metadata changes such as finalizer removal stay allowed. If your cluster doesn't use per-controller ServiceAccount credentials, set `controller.profile.admission.replicaSetControllerUsername` and `jobControllerUsername` to the usernames shown in the API server audit log. On Docker backends with guest admission, the Docker guard also admits the bootstrap Job's pod. When upgrading a Docker backend with guest admission from v0.8.1 or earlier, apply the new Docker guard first, because the old one has no rule for the bootstrap Job:
+Any other pod that references the claim is denied, whether it comes from a workload controller, Argo CD, a Job or a person. Ephemeral containers are always denied on such pods, so `kubectl debug` cannot reach the claim through a sandbox pod's volume. Updates must leave the pod spec unchanged. Metadata changes such as finalizer removal stay allowed. If your cluster doesn't use per-controller ServiceAccount credentials, set `controller.profile.admission.replicaSetControllerUsername` and `jobControllerUsername` to the usernames shown in the API server audit log. On Docker backends with guest admission, include the Docker guard in the target policy stage. Its Job rule must also admit the target bootstrap Pod:
 
 ```sh
 helm template <release> <chart> -n <namespace> -f values.yaml --show-only templates/docker-admission.yaml | kubectl apply -f -
@@ -718,7 +722,7 @@ The workspace can't run again until an administrator confirms that the old write
 3. **Preview the release.** The command runs inside the controller pod and changes nothing with `--dry-run`:
 
    ```sh
-   kubectl -n <namespace> exec deploy/<controller> -- node /controller/retire-fenced.mjs --pod <pod> --uid <uid> --dry-run
+   kubectl -n <namespace> exec deploy/<controller> -- /paseo-retire-fenced --pod <pod> --uid <uid> --dry-run
    ```
 
    It refuses a different UID, a pod of another controller, a pod that isn't stuck yet, and a pod the controller can release on its own.
@@ -726,7 +730,7 @@ The workspace can't run again until an administrator confirms that the old write
 4. **Release it.**
 
    ```sh
-   kubectl -n <namespace> exec deploy/<controller> -- node /controller/retire-fenced.mjs --pod <pod> --uid <uid> --confirm-writer-stopped
+   kubectl -n <namespace> exec deploy/<controller> -- /paseo-retire-fenced --pod <pod> --uid <uid> --confirm-writer-stopped
    ```
 
    The command does what a normal stop does. It moves `data/slots/<pod>/<workspace>` back to `data/workspaces/<workspace>` and removes the binding and the empty slot. It stops instead of overwriting an existing `data/workspaces/<workspace>`. Then it releases the finalizer, with UID and resource version preconditions. It never deletes session data. The pod disappears within seconds.

@@ -2,17 +2,14 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
-// The image copies the controller's modules by name; a module missing there only shows up as a
-// controller that never starts.
-test("the image contains every module the controller, Gateway and retire tool import", () => {
-  const copied = new Set(readFileSync(new URL("./Dockerfile", import.meta.url), "utf8").match(/controller\/[\w-]+\.mjs/g)
-    .map((path) => path.slice("controller/".length)));
-  const seen = new Set();
-  const visit = (file) => {
-    if (seen.has(file)) return;
-    seen.add(file);
-    for (const [, name] of readFileSync(new URL(`./${file}`, import.meta.url), "utf8").matchAll(/from "\.\/([\w-]+\.mjs)"/g)) visit(name);
-  };
-  for (const entry of ["server.mjs", "gateway.mjs", "retire-fenced.mjs"]) visit(entry);
-  assert.deepEqual([...seen].filter((file) => !copied.has(file)), []);
+test("the production image packages the Go executables without a Node runtime", () => {
+  const definition = readFileSync(new URL("./Dockerfile", import.meta.url), "utf8");
+  const runtime = definition.slice(definition.indexOf("FROM scratch"));
+  assert.match(runtime, /^FROM scratch$/m);
+  assert.doesNotMatch(runtime, /node|npm|\.mjs/);
+  for (const command of ["controller", "gateway", "mcp-relay", "session-bootstrap", "retire-fenced"]) {
+    assert.ok(definition.includes(`./cmd/${command}`), `missing build target: ${command}`);
+    assert.ok(runtime.includes(`/out/${command} /paseo-${command}`), `missing executable: ${command}`);
+  }
+  assert.match(runtime, /^ENTRYPOINT \["\/paseo-controller"\]$/m);
 });
