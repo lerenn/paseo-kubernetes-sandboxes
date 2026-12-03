@@ -92,6 +92,7 @@ const report = createReporter({
 const crashes = createCrashTracker();
 const staleReplacements = createStaleReplacementQueue(storage.rollingHandoff);
 const rollAssignments = Boolean(sandboxPodRevision());
+if (rollAssignments && !leadershipEnabled) throw new Error("Sandbox release replacement requires controller leadership.");
 
 // A dead workspace pod: report it once, then delete it so the next launch replaces it, unless it was
 // itself a replacement that died within the crash-loop window. Run inside withSandbox(workspace).
