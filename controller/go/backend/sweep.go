@@ -133,29 +133,34 @@ func (c *Controller) sweep(ctx context.Context) error {
 	return nil
 }
 
-func (c *Controller) withLeadership(ctx context.Context, task func(context.Context) error) error {
+func (c *Controller) withLeadership(ctx context.Context, task func(context.Context) error) (bool, error) {
 	if c.leader == nil {
-		return task(ctx)
+		return true, task(ctx)
 	}
 	release, ok := c.leader.EnterMutation(ctx)
 	if !ok {
-		return nil
+		return false, nil
 	}
 	defer release()
-	return task(ctx)
+	return true, task(ctx)
 }
 
 func (c *Controller) runMaintenance(ctx context.Context, label string, interval time.Duration, task func(context.Context) error) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
 	for {
-		if err := c.withLeadership(ctx, task); err != nil && ctx.Err() == nil {
+		entered, err := c.withLeadership(ctx, task)
+		if err != nil && ctx.Err() == nil {
 			c.logError(errors.New(label + ": " + err.Error()))
 		}
+		wait := interval
+		if !entered {
+			wait = time.Second
+		}
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-ticker.C:
+		case <-timer.C:
 		}
 	}
 }

@@ -3,7 +3,6 @@ package backend
 import (
 	"context"
 	"fmt"
-	"log"
 	"sync"
 	"time"
 	"unicode/utf16"
@@ -69,7 +68,7 @@ func (c *Controller) reportPod(pod *leadership.SandboxPod, reason, detail, actio
 	if detail != "" {
 		record["detail"] = detail
 	}
-	log.Print(string(wireJSON(record)))
+	fmt.Println(string(wireJSON(record)))
 	if action == "skipped" {
 		return
 	}
@@ -92,7 +91,7 @@ func (c *Controller) reportPod(pod *leadership.SandboxPod, reason, detail, actio
 }
 
 func (c *Controller) reportCold(call Request, workspace, summary string) {
-	log.Print(string(wireJSON(map[string]string{
+	fmt.Println(string(wireJSON(map[string]string{
 		"msg": "cold start: " + summary, "action": "cold-start", "principal": call.Principal, "profile": call.Profile, "workspace": workspace, "summary": summary,
 	})))
 	c.event(nil, "ColdStart", fmt.Sprintf("Workspace %s (profile %s) started cold: %s.", workspace, call.Profile, summary), "Normal")
@@ -116,7 +115,7 @@ func (c *Controller) reportStuck(pod *leadership.SandboxPod) {
 	}
 	message := fmt.Sprintf("Sandbox pod %s (UID %s) for workspace %s has been Terminating for %d minutes, but Kubernetes has not confirmed that its main container stopped. Its session storage stays bound until an administrator confirms the writer is gone. See docs/setup-advanced.md#recover-a-sandbox-stuck-in-terminating.",
 		pod.Metadata.Name, pod.Metadata.UID, slotWorkspace(pod), *seconds/60)
-	log.Print(message)
+	fmt.Println(message)
 	c.notices.mu.Lock()
 	last := c.notices.stuck[pod.Metadata.UID]
 	if now.Sub(last) >= time.Hour {

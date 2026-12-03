@@ -41,9 +41,13 @@ func loadProfiles(raw map[string]json.RawMessage, owner leadership.Metadata, rel
 		for id, mount := range profile.OptionalMounts {
 			optional[id] = mountMapping{ClaimName: mount.ClaimName, MountPath: mount.MountPath, SubPath: mount.SubPath, Access: mount.Access}
 		}
+		required, err := profile.RequiredMounts()
+		if err != nil {
+			return nil, 0, err
+		}
 		profileRevision, settingsRevision := profile.Revisions()
 		profiles[name] = controllerProfile{
-			info: profile.Info(name), requiredMounts: []any{},
+			info: profile.Info(name), requiredMounts: required,
 			idle: idle, docker: profile.Privileged(), warmCount: profile.WarmPoolCount, immediate: profile.ProfileChange == "immediate",
 			settingsRevision: settingsRevision, profileRevision: profileRevision, mappings: storage.Mappings(), optional: approvedMounts(optional),
 			build: func(podName, principal string, request map[string]json.RawMessage, optional []mountMapping) (podManifest, error) {
