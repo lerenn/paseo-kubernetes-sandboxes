@@ -1,0 +1,472 @@
+package backend
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/lerenn/paseo-kubernetes-sandboxes/controller/leadership"
+)
+
+const (
+	reservationLabel = "paseo.dev/reservation"
+	poolRevision     = "paseo.dev/pool-revision"
+	inventoryTTL     = 30 * time.Second
+)
+
+var reservationID = regexp.MustCompile(`^[a-f0-9]{32}$`)
+
+type reservation struct {
+	id, root, gitDir string
+	claimed          bool
+	request          map[string]json.RawMessage
+	staged           podManifest
+}
+
+type reservationInput struct {
+	ID         string          `json:"id"`
+	Root       string          `json:"root"`
+	GitDir     *string         `json:"gitDir"`
+	Claimed    *bool           `json:"claimed"`
+	Submodules json.RawMessage `json:"submodules"`
+}
+
+type warmProblem struct {
+	Reason string `json:"reason"`
+	Detail string `json:"detail,omitempty"`
+}
+
+type warmInventory struct {
+	principal, name, credential string
+	profile                     controllerProfile
+	reservations                []reservation
+	until                       time.Time
+	replaced, discarded         map[string]warmProblem
+	invalid                     string
+}
+
+type warmPool struct {
+	controller *Controller
+	started    time.Time
+	mu         sync.Mutex
+	inventory  map[string]*warmInventory
+}
+
+func profileKey(principal, name string) string { return string(wireJSON([]string{principal, name})) }
+func (w *warmPool) item(principal, name string) *warmInventory {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.inventory[profileKey(principal, name)]
+}
+func (w *warmPool) set(item *warmInventory) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.inventory[profileKey(item.principal, item.name)] = item
+}
+func (w *warmPool) list(ctx context.Context, principal, filter string) ([]leadership.SandboxPod, error) {
+	return w.controller.client.ListSandboxPods(ctx, managedLabel+"="+managedBy+","+instanceLabel+"="+w.controller.writers.serviceName+
+		","+principalLabel+"="+principal+","+filter)
+}
+func (w *warmPool) assigned(ctx context.Context, principal, workspace string) (*leadership.SandboxPod, error) {
+	pods, err := w.list(ctx, principal, assignmentLabel+"="+workspace)
+	if err != nil {
+		return nil, err
+	}
+	for _, pod := range pods {
+		if w.controller.writers.owns(&pod, principal) {
+			return &pod, nil
+		}
+	}
+	return nil, nil
+}
+
+func validPath(value string) bool {
+	return strings.HasPrefix(value, "/") && !strings.HasSuffix(value, "/") && len(value) <= 4096 &&
+		!strings.ContainsRune(value, 0) && path.Clean(value) == value
+}
+func pathsOverlap(a, b string) bool {
+	return a == b || strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
+}
+
+func decodeReservations(call Request, profile controllerProfile) ([]reservation, error) {
+	var input []reservationInput
+	if err := json.Unmarshal(call.Body["reservations"], &input); err != nil || input == nil || len(input) > 2*profile.warmCount+8 {
+		return nil, errors.New("Invalid warm pool reservations.")
+	}
+	ids, roots := map[string]bool{}, map[string]bool{}
+	unclaimed := 0
+	result := make([]reservation, 0, len(input))
+	for _, entry := range input {
+		if !reservationID.MatchString(entry.ID) || ids[entry.ID] || !validPath(entry.Root) || entry.Claimed == nil {
+			return nil, errors.New("Invalid warm pool reservation.")
+		}
+		ids[entry.ID] = true
+		if roots[entry.Root] {
+			return nil, errors.New("Warm pool reservations must use distinct checkouts.")
+		}
+		roots[entry.Root] = true
+		if !*entry.Claimed {
+			unclaimed++
+		}
+		git := map[string]any{"layout": "none"}
+		request := map[string]json.RawMessage{"root": wireJSON(entry.Root)}
+		gitDir := ""
+		if entry.GitDir != nil {
+			gitDir = *entry.GitDir
+			if !validPath(gitDir) || !strings.HasSuffix(gitDir, "/.git") || pathsOverlap(entry.Root, gitDir) {
+				return nil, errors.New("Invalid warm pool reservation.")
+			}
+			git = map[string]any{"layout": "linked", "parked": true, "admin": entry.ID}
+			if len(entry.Submodules) > 0 && string(entry.Submodules) != "null" {
+				git["submodules"] = entry.Submodules
+			}
+			request["gitDir"] = wireJSON(gitDir)
+		}
+		if ssh := call.Body["ssh"]; len(ssh) > 0 {
+			request["ssh"] = ssh
+		}
+		request["git"] = wireJSON(git)
+		manifest, err := profile.build("sbx-"+entry.ID, call.Principal, request, nil)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, reservation{id: entry.ID, root: entry.Root, gitDir: gitDir, claimed: *entry.Claimed, request: request, staged: manifest})
+	}
+	if unclaimed > profile.warmCount {
+		return nil, errors.New("More unclaimed reservations than the profile's warmPoolCount.")
+	}
+	return result, nil
+}
+
+func (w *warmPool) revision(current *warmInventory, credential string) (string, map[string]string, []mountMapping) {
+	if credential == "" {
+		credential = current.credential
+	}
+	selected := w.controller.mounts.effective(current.principal, current.name, current.profile.optional)
+	shape := "git-protection-2"
+	if w.controller.releaseRevision != "" {
+		shape += ":" + w.controller.releaseRevision
+	}
+	base := revision([]string{current.profile.profileRevision, credential})
+	short := func(value string) string { return revision([]string{value})[:16] }
+	return revision([]any{base, selected, shape}), map[string]string{
+		"paseo.dev/rev-profile":     short(current.profile.profileRevision),
+		"paseo.dev/rev-credentials": short(credential),
+		"paseo.dev/rev-mounts":      short(string(wireJSON(selected))),
+		"paseo.dev/rev-shape":       shape,
+	}, selected
+}
+
+func checkoutMismatch(pod *leadership.SandboxPod, desired podManifest) []string {
+	fields := []struct{ annotation, name string }{
+		{worktreeAnnotation, "worktree"}, {repositoryAnnotation, "repository"}, {gitLayoutAnnotation, "git-layout"},
+		{gitAdminAnnotation, "git-admin"}, {sshAnnotation, "ssh-files"}, {submodulesAnnotation, "git-submodules"},
+	}
+	var mismatches []string
+	for _, field := range fields {
+		actual, exists := pod.Metadata.Annotations[field.annotation]
+		want := desired.annotations[field.annotation]
+		if field.annotation == gitAdminAnnotation {
+			if desired.annotations[gitLayoutAnnotation] == "linked" && (!exists || !sameGitAdmin(actual, want)) {
+				mismatches = append(mismatches, field.name)
+			}
+		} else if !exists || actual != want {
+			mismatches = append(mismatches, field.name)
+		}
+	}
+	return mismatches
+}
+
+func warmMismatch(pod *leadership.SandboxPod, desired podManifest, revision string, wanted map[string]string) *warmProblem {
+	if pod.Metadata.DeletionTimestamp != nil || slices.Contains([]string{"Failed", "Succeeded"}, pod.Status.Phase) {
+		detail := strings.Trim(strings.Join([]string{pod.Status.Phase, pod.Status.Reason}, "/"), "/")
+		if pod.Metadata.DeletionTimestamp != nil {
+			detail = "deleting"
+		}
+		return &warmProblem{Reason: "pod-not-live", Detail: detail}
+	}
+	if fields := checkoutMismatch(pod, desired); len(fields) > 0 {
+		return &warmProblem{Reason: "checkout-mismatch", Detail: strings.Join(fields, ", ")}
+	}
+	if pod.Metadata.Annotations[poolRevision] != revision {
+		changes := []struct{ key, name string }{
+			{"paseo.dev/rev-profile", "profile"}, {"paseo.dev/rev-credentials", "credentials/provider files"},
+			{"paseo.dev/rev-mounts", "optional mounts"}, {"paseo.dev/rev-shape", "pod shape"},
+		}
+		changed := []string{}
+		for _, change := range changes {
+			actual, exists := pod.Metadata.Annotations[change.key]
+			if !exists {
+				return &warmProblem{Reason: "revision-mismatch", Detail: "built by an older controller"}
+			}
+			if actual != wanted[change.key] {
+				changed = append(changed, change.name)
+			}
+		}
+		detail := "built by an older controller"
+		if len(changed) > 0 {
+			detail = strings.Join(changed, ", ") + " changed"
+		}
+		return &warmProblem{Reason: "revision-mismatch", Detail: detail}
+	}
+	return nil
+}
+
+func (w *warmPool) reconcile(ctx context.Context, current *warmInventory) (map[string]string, error) {
+	c := w.controller
+	rev, components, selected := w.revision(current, "")
+	valid := current.until.After(time.Now())
+	pending := map[string]reservation{}
+	if valid {
+		for _, entry := range current.reservations {
+			pending[entry.id] = entry
+		}
+	}
+	states := map[string]string{}
+	pods, err := w.list(ctx, current.principal, poolLabel+"="+current.name)
+	if err != nil {
+		return nil, err
+	}
+	for _, pod := range pods {
+		if !c.writers.owns(&pod, current.principal) || pod.Metadata.DeletionTimestamp != nil {
+			continue
+		}
+		id := pod.Metadata.Labels[reservationLabel]
+		entry, found := pending[id]
+		if pod.Metadata.Labels[assignmentLabel] != "" {
+			if found {
+				states[id] = "assigned"
+			}
+			delete(pending, id)
+			continue
+		}
+		var problem *warmProblem
+		switch {
+		case current.invalid != "":
+			problem = &warmProblem{Reason: "inventory-invalid", Detail: current.invalid}
+		case !valid:
+			problem = &warmProblem{Reason: "inventory-expired"}
+		case !found:
+			problem = &warmProblem{Reason: "reservation-gone"}
+		default:
+			problem = warmMismatch(&pod, entry.staged, rev, components)
+		}
+		if problem == nil {
+			states[id] = "starting"
+			if podStatus(&pod).Ready {
+				states[id] = "ready"
+			}
+			delete(pending, id)
+			continue
+		}
+		if err := c.client.DeleteSandbox(ctx, &pod, true); err != nil {
+			if errors.Is(err, leadership.ErrConflict) {
+				continue
+			}
+			return nil, err
+		}
+		if found {
+			current.discarded[id] = *problem
+		}
+	}
+	for _, entry := range current.reservations {
+		if _, ok := pending[entry.id]; !ok || entry.claimed {
+			continue
+		}
+		random := make([]byte, 16)
+		if _, err := rand.Read(random); err != nil {
+			return nil, err
+		}
+		manifest, err := current.profile.build("sbx-"+hex.EncodeToString(random), current.principal, entry.request, selected)
+		if err != nil {
+			return nil, err
+		}
+		manifest.labels[poolLabel], manifest.labels[reservationLabel] = current.name, entry.id
+		manifest.annotations[poolRevision] = rev
+		for field, value := range components {
+			manifest.annotations[field] = value
+		}
+		if _, err := c.createWithSlot(ctx, manifest); err != nil {
+			return nil, err
+		}
+		states[entry.id] = "starting"
+		if old, ok := current.discarded[entry.id]; ok {
+			current.replaced[entry.id] = old
+			delete(current.discarded, entry.id)
+		}
+	}
+	return states, nil
+}
+
+func (w *warmPool) publish(ctx context.Context, call Request, profile controllerProfile) (any, error) {
+	release, err := w.controller.profileLocks.acquire(ctx, profileKey(call.Principal, call.Profile))
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	current := &warmInventory{principal: call.Principal, name: call.Profile, profile: profile, replaced: make(map[string]warmProblem), discarded: make(map[string]warmProblem)}
+	var decodeErr error
+	if json.Unmarshal(call.Body["credentialRevision"], &current.credential) != nil || !tokenHash.MatchString(current.credential) {
+		decodeErr = errors.New("Invalid provider revision.")
+	} else {
+		current.reservations, decodeErr = decodeReservations(call, profile)
+	}
+	if decodeErr != nil {
+		current.invalid = limitMessage(decodeErr.Error())
+		w.set(current)
+		_, _ = w.reconcile(ctx, current)
+		return nil, &Refusal{Status: 400, Message: decodeErr.Error()}
+	}
+	if previous := w.item(call.Principal, call.Profile); previous != nil {
+		current.replaced, current.discarded = previous.replaced, previous.discarded
+	}
+	current.until = time.Now().Add(inventoryTTL)
+	w.set(current)
+	states, err := w.reconcile(ctx, current)
+	if err != nil {
+		return nil, &Refusal{Status: 503, Message: "Could not reconcile the warm pool."}
+	}
+	result := make([]map[string]any, 0, len(current.reservations))
+	published := map[string]bool{}
+	for _, entry := range current.reservations {
+		state := states[entry.id]
+		if state == "" {
+			state = "absent"
+		}
+		body := map[string]any{"id": entry.id, "state": state}
+		if problem, ok := current.replaced[entry.id]; ok {
+			body["replaced"] = problem
+		}
+		result = append(result, body)
+		published[entry.id] = true
+	}
+	clear(current.replaced)
+	for id := range current.discarded {
+		if !published[id] {
+			delete(current.discarded, id)
+		}
+	}
+	return map[string]any{"reservations": result}, nil
+}
+
+func (w *warmPool) claim(ctx context.Context, call Request, profile controllerProfile, workspace string, desired podManifest, credential string) (*leadership.SandboxPod, string, error) {
+	release, err := w.controller.profileLocks.acquire(ctx, profileKey(call.Principal, call.Profile))
+	if err != nil {
+		return nil, "", err
+	}
+	defer release()
+	existing, err := w.assigned(ctx, call.Principal, workspace)
+	if existing != nil || err != nil {
+		return existing, "", err
+	}
+	current := w.item(call.Principal, call.Profile)
+	switch {
+	case current == nil:
+		return nil, "the Paseo daemon has not published a warm pool since the controller started", nil
+	case current.invalid != "":
+		return nil, "the Paseo daemon published an invalid warm pool (" + current.invalid + ")", nil
+	case !current.until.After(time.Now()):
+		return nil, "the Paseo daemon has not refreshed its warm pool recently", nil
+	}
+	rev, components, _ := w.revision(current, credential)
+	pods, err := w.list(ctx, call.Principal, poolLabel+"="+call.Profile+",!"+assignmentLabel)
+	if err != nil {
+		return nil, "", err
+	}
+	summary := "no warm pod was available for this profile"
+	own := ""
+	for _, pod := range pods {
+		if !w.controller.writers.owns(&pod, call.Principal) {
+			continue
+		}
+		summary = "no warm pod was built for this checkout"
+		candidates := slices.ContainsFunc(current.reservations, func(entry reservation) bool { return entry.id == pod.Metadata.Labels[reservationLabel] })
+		problem := warmMismatch(&pod, desired, rev, components)
+		if !candidates {
+			problem = &warmProblem{Reason: "reservation-gone"}
+		}
+		if problem != nil {
+			fields := checkoutMismatch(&pod, desired)
+			onlyFlexible := true
+			for _, field := range fields {
+				onlyFlexible = onlyFlexible && (field == "ssh-files" || field == "git-submodules")
+			}
+			if onlyFlexible && own == "" {
+				own = fmt.Sprintf("%s (%s)", problem.Reason, problem.Detail)
+			}
+			continue
+		}
+		claimed, err := w.controller.client.ClaimSandbox(ctx, &pod, map[string]string{assignmentLabel: workspace}, nil)
+		if err == nil && claimed != nil {
+			return claimed, "", nil
+		}
+		if errors.Is(err, leadership.ErrConflict) || (err == nil && claimed == nil) {
+			own = "another launch claimed the warm pod"
+			continue
+		}
+		got, lookupErr := w.assigned(ctx, call.Principal, workspace)
+		if lookupErr != nil || got != nil {
+			return got, "", lookupErr
+		}
+		return nil, "the warm claim failed (" + limitMessage(err.Error()) + ")", nil
+	}
+	if own != "" {
+		summary = own
+	}
+	return nil, summary, nil
+}
+
+func (w *warmPool) tick(ctx context.Context) error {
+	c := w.controller
+	if time.Since(w.started) > inventoryTTL {
+		selector := managedLabel + "=" + managedBy + "," + instanceLabel + "=" + c.writers.serviceName + "," + poolLabel + ",!" + assignmentLabel
+		pods, err := c.client.ListSandboxPods(ctx, selector)
+		if err != nil {
+			return err
+		}
+		for _, pod := range pods {
+			principal, name := pod.Metadata.Labels[principalLabel], pod.Metadata.Labels[poolLabel]
+			if name == "" || pod.Metadata.DeletionTimestamp != nil || !c.writers.owns(&pod, principal) {
+				continue
+			}
+			release, err := c.profileLocks.acquire(ctx, profileKey(principal, name))
+			if err != nil {
+				return err
+			}
+			if w.item(principal, name) == nil {
+				err = c.client.DeleteSandbox(ctx, &pod, true)
+			}
+			release()
+			if err != nil && !errors.Is(err, leadership.ErrConflict) {
+				return err
+			}
+		}
+	}
+	w.mu.Lock()
+	items := make([][2]string, 0, len(w.inventory))
+	for _, item := range w.inventory {
+		items = append(items, [2]string{item.principal, item.name})
+	}
+	w.mu.Unlock()
+	for _, key := range items {
+		release, err := c.profileLocks.acquire(ctx, profileKey(key[0], key[1]))
+		if err != nil {
+			return err
+		}
+		_, err = w.reconcile(ctx, w.item(key[0], key[1]))
+		release()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}

@@ -42,7 +42,10 @@ type SandboxPod struct {
 	Spec struct {
 		NodeName   string `json:"nodeName"`
 		Containers []struct {
-			Name      string `json:"name"`
+			Name string `json:"name"`
+			Env  []struct {
+				Name string `json:"name"`
+			} `json:"env"`
 			Resources struct {
 				Limits map[string]string `json:"limits"`
 			} `json:"resources"`
@@ -199,4 +202,50 @@ func (k *KubeClient) deleteResource(ctx context.Context, path string, meta Metad
 	var result json.RawMessage
 	_, err := k.request(ctx, http.MethodDelete, path, input, &result)
 	return err
+}
+
+type ConfigMap struct {
+	Metadata Metadata          `json:"metadata"`
+	Data     map[string]string `json:"data"`
+}
+
+func (k *KubeClient) GetConfigMap(ctx context.Context, name string) (*ConfigMap, error) {
+	var record ConfigMap
+	found, err := k.request(ctx, http.MethodGet, k.path("/api/v1", "configmaps", name), nil, &record)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, errors.New("Kubernetes ConfigMap not found")
+	}
+	return &record, nil
+}
+
+func (k *KubeClient) UpdateConfigMap(ctx context.Context, record *ConfigMap, data map[string]string) (*ConfigMap, error) {
+	meta := record.Metadata
+	if meta.Name == "" || meta.ResourceVersion == "" {
+		return nil, errors.New("missing Kubernetes ConfigMap identity for update")
+	}
+	patch := map[string]any{"metadata": map[string]string{"resourceVersion": meta.ResourceVersion}, "data": data}
+	var updated ConfigMap
+	found, err := k.requestWithType(ctx, http.MethodPatch, k.path("/api/v1", "configmaps", meta.Name), patch, &updated, "application/merge-patch+json")
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, errors.New("Kubernetes ConfigMap not found")
+	}
+	return &updated, nil
+}
+
+func (k *KubeClient) Service(ctx context.Context, name string) (Metadata, error) {
+	var service struct{ Metadata Metadata }
+	found, err := k.request(ctx, http.MethodGet, k.path("/api/v1", "services", name), nil, &service)
+	if err != nil {
+		return Metadata{}, err
+	}
+	if !found || service.Metadata.UID == "" {
+		return Metadata{}, errors.New("Kubernetes controller Service not found")
+	}
+	return service.Metadata, nil
 }
