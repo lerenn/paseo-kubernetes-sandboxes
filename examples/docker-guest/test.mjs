@@ -742,6 +742,12 @@ if (generated) {
     { name: "POD_UID", valueFrom: { fieldRef: { fieldPath: "metadata.uid" } } },
   );
   await eventually(() => dryRun(rolling, { user: replicasetController }));
+  const stamped = structuredClone(rolling);
+  stamped.spec.containers[0].env.push({ name: "PASEO_SANDBOX_POD_REVISION", value: "a".repeat(64) });
+  dryRun(stamped, { user: replicasetController });
+  const wrongRevision = structuredClone(stamped);
+  wrongRevision.spec.containers[0].env.at(-1).value = "not-a-chart-revision";
+  dryRun(wrongRevision, { user: replicasetController, denied: policyDenial });
   const wrongIdentity = structuredClone(rolling);
   wrongIdentity.spec.containers[0].env.at(-1).valueFrom.fieldRef.fieldPath = "metadata.namespace";
   dryRun(wrongIdentity, { user: replicasetController, denied: policyDenial });
