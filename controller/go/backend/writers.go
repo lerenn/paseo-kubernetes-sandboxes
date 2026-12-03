@@ -1,0 +1,218 @@
+package backend
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/lerenn/paseo-kubernetes-sandboxes/controller/leadership"
+	"github.com/lerenn/paseo-kubernetes-sandboxes/controller/sessionstorage"
+)
+
+const (
+	managedLabel    = "app.kubernetes.io/managed-by"
+	instanceLabel   = "app.kubernetes.io/instance"
+	principalLabel  = "paseo.dev/principal"
+	assignmentLabel = "paseo.dev/assignment"
+	poolLabel       = "paseo.dev/pool"
+	managedBy       = "paseo-sandbox-controller"
+)
+
+type sandboxClient interface {
+	GetSandbox(context.Context, string) (*leadership.SandboxPod, error)
+	ListSandboxPods(context.Context, string) ([]leadership.SandboxPod, error)
+	RemoveSandboxFinalizer(context.Context, *leadership.SandboxPod, string) error
+}
+
+type sessionSlots interface {
+	Retire(string, string) error
+	UnboundOrphans(map[string]bool) ([]string, error)
+	IsCreating(string) bool
+}
+
+type workspaceLock struct {
+	permit     chan struct{}
+	references int
+}
+
+type workspaceLocks struct {
+	mu      sync.Mutex
+	entries map[string]*workspaceLock
+}
+
+func (l *workspaceLocks) acquire(ctx context.Context, workspace string) (func(), error) {
+	l.mu.Lock()
+	if l.entries == nil {
+		l.entries = make(map[string]*workspaceLock)
+	}
+	entry := l.entries[workspace]
+	if entry == nil {
+		entry = &workspaceLock{permit: make(chan struct{}, 1)}
+		l.entries[workspace] = entry
+	}
+	entry.references++
+	l.mu.Unlock()
+
+	unref := func() {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		entry.references--
+		if entry.references == 0 {
+			delete(l.entries, workspace)
+		}
+	}
+	select {
+	case entry.permit <- struct{}{}:
+		return func() {
+			<-entry.permit
+			unref()
+		}, nil
+	case <-ctx.Done():
+		unref()
+		return nil, ctx.Err()
+	}
+}
+
+type writerManager struct {
+	serviceName, serviceUID string
+	client                  sandboxClient
+	slots                   sessionSlots
+	locks                   *workspaceLocks
+	draining                func(string) bool
+}
+
+func (m *writerManager) owns(pod *leadership.SandboxPod, principal string) bool {
+	labels := pod.Metadata.Labels
+	if m.serviceUID == "" || labels[managedLabel] != managedBy || labels[instanceLabel] != m.serviceName ||
+		labels[principalLabel] != principal {
+		return false
+	}
+	for _, owner := range pod.Metadata.Owners {
+		if owner.UID == m.serviceUID {
+			return true
+		}
+	}
+	return false
+}
+
+func slotWorkspace(pod *leadership.SandboxPod) string {
+	labels := pod.Metadata.Labels
+	if name, ok := labels[assignmentLabel]; ok {
+		return name
+	}
+	if labels[poolLabel] != "" {
+		return ""
+	}
+	return pod.Metadata.Name
+}
+
+func canRetireStorage(pod *leadership.SandboxPod) bool {
+	if pod.Metadata.DeletionTimestamp == nil {
+		return false
+	}
+	for _, finalizer := range pod.Metadata.Finalizers {
+		if finalizer == sessionstorage.Finalizer {
+			return (pod.Metadata.Labels[poolLabel] != "" && pod.Metadata.Labels[assignmentLabel] == "") || pod.SessionWriterStopped()
+		}
+	}
+	return false
+}
+
+func stuckTerminatingSeconds(pod *leadership.SandboxPod, now time.Time) *int {
+	if pod.Metadata.DeletionTimestamp == nil || pod.SessionWriterStopped() || slotWorkspace(pod) == "" {
+		return nil
+	}
+	for _, finalizer := range pod.Metadata.Finalizers {
+		if finalizer == sessionstorage.Finalizer {
+			if age := now.Sub(*pod.Metadata.DeletionTimestamp); age >= 10*time.Minute {
+				seconds := int(age / time.Second)
+				return &seconds
+			}
+			break
+		}
+	}
+	return nil
+}
+
+func (m *writerManager) busy(workspace string) bool {
+	return m.draining != nil && m.draining(workspace)
+}
+
+func (m *writerManager) retireCandidate(ctx context.Context, candidate *leadership.SandboxPod) error {
+	workspace := slotWorkspace(candidate)
+	key := workspace
+	if key == "" {
+		key = candidate.Metadata.Name
+	}
+	if m.busy(key) {
+		return nil
+	}
+	release, err := m.locks.acquire(ctx, key)
+	if err != nil {
+		return err
+	}
+	defer release()
+	current, err := m.client.GetSandbox(ctx, candidate.Metadata.Name)
+	if err != nil || current == nil {
+		return err
+	}
+	if current.Metadata.UID != candidate.Metadata.UID || slotWorkspace(current) != workspace ||
+		!m.owns(current, current.Metadata.Labels[principalLabel]) || !canRetireStorage(current) || m.busy(key) {
+		return nil
+	}
+	if err := m.slots.Retire(current.Metadata.Name, workspace); err != nil {
+		return err
+	}
+	return m.client.RemoveSandboxFinalizer(ctx, current, sessionstorage.Finalizer)
+}
+
+func (m *writerManager) collectOrphan(ctx context.Context, name string) error {
+	if m.busy(name) {
+		return nil
+	}
+	release, err := m.locks.acquire(ctx, name)
+	if err != nil {
+		return err
+	}
+	defer release()
+	pod, err := m.client.GetSandbox(ctx, name)
+	if err != nil || pod != nil {
+		return err
+	}
+	if m.slots.IsCreating(name) || m.busy(name) {
+		return nil
+	}
+	return m.slots.Retire(name, "")
+}
+
+// retireWriters must run inside a leader mutation permit. Pod absence alone
+// never releases an assigned writer. Only slots without a binding can be GC'd.
+func (m *writerManager) retireWriters(ctx context.Context, advanceReplacements func() error) error {
+	selector := strings.Join([]string{managedLabel + "=" + managedBy, instanceLabel + "=" + m.serviceName}, ",")
+	pods, err := m.client.ListSandboxPods(ctx, selector)
+	if err != nil {
+		return err
+	}
+	live := make(map[string]bool, len(pods))
+	var problems []error
+	for i := range pods {
+		pod := &pods[i]
+		live[pod.Metadata.Name] = true
+		if canRetireStorage(pod) {
+			problems = append(problems, m.retireCandidate(ctx, pod))
+		}
+	}
+	if err := advanceReplacements(); err != nil {
+		return errors.Join(append(problems, err)...)
+	}
+	orphans, err := m.slots.UnboundOrphans(live)
+	if err != nil {
+		return errors.Join(append(problems, err)...)
+	}
+	for _, orphan := range orphans {
+		problems = append(problems, m.collectOrphan(ctx, orphan))
+	}
+	return errors.Join(problems...)
+}

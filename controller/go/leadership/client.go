@@ -18,10 +18,11 @@ import (
 )
 
 type Owner struct {
+	APIVersion string `json:"apiVersion,omitempty"`
 	UID        string `json:"uid"`
 	Name       string `json:"name"`
 	Kind       string `json:"kind"`
-	Controller bool   `json:"controller"`
+	Controller bool   `json:"controller,omitempty"`
 }
 
 type Metadata struct {
@@ -29,6 +30,7 @@ type Metadata struct {
 	UID               string            `json:"uid,omitempty"`
 	ResourceVersion   string            `json:"resourceVersion,omitempty"`
 	Annotations       map[string]string `json:"annotations,omitempty"`
+	Labels            map[string]string `json:"labels,omitempty"`
 	Owners            []Owner           `json:"ownerReferences,omitempty"`
 	DeletionTimestamp *time.Time        `json:"deletionTimestamp,omitempty"`
 }
@@ -55,10 +57,10 @@ type Lease struct {
 	Metadata   Metadata `json:"metadata"`
 	Spec       struct {
 		Holder          string `json:"holderIdentity"`
-		DurationSeconds int    `json:"leaseDurationSeconds"`
+		DurationSeconds int    `json:"leaseDurationSeconds,omitempty"`
 		Acquired        string `json:"acquireTime,omitempty"`
-		Renewed         string `json:"renewTime"`
-		Transitions     int    `json:"leaseTransitions"`
+		Renewed         string `json:"renewTime,omitempty"`
+		Transitions     int    `json:"leaseTransitions,omitempty"`
 	} `json:"spec"`
 }
 
@@ -157,6 +159,10 @@ func (k *KubeClient) path(api, resource, name string) string {
 }
 
 func (k *KubeClient) request(ctx context.Context, method, path string, input, result any) (bool, error) {
+	return k.requestWithType(ctx, method, path, input, result, "application/json")
+}
+
+func (k *KubeClient) requestWithType(ctx context.Context, method, path string, input, result any, contentType string) (bool, error) {
 	token, err := os.ReadFile(k.tokenFile)
 	if err != nil {
 		return false, err
@@ -174,8 +180,9 @@ func (k *KubeClient) request(ctx context.Context, method, path string, input, re
 		return false, err
 	}
 	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(token)))
+	req.Header.Set("Accept", "application/json")
 	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Content-Type", contentType)
 	}
 	resp, err := k.http.Do(req)
 	if err != nil {
@@ -188,7 +195,14 @@ func (k *KubeClient) request(ctx context.Context, method, path string, input, re
 	case resp.StatusCode == http.StatusConflict:
 		return false, ErrConflict
 	case resp.StatusCode < 200 || resp.StatusCode >= 300:
-		return false, fmt.Errorf("Kubernetes API %s returned %d", method, resp.StatusCode)
+		failure := &APIError{Method: method, Status: resp.StatusCode}
+		if resp.StatusCode == http.StatusForbidden {
+			data, _ := io.ReadAll(io.LimitReader(resp.Body, 16_385))
+			if len(data) <= 16_384 {
+				failure.AuthorizationDenied = isPodAuthorizationDenial(data)
+			}
+		}
+		return false, failure
 	default:
 		if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(result); err != nil {
 			return false, err

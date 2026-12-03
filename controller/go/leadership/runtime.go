@@ -22,6 +22,7 @@ type Config struct {
 	Client                     Client
 	LeaseName, PodName, PodUID string
 	PrepareToLead              func() error
+	EnableDrainRecords         bool
 	Now                        func() time.Time
 	LogError                   func(error)
 }
@@ -38,6 +39,8 @@ type Runtime struct {
 	verified, prepared  bool
 	preparedEpoch       int
 	offer               *candidate
+	drain               *workspaceDrain
+	relinquished        bool
 }
 
 type candidate struct {
@@ -65,7 +68,15 @@ func New(config Config) (*Runtime, error) {
 	if config.LogError == nil {
 		config.LogError = func(error) {}
 	}
-	return &Runtime{Config: config, wake: make(chan struct{}, 1), stopped: make(chan struct{})}, nil
+	runtime := &Runtime{Config: config, wake: make(chan struct{}, 1), stopped: make(chan struct{})}
+	if config.EnableDrainRecords {
+		client, ok := config.Client.(drainClient)
+		if !ok {
+			return nil, errors.New("controller leadership requires workspace drain Lease access")
+		}
+		runtime.drain = newWorkspaceDrain(runtime, client)
+	}
+	return runtime, nil
 }
 
 func (r *Runtime) Accepting() bool {
@@ -180,8 +191,13 @@ func (r *Runtime) step(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	owns := current != nil && current.Spec.Holder == r.PodUID
+	if !owns && r.relinquished && r.drain != nil && r.drain.dirty() {
+		if err := r.drain.publish(ctx, false); err != nil {
+			return false, err
+		}
+	}
 	if !owns && r.isStopping() {
-		return true, nil
+		return r.drain == nil || !r.drain.activeOrDirty(), nil
 	}
 	now := r.Now()
 	if !owns {
@@ -250,6 +266,17 @@ func (r *Runtime) step(ctx context.Context) (bool, error) {
 		}
 		r.prepared, r.preparedEpoch = true, current.Spec.Transitions
 	}
+	if r.drain != nil {
+		if err := r.drain.refresh(ctx); err != nil {
+			return false, err
+		}
+		if r.relinquished {
+			if err := r.drain.publish(ctx, true); err != nil {
+				return false, err
+			}
+		}
+	}
+	r.relinquished = false
 	r.mu.Lock()
 	r.accepting = !r.stopping
 	r.mu.Unlock()
@@ -311,6 +338,11 @@ func (r *Runtime) yield(ctx context.Context, current *Lease, offer *candidate) (
 	if active > 0 {
 		return false, nil
 	}
+	if r.drain != nil {
+		if err := r.drain.publish(ctx, false); err != nil {
+			return false, err
+		}
+	}
 	next := copiedLease(current, r.LeaseName)
 	next.Spec.Holder, next.Spec.Renewed = "", microTime(r.Now())
 	delete(next.Metadata.Annotations, candidateAnnotation)
@@ -327,7 +359,8 @@ func (r *Runtime) yield(ctx context.Context, current *Lease, offer *candidate) (
 		return false, err
 	}
 	r.prepared = false
-	return stopping, nil
+	r.relinquished = true
+	return stopping && (r.drain == nil || !r.drain.activeOrDirty()), nil
 }
 
 func (r *Runtime) validateCandidate(ctx context.Context, oldName, oldUID, nextName, nextUID string) (int, bool, error) {

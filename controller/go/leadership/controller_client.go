@@ -1,0 +1,202 @@
+package leadership
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"regexp"
+	"slices"
+)
+
+type APIError struct {
+	Method              string
+	Status              int
+	AuthorizationDenied bool
+}
+
+func (e *APIError) Error() string {
+	return fmt.Sprintf("Kubernetes API %s returned %d", e.Method, e.Status)
+}
+
+var podAuthorizationDenial = regexp.MustCompile(`: User "[^"]+" cannot (?:get|create|delete|list|patch) resource "pods" in API group "" in the namespace "[^"]+"(?:$|:)`)
+
+func isPodAuthorizationDenial(data []byte) bool {
+	var status struct {
+		Kind    string
+		Reason  string
+		Message string
+	}
+	return json.Unmarshal(data, &status) == nil && status.Kind == "Status" &&
+		status.Reason == "Forbidden" && podAuthorizationDenial.MatchString(status.Message)
+}
+
+type SandboxPod struct {
+	Metadata struct {
+		Metadata
+		Labels     map[string]string `json:"labels"`
+		Finalizers []string          `json:"finalizers"`
+	} `json:"metadata"`
+	Spec struct {
+		NodeName   string `json:"nodeName"`
+		Containers []struct {
+			Name      string `json:"name"`
+			Resources struct {
+				Limits map[string]string `json:"limits"`
+			} `json:"resources"`
+		} `json:"containers"`
+	} `json:"spec"`
+	Status struct {
+		Phase      string `json:"phase"`
+		Reason     string `json:"reason"`
+		Message    string `json:"message"`
+		Conditions []struct {
+			Type   string `json:"type"`
+			Status string `json:"status"`
+		} `json:"conditions"`
+		ContainerStatuses     []ContainerStatus `json:"containerStatuses"`
+		InitContainerStatuses []ContainerStatus `json:"initContainerStatuses"`
+	} `json:"status"`
+}
+
+type ContainerStatus struct {
+	Name        string `json:"name"`
+	ContainerID string `json:"containerID"`
+	State       struct {
+		Terminated *struct {
+			ExitCode    int    `json:"exitCode"`
+			Reason      string `json:"reason"`
+			ContainerID string `json:"containerID"`
+			FinishedAt  string `json:"finishedAt"`
+		} `json:"terminated"`
+	} `json:"state"`
+}
+
+// SessionWriterStopped requires kubelet termination evidence once a Pod was assigned to a node.
+func (p SandboxPod) SessionWriterStopped() bool {
+	if p.Metadata.DeletionTimestamp == nil {
+		return false
+	}
+	if p.Spec.NodeName == "" {
+		return true
+	}
+	for _, container := range p.Status.ContainerStatuses {
+		if container.Name == "main" {
+			terminated := container.State.Terminated
+			return terminated != nil && terminated.Reason != "ContainerStatusUnknown" &&
+				(terminated.ContainerID != "" || container.ContainerID != "")
+		}
+	}
+	return false
+}
+
+func (k *KubeClient) GetSandbox(ctx context.Context, name string) (*SandboxPod, error) {
+	var pod SandboxPod
+	found, err := k.request(ctx, http.MethodGet, k.path("/api/v1", "pods", name), nil, &pod)
+	if !found || err != nil {
+		return nil, err
+	}
+	return &pod, nil
+}
+
+func (k *KubeClient) CreateSandbox(ctx context.Context, manifest any) (*SandboxPod, error) {
+	var pod SandboxPod
+	found, err := k.request(ctx, http.MethodPost, k.path("/api/v1", "pods", ""), manifest, &pod)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, errors.New("Kubernetes Pod collection not found")
+	}
+	return &pod, nil
+}
+
+func (k *KubeClient) ListSandboxPods(ctx context.Context, selector string) ([]SandboxPod, error) {
+	return listResource[SandboxPod](ctx, k, k.path("/api/v1", "pods", ""), selector)
+}
+
+func (k *KubeClient) ListLeases(ctx context.Context, selector string) ([]Lease, error) {
+	return listResource[Lease](ctx, k, k.path("/apis/coordination.k8s.io/v1", "leases", ""), selector)
+}
+
+func listResource[T any](ctx context.Context, client *KubeClient, path, selector string) ([]T, error) {
+	query := url.Values{"labelSelector": {selector}, "limit": {"100"}}
+	var items []T
+	for {
+		var page struct {
+			Items    []T
+			Metadata struct {
+				Continue string
+			}
+		}
+		found, err := client.request(ctx, http.MethodGet, path+"?"+query.Encode(), nil, &page)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			return nil, errors.New("Kubernetes resource collection not found")
+		}
+		items = append(items, page.Items...)
+		if page.Metadata.Continue == "" {
+			return items, nil
+		}
+		query.Set("continue", page.Metadata.Continue)
+	}
+}
+
+func (k *KubeClient) ClaimSandbox(ctx context.Context, pod *SandboxPod, labels, annotations map[string]string) (*SandboxPod, error) {
+	return k.patchSandbox(ctx, pod, map[string]any{"labels": labels, "annotations": annotations})
+}
+
+func (k *KubeClient) RemoveSandboxFinalizer(ctx context.Context, pod *SandboxPod, finalizer string) error {
+	remaining := slices.DeleteFunc(slices.Clone(pod.Metadata.Finalizers), func(value string) bool { return value == finalizer })
+	_, err := k.patchSandbox(ctx, pod, map[string]any{"finalizers": remaining})
+	return err
+}
+
+func (k *KubeClient) patchSandbox(ctx context.Context, pod *SandboxPod, metadata map[string]any) (*SandboxPod, error) {
+	if pod.Metadata.Name == "" || pod.Metadata.UID == "" || pod.Metadata.ResourceVersion == "" {
+		return nil, errors.New("missing Kubernetes Pod identity for update")
+	}
+	metadata["uid"] = pod.Metadata.UID
+	metadata["resourceVersion"] = pod.Metadata.ResourceVersion
+	var updated SandboxPod
+	found, err := k.requestWithType(ctx, http.MethodPatch, k.path("/api/v1", "pods", pod.Metadata.Name),
+		map[string]any{"metadata": metadata}, &updated, "application/merge-patch+json")
+	if !found || err != nil {
+		return nil, err
+	}
+	return &updated, nil
+}
+
+func (k *KubeClient) DeleteSandbox(ctx context.Context, pod *SandboxPod, compareVersion bool) error {
+	meta := pod.Metadata.Metadata
+	if meta.Name == "" || meta.UID == "" || (compareVersion && meta.ResourceVersion == "") {
+		return errors.New("missing Kubernetes Pod identity for deletion")
+	}
+	if !compareVersion {
+		meta.ResourceVersion = ""
+	}
+	return k.deleteResource(ctx, k.path("/api/v1", "pods", meta.Name), meta)
+}
+
+func (k *KubeClient) DeleteLease(ctx context.Context, lease *Lease) error {
+	meta := lease.Metadata
+	if meta.Name == "" || meta.UID == "" || meta.ResourceVersion == "" {
+		return errors.New("missing Kubernetes Lease identity for deletion")
+	}
+	return k.deleteResource(ctx, k.path("/apis/coordination.k8s.io/v1", "leases", meta.Name), meta)
+}
+
+func (k *KubeClient) deleteResource(ctx context.Context, path string, meta Metadata) error {
+	preconditions := map[string]string{"uid": meta.UID}
+	if meta.ResourceVersion != "" {
+		preconditions["resourceVersion"] = meta.ResourceVersion
+	}
+	input := map[string]any{"apiVersion": "v1", "kind": "DeleteOptions", "preconditions": preconditions}
+	var result json.RawMessage
+	_, err := k.request(ctx, http.MethodDelete, path, input, &result)
+	return err
+}
