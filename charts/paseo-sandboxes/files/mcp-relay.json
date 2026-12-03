@@ -1,6 +1,6 @@
 {
   "name": "mcp-relay",
-  "command": ["/usr/local/bin/node", "/controller/mcp-relay.mjs"],
+  "command": ["/paseo-mcp-relay"],
   "caPath": "/mcp-trust",
   "probePeriodSeconds": 5,
   "probeTimeoutSeconds": 4,

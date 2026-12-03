@@ -521,9 +521,7 @@ never deletes anything, and its exact command is pinned by the session-claim pol
 {{- define "sandbox.sessionBootstrap" -}}
 {{- $profiles := include "sandbox.workspaceProfiles" . | fromJson -}}
 {{- $gid := int (first (values $profiles)).sessionPersistence.gid -}}
-{{- /* The script ships in the controller image, so the command stays the same across
-releases and the previous release's policy still admits the next upgrade's Job. */ -}}
-{{- dict "name" (printf "%s-session-bootstrap" (include "sandbox.controllerName" .) | trunc 63 | trimSuffix "-") "command" (list "sh" "/controller/session-bootstrap.sh" (toString $gid)) | toJson -}}
+{{- dict "name" (printf "%s-session-bootstrap" (include "sandbox.controllerName" .) | trunc 63 | trimSuffix "-") "command" (list "/paseo-session-bootstrap" (toString $gid)) | toJson -}}
 {{- end -}}
 
 {{- /* The controller image's repository, without its tag or digest. Policies pin the

@@ -7,8 +7,10 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode/utf16"
 )
@@ -174,10 +176,25 @@ func canonicalHTTPSOrigin(raw string) (string, error) {
 	}
 	hostname := strings.ToLower(uri.Hostname())
 	if strings.Contains(hostname, ":") {
+		address, err := netip.ParseAddr(hostname)
+		if err != nil || address.Zone() != "" {
+			return "", fmt.Errorf("invalid HTTPS IPv6 origin")
+		}
+		hostname = address.String()
+		if address.Is4In6() {
+			ip := address.As16()
+			hostname = fmt.Sprintf("::ffff:%x:%x", uint16(ip[12])<<8|uint16(ip[13]), uint16(ip[14])<<8|uint16(ip[15]))
+		}
 		hostname = "[" + hostname + "]"
 	}
-	if port := uri.Port(); port != "" && port != "443" {
-		hostname += ":" + port
+	if rawPort := uri.Port(); rawPort != "" {
+		port, err := strconv.ParseUint(rawPort, 10, 16)
+		if err != nil {
+			return "", fmt.Errorf("invalid HTTPS origin port")
+		}
+		if port != 443 {
+			hostname += ":" + strconv.FormatUint(port, 10)
+		}
 	}
 	return "https://" + hostname, nil
 }

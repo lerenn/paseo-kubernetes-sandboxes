@@ -63,33 +63,53 @@ func (u Upstream) RoundTrip(ctx context.Context, route Route, method, path strin
 			req.Header.Set("X-Paseo-Sandbox-Privileged", "false")
 		}
 	}
-	return doUpstream(transport, req)
+	return doUpstream(transport, req, 30*time.Second)
 }
 
 func newUpstreamTransport(config *tls.Config) *http.Transport {
 	protocols := new(http.Protocols)
 	protocols.SetHTTP2(true)
 	return &http.Transport{
-		Protocols:             protocols,
-		TLSClientConfig:       config,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: 30 * time.Second,
-		DisableCompression:    true,
+		Protocols:           protocols,
+		TLSClientConfig:     config,
+		TLSHandshakeTimeout: 10 * time.Second,
+		DisableCompression:  true,
 	}
 }
 
-func doUpstream(transport *http.Transport, req *http.Request) (*http.Response, error) {
-	resp, err := transport.RoundTrip(req)
+func doUpstream(transport *http.Transport, req *http.Request, headerTimeout time.Duration) (*http.Response, error) {
+	ctx, cancel := context.WithCancelCause(req.Context())
+	timedOut := make(chan struct{})
+	timer := time.AfterFunc(headerTimeout, func() {
+		cancel(fmt.Errorf("controller response timed out"))
+		close(timedOut)
+	})
+	resp, err := transport.RoundTrip(req.WithContext(ctx))
+	if !timer.Stop() {
+		<-timedOut
+	}
 	if err != nil {
+		cause := context.Cause(ctx)
+		cancel(nil)
 		transport.CloseIdleConnections()
+		if cause != nil {
+			return nil, cause
+		}
 		return nil, err
 	}
-	if resp.ProtoMajor != 2 {
+	if cause := context.Cause(ctx); resp.ProtoMajor != 2 || cause != nil {
 		resp.Body.Close()
+		cancel(nil)
 		transport.CloseIdleConnections()
+		if cause != nil {
+			return nil, cause
+		}
 		return nil, fmt.Errorf("controller requires HTTP/2")
 	}
-	resp.Body = &upstreamBody{ReadCloser: resp.Body, idleCleanup: transport.CloseIdleConnections}
+	resp.Body = &upstreamBody{ReadCloser: resp.Body, idleCleanup: func() {
+		cancel(nil)
+		transport.CloseIdleConnections()
+	}}
 	return resp, nil
 }
 

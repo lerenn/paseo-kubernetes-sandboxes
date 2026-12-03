@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs the chart's rendered session bootstrap script as UID 10001 with no capabilities
+# Runs the chart's rendered Go session bootstrap command as UID 10001 with no capabilities
 # against claim roots in each supported and unsupported state.
 set -euo pipefail
 chart=charts/paseo-sandboxes
@@ -9,14 +9,14 @@ dir=$(mktemp -d)
 trap 'docker run --rm -v "$dir:/w" "$image" rm -rf /w/claims; rm -rf "$dir"' EXIT
 command=$(scripts/helm-installation "$values" standard template standard "$chart" -n standard \
   --show-only templates/session-bootstrap.yaml | yq -o=json -I=0 '.spec.template.spec.containers[0].command')
-test "$command" = '["sh","/controller/session-bootstrap.sh","1000"]'
-cp controller/session-bootstrap.sh "$dir/script.sh"
+test "$command" = '["/paseo-session-bootstrap","1000"]'
+(cd controller/go && CGO_ENABLED=0 go build -trimpath -o "$dir/bootstrap" ./cmd/session-bootstrap)
 
 # prepare <name> <shell run as root to build the claim root>
 prepare() { docker run --rm -v "$dir:/w" "$image" sh -ec "mkdir -p /w/claims/$1 && cd /w/claims/$1 && $2"; }
 bootstrap() {
   docker run --rm --user 10001:1000 --cap-drop ALL --security-opt no-new-privileges \
-    -v "$dir/claims/$1:/claim" -v "$dir/script.sh:/script.sh:ro" "$image" sh /script.sh 1000
+    -v "$dir/claims/$1:/claim" -v "$dir/bootstrap:/paseo-session-bootstrap:ro" --entrypoint /paseo-session-bootstrap "$image" 1000
 }
 inspect() { docker run --rm -v "$dir:/w" "$image" sh -c "cd /w/claims/$1 && $2"; }
 
@@ -37,26 +37,26 @@ test "$(inspect legacy 'ls -A | tr "\n" " "')" = "data "
 # A legacy root still in use must be drained first, and is left untouched.
 prepare busy 'mkdir -p workspaces slots/sbx-bbb bindings && chown -R 10001:1000 . && chmod 2700 .'
 if bootstrap busy 2> "$dir/err"; then echo "busy root migrated" >&2; exit 1; fi
-grep -q 'Drain the backend first' "$dir/err"
+grep -q 'drain the backend before migrating sessions' "$dir/err"
 test "$(inspect busy 'ls -A | tr "\n" " "')" = "bindings slots workspaces "
 
 # Both layouts present: never nest or merge automatically.
 prepare both 'mkdir -p workspaces data/workspaces && chown -R 10001:1000 . && chmod 2700 . data'
 if bootstrap both 2> "$dir/err"; then echo "nested workspaces/" >&2; exit 1; fi
-grep -q 'Merge them by hand' "$dir/err"
+grep -q 'merge them by hand' "$dir/err"
 
 # A root-owned 0755 root (fresh volume on most block storage): clear guidance, no changes.
 prepare rooted 'chown 0:0 . && chmod 0755 .'
 if bootstrap rooted 2> "$dir/err"; then echo "rooted root accepted" >&2; exit 1; fi
-grep -q 'cannot create data/ in it. Prepare it once' "$dir/err"
+grep -q 'cannot create data directory; prepare it' "$dir/err"
 test -z "$(inspect rooted 'ls -A')"
 
 # data/ created by kubelet as root: refuse with the owner message.
 prepare kubelet 'chmod 0777 . && mkdir data && chmod 0755 data'
 if bootstrap kubelet 2> "$dir/err"; then echo "root-owned data/ accepted" >&2; exit 1; fi
-grep -q 'not owned by UID 10001' "$dir/err"
+grep -q 'must be a directory owned by UID 10001' "$dir/err"
 # The drain check treats an unreadable legacy directory as an error, not as empty.
 prepare unreadable 'mkdir -p slots/sbx-ccc && chown -R 10001:1000 . && chmod 2700 . && chown 0:0 slots && chmod 0700 slots'
 if bootstrap unreadable 2> "$dir/err"; then echo "unreadable slots/ treated as drained" >&2; exit 1; fi
-grep -q "Cannot read the claim root's slots/" "$dir/err"
-echo "Session bootstrap script passed every claim-root case."
+grep -q "cannot read the claim root's slots directory" "$dir/err"
+echo "Go session bootstrap passed every claim-root case."
