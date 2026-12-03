@@ -300,7 +300,7 @@ const bootstrapJob = (() => {
 })();
 assert.equal(bootstrapJob.metadata.name, controller + "-session-bootstrap");
 const staticGuard = (text) => text;
-assert.deepEqual(bootstrapJob.spec.template.spec.containers[0].command, ["sh", "/controller/session-bootstrap.sh", "1000"]);
+assert.deepEqual(bootstrapJob.spec.template.spec.containers[0].command, ["/paseo-session-bootstrap", "1000"]);
 const bootstrapPod = () => ({
   apiVersion: "v1", kind: "Pod",
   metadata: { name: bootstrapJob.metadata.name + "-abcde", ownerReferences: [

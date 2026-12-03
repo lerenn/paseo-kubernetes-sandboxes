@@ -621,7 +621,7 @@ The controller mounts only `data/`, at `/sessions`, and refuses to start if it i
 
 - sandbox pods created by the controller's ServiceAccount, named `sbx-<32 hex>`, carrying the session finalizer, where only `main` mounts the claim, once, at `/var/run/paseo-sessions` with subPath `data/slots/<own name>`, and runs as the sandbox UID and GID;
 - the controller's pods, created by the ReplicaSet controller for the controller's ReplicaSet. They must use the controller image's repository, the image's own entrypoint, the controller's environment, configuration ConfigMap and volumes, and the controller ServiceAccount. They run as UID `10001` with no capabilities and no host namespaces, with `/sessions` mounted from subPath `data`;
-- the bootstrap Job's pod, created by the Job controller for the chart's Job. It runs `sh /controller/session-bootstrap.sh <gid>` from the controller image's repository, as UID `10001` and the session GID, with no capabilities and the claim root at `/claim`.
+- the bootstrap Job's pod, created by the Job controller for the chart's Job. It runs `/paseo-session-bootstrap <gid>` from the controller image's repository, as UID `10001` and the session GID, with no capabilities and the claim root at `/claim`.
 
 The policies pin the controller image's repository rather than one tag, and the bootstrap script ships inside that image. Anyone who can push to that repository is therefore trusted with the session data. A new release's controller and bootstrap pods therefore still pass the previous release's policy during an upgrade.
 
@@ -718,7 +718,7 @@ The workspace can't run again until an administrator confirms that the old write
 3. **Preview the release.** The command runs inside the controller pod and changes nothing with `--dry-run`:
 
    ```sh
-   kubectl -n <namespace> exec deploy/<controller> -- node /controller/retire-fenced.mjs --pod <pod> --uid <uid> --dry-run
+   kubectl -n <namespace> exec deploy/<controller> -- /paseo-retire-fenced --pod <pod> --uid <uid> --dry-run
    ```
 
    It refuses a different UID, a pod of another controller, a pod that isn't stuck yet, and a pod the controller can release on its own.
@@ -726,7 +726,7 @@ The workspace can't run again until an administrator confirms that the old write
 4. **Release it.**
 
    ```sh
-   kubectl -n <namespace> exec deploy/<controller> -- node /controller/retire-fenced.mjs --pod <pod> --uid <uid> --confirm-writer-stopped
+   kubectl -n <namespace> exec deploy/<controller> -- /paseo-retire-fenced --pod <pod> --uid <uid> --confirm-writer-stopped
    ```
 
    The command does what a normal stop does. It moves `data/slots/<pod>/<workspace>` back to `data/workspaces/<workspace>` and removes the binding and the empty slot. It stops instead of overwriting an existing `data/workspaces/<workspace>`. Then it releases the finalizer, with UID and resource version preconditions. It never deletes session data. The pod disappears within seconds.

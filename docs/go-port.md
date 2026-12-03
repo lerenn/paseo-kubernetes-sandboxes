@@ -1,6 +1,6 @@
 # Go port compatibility
 
-The reference is the published v0.8.20 source at `99b142b2b33fa2395c16de7476dbdae7339a6952`. A Go Gateway executable builds from `controller/go/cmd/gateway`. Deployment templates continue using the Node.js reference while mixed-runtime and cluster parity are validated.
+The reference is the published v0.8.20 source at `99b142b2b33fa2395c16de7476dbdae7339a6952`. The Go runtime binaries build from `controller/go/cmd`. The current chart and production image use Go; the Node.js reference and JavaScript tests remain available for interoperability testing.
 
 | Contract | Reference | Go status |
 |---|---|---|
@@ -10,35 +10,34 @@ The reference is the published v0.8.20 source at `99b142b2b33fa2395c16de7476dbda
 | Gateway HTTP and stream handoff | `controller/gateway.mjs`, `controller/http-drain.mjs` | Go handler added for discovery, mounts, warm pool, sandbox lifecycle and exec. It releases mutation ownership after exec attachment and drains active streams on shutdown. Mixed-runtime API, half-close, cancellation and credential-rotation validation are still required. |
 | Shared Lease and storage fencing | `controller/{leadership-runtime,lease,fencing,retire-fenced,session-storage}.mjs` | Gateway Kubernetes Lease CAS, successor election, holder-Pod fencing and ready gates are implemented and covered by deterministic unit tests. Verify against the real API with Node and Go participants. Controller workspace drain records and session fencing remain pending. |
 | Backend controller | `controller/{server,exec,pod,policy,profile-mounts,warm-pool,crash,rolling-replacement,ssh}.mjs` | Pending. Preserve profile discovery, Pod and mount shape, exec byte framing, authorization, workspace ownership, warm reservation/claim, crash behavior and ordered replacement. |
-| Packaging | `controller/Dockerfile`, `controller/mcp-relay.mjs`, Helm chart | Pending. Keep the bootstrap and sidecar contracts. Validate new images, command/args, runtime UID, admission and vCluster translation. |
+| Packaging | `controller/Dockerfile`, `controller/mcp-relay.mjs`, Helm chart | The scratch runtime packages Go binaries for the controller, Gateway, MCP relay, session bootstrap, and explicit fenced-writer recovery. Validate combined image behavior, admission and vCluster translation before release. |
 
-Before switching the executable default, exercise mixed Go/Node Gateway and backend combinations under the existing wire protocol. Add end-to-end coverage for a live HTTP/2 exec during controller and Gateway takeover, the same route PVC across versions, credential rotation, stale-holder rejection, and serialized idle sandbox replacement. Rehearse rolling rollback while retaining the original session and route state. A Go release changes the image identity and needs the corresponding Lab/Forge policy review and rollout validation.
+Before releasing, exercise mixed Go/Node Gateway and backend combinations under the existing wire protocol. Add end-to-end coverage for a live HTTP/2 exec during controller and Gateway takeover, the same route PVC across versions, credential rotation, stale-holder rejection, and serialized idle sandbox replacement. Rehearse rolling rollback while retaining the original session and route state. A Go release changes the image identity and needs the corresponding Lab/Forge policy review and rollout validation.
 
 ## Disposable mixed-runtime rehearsal
 
-Build the candidate Gateway image from the repository root:
+Build the candidate runtime image from the repository root:
 
 ```sh
-docker build -f controller/go/Dockerfile -t paseo-go-gateway:disposable .
+docker build -f controller/Dockerfile -t paseo-controller:go .
 ```
 
-The Gateway release accepts `gateway.runtime=go` with an explicit
-`gateway.goImage`. The default remains `node`, and the backend and relay continue
-using their existing image. The opt-in is intended for disposable rehearsals.
-Keep the route claim, Gateway identity and routing configuration unchanged when
-switching the runtime.
-
-Load the Go Gateway, v0.8.20 Node controller and workspace images into your
-disposable kind cluster, then run the mixed-runtime variant of the rolling test:
+Load the candidate, a v0.8.20 Node reference Gateway image, the workspace image,
+and a separate Node.js TLS fixture image into the disposable kind cluster.
+The reference Gateway chart must be from the same v0.8.20 release. Keep the
+route claim, Gateway identity and routing configuration unchanged during
+the mixed-runtime rehearsal.
 
 ```sh
 E2E_NAMESPACE=go-gateway-parity \
-E2E_GO_GATEWAY_IMAGE=paseo-go-gateway:disposable \
+E2E_NODE_GATEWAY_CHART=/path/to/v0.8.20/charts/paseo-sandboxes \
+E2E_NODE_GATEWAY_IMAGE=paseo-controller:v0.8.20 \
+E2E_FIXTURE_IMAGE=node:22-bookworm-slim \
 node .github/scripts/e2e-rolling-handoff.mjs \
-  /path/to/disposable-kind.kubeconfig kind-control-plane paseo-controller:v0.8.20
+  /path/to/disposable-kind.kubeconfig kind-control-plane paseo-controller:go
 ```
 
-The test uses the real v0.8.20 controller with Node and Go Gateway participants.
+The test rolls the Gateway from Node to Go and back against the candidate backend.
 It verifies Lease handoff with an in-flight mutation, shared route ownership,
 active HTTP/2 streaming across both runtime switches, transcript persistence,
 and a separate chart-managed Gateway claim rehearsal. The kind storage fixture

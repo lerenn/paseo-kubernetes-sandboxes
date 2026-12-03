@@ -113,7 +113,7 @@ function mcpUpstream() {
     }).listen(8443);`;
   apply({ apiVersion: "apps/v1", kind: "Deployment", metadata: { name: mcp.service, namespace: mcp.namespace },
     spec: { selector: { matchLabels: { app: mcp.service } }, template: { metadata: { labels: { app: mcp.service } }, spec: {
-      containers: [{ name: "mcp", image: controllerImage, imagePullPolicy: "IfNotPresent", command: ["node", "-e", server],
+      containers: [{ name: "mcp", image: process.env.E2E_FIXTURE_IMAGE ?? "node:22-bookworm-slim", imagePullPolicy: "IfNotPresent", command: ["node", "-e", server],
         ports: [{ containerPort: 8443 }], volumeMounts: [{ name: "tls", mountPath: "/tls", readOnly: true }] }],
       volumes: [{ name: "tls", secret: { secretName: "mcp-mock" } }] } } } });
   apply({ apiVersion: "v1", kind: "Service", metadata: { name: mcp.service, namespace: mcp.namespace },

@@ -19,7 +19,9 @@ assert.match(namespace, /^[a-z0-9-]+$/);
 const backend = "standard-sandbox-controller";
 const gateway = "edge-sandbox-gateway";
 const chart = "charts/paseo-sandboxes";
-const goGatewayImage = process.env.E2E_GO_GATEWAY_IMAGE;
+const nodeGatewayChart = process.env.E2E_NODE_GATEWAY_CHART;
+const nodeGatewayImage = process.env.E2E_NODE_GATEWAY_IMAGE;
+assert.equal(Boolean(nodeGatewayChart), Boolean(nodeGatewayImage), "Set both the v0.8.20 Node Gateway chart and image, or neither.");
 const rollbackChart = process.env.E2E_ROLLBACK_CHART;
 const rollbackImage = process.env.E2E_ROLLBACK_IMAGE;
 assert.equal(Boolean(rollbackChart), Boolean(rollbackImage), "Set both the rollback chart and image, or neither.");
@@ -88,7 +90,7 @@ function provision() {
   // The relay needs a real TCP/TLS listener for its startup checks. These execs do not call it.
   const relay = `const fs=require('node:fs');require('node:https').createServer({key:fs.readFileSync('/tls/tls.key'),cert:fs.readFileSync('/tls/tls.crt')},(req,res)=>{res.statusCode=401;res.end();}).listen(8443);`;
   kubectlApply({ apiVersion: "v1", kind: "Pod", metadata: { namespace, name: "relay", labels: { app: "relay" } }, spec: {
-    containers: [{ name: "relay", image, imagePullPolicy: "IfNotPresent", command: ["node", "-e", relay],
+    containers: [{ name: "relay", image: process.env.E2E_FIXTURE_IMAGE ?? "node:22-bookworm-slim", imagePullPolicy: "IfNotPresent", command: ["node", "-e", relay],
       volumeMounts: [{ name: "tls", mountPath: "/tls", readOnly: true }] }],
     volumes: [{ name: "tls", secret: { secretName: "relay-serving" } }],
   } });
@@ -114,7 +116,7 @@ const initial = {
   },
 };
 const edge = {
-  installation: { role: "gateway" }, image, namespace: { create: false }, gateway: {
+  installation: { role: "gateway" }, image: nodeGatewayImage ?? image, namespace: { create: false }, gateway: {
     tlsSecretName: "gateway-serving", credentialsSecretName: "gateway-client", clientIdentity: identity, stateClaimName: "routes",
     rollingUpdate: { enabled: true, bootstrap: true }, drainGraceMs: 60_000,
     backends: { standard: { url: `https://${backend}.${namespace}.svc` } },
@@ -256,10 +258,7 @@ async function verifyManagedGatewayState() {
   delete values.gateway.stateClaimName;
   delete values.gateway.rollingUpdate;
   values.gateway.stateStorage = { storageClassName: className };
-  if (goGatewayImage) {
-    values.gateway.runtime = "go";
-    values.gateway.goImage = goGatewayImage;
-  }
+  values.image = image;
   values.gateway.replicas = 0;
   helm("install", release, values);
   const claim = await until("the chart-created RWX claim while Gateway is at zero", () => {
@@ -359,14 +358,14 @@ async function verifyMaintenanceRollback(routeFiles) {
 try {
   provision();
   helm("install", "standard", initial);
-  helm("install", "edge", edge);
+  helm("install", "edge", edge, nodeGatewayChart ?? chart);
   const previousBackend = await until("the bootstrap backend leader", () => active(backend));
   const previousGateway = await until("the bootstrap Gateway leader", () => active(gateway));
   initial.controller.rollingUpdate.bootstrap = false;
   edge.gateway.rollingUpdate.bootstrap = false;
   helm("upgrade", "standard", initial);
   // RWO placement becomes part of the Gateway Pod template. Transition it without claiming a stream survived.
-  helm("upgrade", "edge", edge);
+  helm("upgrade", "edge", edge, nodeGatewayChart ?? chart);
   const oldBackend = await until("the stamped rolling backend leader", () => {
     const pod = active(backend);
     return pod && pod.metadata.uid !== previousBackend.metadata.uid && pod;
@@ -404,9 +403,8 @@ try {
   const pending = jsonRequest(oldEdge, "PUT", path("contended"), settings, true);
   pending.result.catch(() => {});
   await delay(1_000);
-  if (goGatewayImage) {
-    edge.gateway.runtime = "go";
-    edge.gateway.goImage = goGatewayImage;
+  if (nodeGatewayChart) {
+    edge.image = image;
     helm("upgrade", "edge", edge);
   } else {
     k("rollout", "restart", `deployment/${gateway}`);
@@ -424,10 +422,8 @@ try {
     return pod && pod.metadata.uid !== oldGateway.metadata.uid && endpoint(gateway, pod.metadata.uid) && pod;
   });
   assert.equal(newGateway.spec.nodeName, oldGateway.spec.nodeName, "RWO Pods share the claim on the same node");
-  if (goGatewayImage) {
-    assert.equal(newGateway.spec.containers[0].image, goGatewayImage);
-    assert.deepEqual(newGateway.spec.containers[0].command, ["/paseo-gateway"]);
-  }
+  assert.equal(newGateway.spec.containers[0].image, image);
+  assert.deepEqual(newGateway.spec.containers[0].command, ["/paseo-gateway"]);
   const newEdge = await forward(newGateway, tls());
   await until("the successor seeing the held request's route", async () => (await call(newEdge, "GET", path("contended"))).body.sandbox?.ready);
   const routeFiles = onNode("ls", `/e2e/${namespace}/routes`).trim().split("\n");
@@ -443,20 +439,19 @@ try {
   });
   assert.deepEqual(await exec(newEdge, "long", 'cat "$HOME/.claude/projects/rollout.jsonl"'), { code: 0, stdout: "transcript\n" });
   console.log("Kind controller and Gateway rolling handoff preserved HTTP/2 exec and the session transcript.");
-  if (goGatewayImage) {
+  if (nodeGatewayChart) {
     let goStreamStarted = false;
     const goStream = exec(newEdge, "long",
       "printf 'go-started\\n'; while [ ! -e /tmp/go-rollout-release ]; do sleep 0.1; done; printf 'go-finished\\n'",
       (output) => { if (output.includes("go-started")) goStreamStarted = true; });
     await until("an attached stream on the Go Gateway", () => goStreamStarted);
-    delete edge.gateway.runtime;
-    delete edge.gateway.goImage;
-    helm("upgrade", "edge", edge);
+    edge.image = nodeGatewayImage;
+    helm("upgrade", "edge", edge, nodeGatewayChart);
     const nodeGateway = await until("the Node Gateway after rolling back from Go", () => {
       const pod = active(gateway);
       return pod && pod.metadata.uid !== newGateway.metadata.uid && endpoint(gateway, pod.metadata.uid) && pod;
     });
-    assert.equal(nodeGateway.spec.containers[0].image, image);
+    assert.equal(nodeGateway.spec.containers[0].image, nodeGatewayImage);
     assert.deepEqual(nodeGateway.spec.containers[0].command, ["node"]);
     const rollbackEdge = await forward(nodeGateway, tls());
     k("exec", workspacePod("long"), "-c", "main", "--", "touch", "/tmp/go-rollout-release");
