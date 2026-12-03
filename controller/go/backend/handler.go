@@ -17,8 +17,11 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf16"
 	"unicode/utf8"
+
+	"github.com/lerenn/paseo-kubernetes-sandboxes/controller/leadership"
 )
 
 const (
@@ -75,6 +78,7 @@ type Refusal struct {
 	Status  int
 	Message string
 	Retry   bool
+	Extra   map[string]any
 }
 
 func (e *Refusal) Error() string { return e.Message }
@@ -186,8 +190,25 @@ func report(w http.ResponseWriter, err error) {
 		if refusal.Retry {
 			w.Header().Set(retryHeader, "1")
 		}
-		reject(w, refusal.Status, refusal.Message)
+		if len(refusal.Extra) != 0 {
+			body := refusal.Extra
+			body["error"] = refusal.Message
+			sendJSON(w, refusal.Status, body)
+		} else {
+			reject(w, refusal.Status, refusal.Message)
+		}
 		return
+	}
+	var kubeError *leadership.APIError
+	if errors.As(err, &kubeError) {
+		if kubeError.AuthorizationDenied {
+			reject(w, http.StatusForbidden, "The controller lacks Kubernetes permission to manage sandbox pods. Ask the cluster administrator to check its Role and RoleBinding.")
+			return
+		}
+		if kubeError.Status == 403 || kubeError.Status == 422 {
+			reject(w, kubeError.Status, "Kubernetes rejected the sandbox pod request. Ask the cluster administrator to check admission policy, the pod configuration and controller permissions.")
+			return
+		}
 	}
 	reject(w, http.StatusServiceUnavailable, "Sandbox operation failed. Check controller permissions and cluster availability.")
 }
@@ -252,7 +273,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == http.MethodPut {
+		controller := http.NewResponseController(w)
+		_ = controller.SetReadDeadline(time.Now().Add(30 * time.Second))
 		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 32768))
+		_ = controller.SetReadDeadline(time.Time{})
 		if err != nil || json.Unmarshal(body, &request.Body) != nil || request.Body == nil {
 			message := "Invalid shared-worktree request. Check the profile's volume paths."
 			if request.Workspace == "" {
