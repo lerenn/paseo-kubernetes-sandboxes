@@ -365,20 +365,40 @@ async function verifyForwardMigration(currentGateway, identities) {
   const currentEdge = await forward(currentGateway, tls());
   assert.deepEqual(["sessions", "legacy-routes", "routes"].map(claimIdentity), identities);
   assert.deepEqual(routeChecksums("routes"), routeChecksums("legacy-routes"));
-  const { port, ...credentials } = currentEdge;
-  const session = connect(`https://127.0.0.1:${port}`, credentials);
-  try {
-    // The existing route rejects a mismatched profile before the workspace is relaunched.
-    const stream = session.request({ ":method": "POST", ":path": path("long") + "/exec", ...auth,
-      "x-paseo-sandbox-api": "2", "x-paseo-sandbox-profile": "different-profile" });
-    stream.setTimeout(10_000, () => stream.destroy(new Error("Migrated route probe timed out.")));
-    stream.end();
-    const [headers] = await once(stream, "response");
-    const chunks = [];
-    for await (const chunk of stream) chunks.push(chunk);
-    assert.equal(headers[":status"], 409);
-    assert.match(JSON.parse(Buffer.concat(chunks).toString()).error, /profile changed/i);
-  } finally { session.destroy(); }
+  // The migrated-route proof depends on backend profile discovery. Confirm
+  // routing from this Gateway before probing the route, without creating it.
+  await until("the Gateway to discover the standard profile from its backend", async () => {
+    const response = await call(currentEdge, "GET", "/v1/gateway/profiles");
+    assert.equal(response.status, 200, JSON.stringify(response.body));
+    return response.body.profiles?.some(({ id, controller }) => id === settings.profile && controller === "standard");
+  });
+  // Every attempt is read-only and the route must still produce an exact
+  // profile-mismatch refusal. A rollout retry means the probe has not run yet.
+  await until("the copied route to reject an incompatible profile", async () => {
+    const { port, ...credentials } = currentEdge;
+    const session = connect(`https://127.0.0.1:${port}`, credentials);
+    try {
+      const stream = session.request({ ":method": "POST", ":path": path("long") + "/exec", ...auth,
+        "x-paseo-sandbox-api": "2", "x-paseo-sandbox-profile": "different-profile" });
+      stream.setTimeout(45_000, () => stream.destroy(new Error("Migrated route probe timed out after Gateway profile discovery succeeded.")));
+      stream.end();
+      const [headers] = await once(stream, "response");
+      const chunks = [];
+      for await (const chunk of stream) chunks.push(chunk);
+      const body = JSON.parse(Buffer.concat(chunks).toString());
+      const status = headers[":status"];
+      const retry = headers[retryHeader];
+      const details = JSON.stringify({ gateway: currentGateway.metadata.name, status, retry, body });
+      if (status === 503 && retry === "1") {
+        console.log("Migrated route probe received a rollout retry:", details);
+        throw new Error(details);
+      }
+      return { status, body, details };
+    } finally { session.destroy(); }
+  }).then(({ status, body, details }) => {
+    assert.equal(status, 409, details);
+    assert.match(body.error, /profile changed/i, details);
+  });
   await until("the migrated workspace to resume", async () => {
     const response = await call(currentEdge, "PUT", path("long"), settings);
     return response.body.sandbox?.ready && !response.body.sandbox.deleting;
@@ -509,15 +529,17 @@ try {
   initial.controller.rollingUpdate.bootstrap = false;
   edge.gateway.rollingUpdate.bootstrap = false;
   helm("upgrade", "standard", initial);
-  // RWO placement becomes part of the Gateway Pod template. Transition it without claiming a stream survived.
+  // RWO placement becomes part of the Gateway Pod template. RWX does not
+  // change its Pod template when switching the Deployment strategy.
   helm("upgrade", "edge", edge, nodeGatewayChart ?? chart);
-  const oldBackend = await until("the stamped rolling backend leader", () => {
+  const oldBackend = await until("the stamped rolling backend leader's Ready Service endpoint", () => {
     const pod = active(backend);
-    return pod && pod.metadata.uid !== previousBackend.metadata.uid && pod;
+    const previousRetired = !forwardFromLegacy || podsFor(backend).every(({ metadata }) => metadata.uid !== previousBackend.metadata.uid);
+    return pod && pod.metadata.uid !== previousBackend.metadata.uid && previousRetired && endpoint(backend, pod.metadata.uid) && pod;
   });
-  const oldGateway = await until("the RWO Gateway leader", () => {
+  const oldGateway = await until("the Gateway leader's Ready Service endpoint", () => {
     const pod = active(gateway);
-    return pod && (forwardFromLegacy || pod.metadata.uid !== previousGateway.metadata.uid) && pod;
+    return pod && (forwardFromLegacy || pod.metadata.uid !== previousGateway.metadata.uid) && endpoint(gateway, pod.metadata.uid) && pod;
   });
   if (legacyIdentities) await verifyForwardMigration(oldGateway, legacyIdentities);
   const oldEdge = await forward(oldGateway, tls());
