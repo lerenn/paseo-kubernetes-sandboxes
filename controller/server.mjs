@@ -80,6 +80,8 @@ const directorySync = directorySyncMode(storageMountInfo, {
 });
 console.log("Session storage", storageMountInfo.fsType, "uses directory sync mode", directorySync + ".");
 const leadershipEnabled = process.env.CONTROLLER_LEADERSHIP_ENABLED === "true";
+const rollAssignments = Boolean(sandboxPodRevision());
+if (rollAssignments && !leadershipEnabled) throw new Error("Sandbox release replacement requires controller leadership.");
 const storage = await sessionStorage(sessionStorageRoot, { uid: sessionControllerUID, gid, directorySync, initialize: !leadershipEnabled });
 // Why pods are discarded, skipped or deleted: a JSON log line each, and a Normal Event on the pod, or on
 // this controller's Deployment for a cold start (kubectl get events).
@@ -91,8 +93,6 @@ const report = createReporter({
 // Workspace pods that died (OOMKilled, evicted, a container that exited), and the crash-loop guard.
 const crashes = createCrashTracker();
 const staleReplacements = createStaleReplacementQueue(storage.rollingHandoff);
-const rollAssignments = Boolean(sandboxPodRevision());
-if (rollAssignments && !leadershipEnabled) throw new Error("Sandbox release replacement requires controller leadership.");
 
 // A dead workspace pod: report it once, then delete it so the next launch replaces it, unless it was
 // itself a replacement that died within the crash-loop window. Run inside withSandbox(workspace).
