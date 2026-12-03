@@ -166,7 +166,6 @@ async function install(id, port) {
       tlsSecretName: "serving",
       gatewayClientCASecretName: "client-ca",
       allowDirectMigration: true,
-      rollingUpdate: { enabled: true },
       sessionStorage: { claimName: "sessions", accessMode: "ReadWriteMany", claudeConfigDir: `${home}/.claude`, codexConfigDir: `${home}/.codex` },
       // Sandbox-wide settings, shared by both backends; each profile adds only what differs.
       sandbox: {

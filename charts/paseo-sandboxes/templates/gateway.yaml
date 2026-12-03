@@ -10,11 +10,57 @@
 {{- $credentials := default (printf "%s-client" $name | trunc 63 | trimSuffix "-") $gateway.credentialsSecretName }}
 {{- $rollout := default dict $gateway.rollingUpdate }}
 {{- $leadership := default false $rollout.enabled }}
-{{- $rolling := and $leadership (not $rollout.bootstrap) }}
-{{- $stateAccessMode := include "sandbox.rolloutAccessMode" (dict "root" . "claim" $gateway.stateClaimName "mode" $gateway.stateAccessMode "rolling" $rolling "setting" "gateway.stateAccessMode") }}
+{{- $replicas := toString $gateway.replicas }}
+{{- if not (has $replicas (list "0" "1")) }}
+{{- fail "gateway.replicas must be 0 or 1." }}
+{{- end }}
+{{- $stateStorage := default dict $gateway.stateStorage }}
+{{- $managedState := empty $gateway.stateClaimName }}
+{{- if and (not $managedState) $stateStorage.claimName }}
+{{- fail "Set either gateway.stateClaimName for an existing claim or gateway.stateStorage.claimName for a chart-managed claim." }}
+{{- end }}
+{{- $stateClaimName := default (default (printf "%s-state" $name) $stateStorage.claimName) $gateway.stateClaimName }}
+{{- $declaredMode := $gateway.stateAccessMode }}
+{{- if $managedState }}
+  {{- $class := required "Set gateway.stateStorage.storageClassName to a StorageClass that supports ReadWriteMany, or set gateway.stateClaimName to use a compatible existing claim." $stateStorage.storageClassName }}
+  {{- if and $declaredMode (ne $declaredMode "ReadWriteMany") }}
+    {{- fail "A chart-managed Gateway state claim requires ReadWriteMany." }}
+  {{- end }}
+  {{- $declaredMode = "ReadWriteMany" }}
+  {{- if hasKey (default dict .Values.persistentVolumeClaims) $stateClaimName }}
+    {{- fail (printf "Gateway state claim %s is already declared in persistentVolumeClaims. Choose one claim owner." $stateClaimName) }}
+  {{- end }}
+  {{- $existing := lookup "v1" "PersistentVolumeClaim" .Release.Namespace $stateClaimName }}
+  {{- if $existing }}
+    {{- $annotations := default dict $existing.metadata.annotations }}
+    {{- if or (ne (get $annotations "paseo.dev/gateway-state-release") .Release.Name) (ne $existing.spec.storageClassName $class) (not (deepEqual $existing.spec.accessModes (list "ReadWriteMany"))) }}
+      {{- fail (printf "Gateway state claim %s already exists with different ownership, storage class or access modes. Choose a new chart-managed claim name or reference a compatible existing claim." $stateClaimName) }}
+    {{- end }}
+  {{- end }}
+{{- end }}
+{{- $rolling := eq (include "sandbox.rollingUpdate" (dict "root" . "settings" $rollout "deployment" $name "leadershipEnv" "GATEWAY_LEADERSHIP_ENABLED" "component" "gateway" "claim" $stateClaimName "volume" "state")) "true" }}
+{{- $stateAccessMode := include "sandbox.rolloutAccessMode" (dict "root" . "claim" $stateClaimName "mode" $declaredMode "rolling" $rolling "setting" "gateway.stateAccessMode") }}
 {{- $drainGrace := include "sandbox.rolloutDrainGrace" (dict "values" $gateway "default" (ternary 3540000 30000 $leadership)) }}
 {{- if eq $credentials $serving }}
 {{- fail "Gateway client and serving TLS must use separate Secrets." }}
+{{- end }}
+{{- if $managedState }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $stateClaimName | quote }}
+  namespace: {{ .Release.Namespace | quote }}
+  annotations:
+    helm.sh/resource-policy: keep
+    argocd.argoproj.io/sync-options: Prune=confirm,Delete=confirm
+    paseo.dev/gateway-state-release: {{ .Release.Name | quote }}
+spec:
+  accessModes: [ReadWriteMany]
+  storageClassName: {{ $stateStorage.storageClassName | quote }}
+  resources:
+    requests:
+      storage: {{ required "Set gateway.stateStorage.size." $stateStorage.size | quote }}
+---
 {{- end }}
 {{- if not $gateway.credentialsSecretName }}
 apiVersion: cert-manager.io/v1
@@ -85,7 +131,7 @@ kind: Deployment
 metadata:
   name: {{ $name }}
 spec:
-  replicas: 1
+  replicas: {{ $replicas }}
   strategy:
     {{- if $rolling }}
     type: RollingUpdate
@@ -214,7 +260,7 @@ spec:
         {{- end }}
         - name: state
           persistentVolumeClaim:
-            claimName: {{ required "Set gateway.stateClaimName." $gateway.stateClaimName | quote }}
+            claimName: {{ $stateClaimName | quote }}
 ---
 apiVersion: v1
 kind: Service

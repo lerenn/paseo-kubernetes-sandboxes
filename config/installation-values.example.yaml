@@ -8,7 +8,13 @@ namespace:
   labels: {}
 tlsSecretName: gateway-tls
 clientIdentity: sandbox-gateway.paseo-sandboxes.svc
-stateClaimName: gateway-state
+# The Gateway chart creates a retained ReadWriteMany claim by default.
+stateStorage:
+  storageClassName: REPLACE_WITH_RWX_STORAGE_CLASS
+  size: 1Gi
+# To keep an existing compatible claim, set stateClaimName and declare its access mode for offline rendering.
+# stateClaimName: gateway-state
+# stateAccessMode: ReadWriteMany
 internalTLS:
   issuerName: paseo-sandbox-internal
   # Bootstrap options apply to the Gateway release only.
@@ -76,6 +82,7 @@ controllers:
     # Main workspace container image. deploymentImage overrides the controller binary image.
     image: ghcr.io/your-org/paseo-sandbox:stable
     sessionStorage:
+      accessMode: ReadWriteMany
       # Pre-provision a separate claim in this backend namespace with a root writable by
       # UID 10001. The chart's bootstrap Job creates data/, the only directory mounted.
       claimName: paseo-workspace-sessions
@@ -116,6 +123,7 @@ controllers:
     # For guest admission, pin deploymentImage, image and profile.docker.image to approved digests.
     image: ghcr.io/your-org/paseo-sandbox-with-docker-cli:stable
     sessionStorage:
+      accessMode: ReadWriteMany
       # Pre-provision a separate claim in this backend namespace with a root writable by
       # UID 10001. The chart's bootstrap Job creates data/, the only directory mounted.
       claimName: paseo-workspace-sessions

@@ -61,7 +61,7 @@ spec:
 {{- $sessions := (first (values $workspaceProfiles)).sessionPersistence }}
 {{- $rollout := default dict $controller.rollingUpdate }}
 {{- $leadership := default false $rollout.enabled }}
-{{- $rolling := and $leadership (not $rollout.bootstrap) }}
+{{- $rolling := eq (include "sandbox.rollingUpdate" (dict "root" . "settings" $rollout "deployment" $name "leadershipEnv" "CONTROLLER_LEADERSHIP_ENABLED" "component" "controller" "claim" $sessions.claimName "volume" "session-storage")) "true" }}
 {{- $sessionStorageValues := default dict $controller.sessionStorage }}
 {{- $sessionAccessMode := include "sandbox.rolloutAccessMode" (dict "root" . "claim" $sessions.claimName "mode" $sessionStorageValues.accessMode "rolling" $rolling "setting" "controller.sessionStorage.accessMode") }}
 {{- $drainGrace := include "sandbox.rolloutDrainGrace" (dict "values" $controller "default" 3540000) }}

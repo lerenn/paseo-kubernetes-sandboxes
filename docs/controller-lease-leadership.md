@@ -8,8 +8,19 @@ for their successors. Pause launches and drain active commands, preserve the
 session and route claims, and update the controllers and Gateway with
 `rollingUpdate.enabled: true` and `rollingUpdate.bootstrap: true` under each
 component's values. Bootstrap uses `Recreate` while enabling Lease leadership
-in the new processes. Use the same bootstrap values on a fresh install to
-initialize the session claim.
+in the new processes. Normal fresh installations start in rolling mode with
+compatible storage. Helm initializes a pre-provisioned controller session claim
+on first install. For normal GitOps installs, prepare its `data/` directory
+before syncing because Argo CD renders new installs and upgrades the same way.
+
+For GitOps migration, pause sync and launches, drain and scale down the legacy
+controller and Gateway, and confirm their prior Pods have retired in both the
+guest and host where relevant. Apply the approved admission guards and sync the
+maintenance bootstrap values. Wait for the new Lease holders to become Ready.
+Before clearing bootstrap, verify the live Deployments and Pods are all
+Lease-capable and the successor configuration keeps the same mounted claims.
+Live Helm performs these checks when it can look up the cluster objects.
+GitOps offline rendering requires the operator to enforce the same checks.
 
 Preserve the PVC names, existing route mappings, session storage layout and
 GIDs during the bootstrap. Apply the admission policies for both the host and
@@ -104,14 +115,17 @@ write. The v0.8.19 binaries start serving without consulting the Lease.
 
 ## Storage and admission requirements
 
-Rolling is disabled by default. Use `controller.sessionStorage.accessMode` and
-`gateway.stateAccessMode` to declare existing claims for offline rendering, or
-set the access mode in `persistentVolumeClaims`. A live Helm install also
-checks the actual claim. The Deployment supports RWX overlap and RWO overlap
-with required same-node Pod affinity. RWOP needs `Recreate` and can use
-`rollingUpdate.bootstrap: true` to run a Lease-capable image without overlapping
-Pods. Rolling upgrades skip the pre-upgrade session bootstrap Job, so run
-storage initialization and data layout migrations during maintenance.
+Normal installs and upgrades use rolling mode. The Gateway provisions a
+retained RWX route claim by default when configured with an RWX-capable storage
+class. Existing filesystem claims must support RWX or colocated RWO. Use
+`controller.sessionStorage.accessMode` and `gateway.stateAccessMode` to
+declare existing claims when rendering offline, or declare the mode in
+`persistentVolumeClaims`. Live Helm also checks the actual claim and rejects
+claim changes while Pods still use the old one. Keep controller and workspace
+Pods on the same node when using RWO. RWOP is supported only during the explicit
+maintenance bootstrap or when running the pinned legacy release. Normal rolling
+upgrades skip the pre-upgrade session bootstrap Job. Complete storage layout
+migration separately while workloads are stopped. [Gateway claim migration](setup-advanced.md#move-an-existing-route-claim-during-maintenance)
 
 Force deletion requires verified process termination or infrastructure fencing
 before Kubernetes removes the holder Pod object. Keep the election Lease

@@ -121,6 +121,14 @@ const edge = {
   },
 };
 
+function rejectUpgrade(name, values, failure) {
+  const result = spawnSync("helm", ["--kubeconfig", kubeconfig, "upgrade", name, chart, "-n", namespace,
+    "--reset-values", "--dry-run=server", "-f", "-"], { input: JSON.stringify(values), encoding: "utf8", timeout: 90_000 });
+  if (result.error) throw result.error;
+  assert.notEqual(result.status, 0, `Helm accepted a forbidden change to ${name}`);
+  assert.match(result.stderr, failure);
+}
+
 async function until(description, check) {
   const deadline = Date.now() + 90_000;
   let last;
@@ -227,6 +235,73 @@ function exec(server, workspace, script, onOutput = () => {}) {
 const workspacePod = (workspace) => sandboxName("operator", `gw-${digest(JSON.stringify([digest(JSON.stringify(["operator", workspace])), "standard"]))}`, backend);
 const tls = () => ({ ca: readFileSync(file("ca.crt")), servername: "localhost" });
 
+async function verifyManagedGatewayState() {
+  const release = "managed";
+  const deployment = `${release}-sandbox-gateway`;
+  const claimName = `${deployment}-state`;
+  const className = `${namespace}-gateway-rwx`;
+  const volume = `/e2e/${namespace}/managed-routes`;
+  onNode("sh", "-ec", `mkdir -p ${volume} && chown 1000:1000 ${volume}`);
+  // The hostPath fixture supplies RWX access in kind without installing a cloud CSI driver.
+  kubectlApply({ apiVersion: "storage.k8s.io/v1", kind: "StorageClass", metadata: { name: className },
+    provisioner: "kubernetes.io/no-provisioner" });
+  kubectlApply({ apiVersion: "v1", kind: "PersistentVolume", metadata: { name: className }, spec: {
+    capacity: { storage: "1Gi" }, accessModes: ["ReadWriteMany"], storageClassName: className,
+    persistentVolumeReclaimPolicy: "Retain", claimRef: { namespace, name: claimName },
+    hostPath: { path: volume, type: "Directory" },
+  } });
+
+  const values = structuredClone(edge);
+  delete values.gateway.stateClaimName;
+  delete values.gateway.rollingUpdate;
+  values.gateway.stateStorage = { storageClassName: className };
+  values.gateway.replicas = 0;
+  helm("install", release, values);
+  const claim = await until("the chart-created RWX claim while Gateway is at zero", () => {
+    const pvc = get("pvc", claimName);
+    return pvc.status?.phase === "Bound" && pvc;
+  });
+  assert.deepEqual(claim.spec.accessModes, ["ReadWriteMany"]);
+  assert.equal(claim.metadata.annotations["helm.sh/resource-policy"], "keep");
+  assert.equal(get("deployment", deployment).spec.strategy.type, "RollingUpdate");
+  assert.equal(get("deployment", deployment).spec.replicas, 0);
+  assert.deepEqual(podsFor(deployment), []);
+
+  // A Lease-capable Deployment template is insufficient while an older Pod still exists.
+  const legacyPod = "legacy-gateway-fixture";
+  kubectlApply({ apiVersion: "v1", kind: "Pod", metadata: { name: legacyPod, namespace,
+    labels: { "app.kubernetes.io/name": deployment } }, spec: {
+    containers: [{ name: "legacy", image, command: ["sleep", "120"] }],
+  } });
+  rejectUpgrade(release, values, /Lease-unaware Pod legacy-gateway-fixture still exists/);
+  k("delete", "pod", legacyPod, "--grace-period=1");
+
+  delete values.gateway.replicas;
+  helm("upgrade", release, values);
+  const first = await until("the chart-managed Gateway leader", () => active(deployment));
+  values.gateway.drainGraceMs = 45_000;
+  helm("upgrade", release, values);
+  await until("a new Gateway leader on the same chart-managed claim", () => {
+    const successor = active(deployment);
+    return successor && successor.metadata.uid !== first.metadata.uid && successor;
+  });
+  assert.equal(get("pvc", claimName).metadata.uid, claim.metadata.uid);
+
+  const swapped = structuredClone(values);
+  swapped.gateway.stateStorage.claimName = "another-route-claim";
+  rejectUpgrade(release, swapped, /Retire the existing state writers before switching/);
+  kubectlApply({ apiVersion: "v1", kind: "PersistentVolumeClaim", metadata: { name: "legacy-route-claim", namespace }, spec: {
+    accessModes: ["ReadWriteOncePod"], storageClassName: "", resources: { requests: { storage: "1Gi" } },
+  } });
+  const legacyClaim = get("pvc", "legacy-route-claim");
+  swapped.gateway.replicas = 0;
+  swapped.gateway.stateStorage.claimName = "legacy-route-claim";
+  rejectUpgrade(release, swapped, /already exists with different ownership, storage class or access modes/);
+  assert.equal(get("pvc", "legacy-route-claim").metadata.uid, legacyClaim.metadata.uid);
+  assert.deepEqual(get("pvc", "legacy-route-claim").spec.accessModes, ["ReadWriteOncePod"]);
+  console.log("Kind staged a retained chart-managed RWX claim at zero replicas, then started and rolled its Gateway without replacing the claim.");
+}
+
 async function verifyMaintenanceRollback(routeFiles) {
   const claims = () => ["sessions", "routes"].map((name) => {
     const claim = get("pvc", name);
@@ -271,6 +346,8 @@ async function verifyMaintenanceRollback(routeFiles) {
   assert.deepEqual(await exec(rolledBack, "long", 'cat "$HOME/.claude/projects/rollout.jsonl"'), { code: 0, stdout: "transcript\n" });
   assert.deepEqual(claims(), existingClaims);
   assert.deepEqual(onNode("ls", `/e2e/${namespace}/routes`).trim().split("\n"), routeFiles);
+  rejectUpgrade("standard", initial, /configured without Lease leadership/);
+  rejectUpgrade("edge", edge, /configured without Lease leadership/);
   console.log("Kind maintenance rollback to v0.8.19 preserved both claims, routes and the workspace transcript.");
 }
 
@@ -351,6 +428,11 @@ try {
   });
   assert.deepEqual(await exec(newEdge, "long", 'cat "$HOME/.claude/projects/rollout.jsonl"'), { code: 0, stdout: "transcript\n" });
   console.log("Kind controller and Gateway rolling handoff preserved HTTP/2 exec and the session transcript.");
+  await verifyManagedGatewayState();
+  const swappedBackend = structuredClone(initial);
+  swappedBackend.controller.sessionStorage.claimName = "another-session-claim";
+  swappedBackend.controller.sessionStorage.accessMode = "ReadWriteMany";
+  rejectUpgrade("standard", swappedBackend, /Retire the existing state writers before switching/);
   if (rollbackChart) await verifyMaintenanceRollback(routeFiles);
 } finally {
   for (const session of sessions) session.destroy();

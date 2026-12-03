@@ -40,7 +40,7 @@ select_values() {
         (pick(["image", "imageRepository", "imagePullSecrets", "internalTLS", "namespace", "persistentVolumeClaims"]) |
           del(.internalTLS.bootstrap, .internalTLS.clusterResourceNamespace)) +
         {"gateway": (
-          pick(["tlsSecretName", "credentialsSecretName", "backendTrustSecretName", "clientIdentity", "stateClaimName", "stateAccessMode", "rollingUpdate", "drainGraceMs", "principals", "resources"]) +
+          pick(["tlsSecretName", "credentialsSecretName", "backendTrustSecretName", "clientIdentity", "stateClaimName", "stateStorage", "stateAccessMode", "replicas", "rollingUpdate", "drainGraceMs", "principals", "resources"]) +
           {"internalTLS": (.internalTLS // {} | pick(["bootstrap", "clusterResourceNamespace"]))} +
           {"backends": (.controllers | with_entries(
             .key as $id |

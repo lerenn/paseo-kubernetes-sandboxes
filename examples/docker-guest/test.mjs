@@ -61,7 +61,7 @@ const profile = {
   docker: { enabled: true, image: image("docker-dind", "3"), sizeLimit: "10Gi" },
   podSpec: { serviceAccountName: "default" },
 };
-const sessionStorage = { claimName: "paseo-workspace-sessions" };
+const sessionStorage = { claimName: "paseo-workspace-sessions", accessMode: "ReadWriteMany" };
 const withSessionStorage = (spec) => ({
   ...spec,
   container: { ...spec.container, securityContext: { runAsUser: 1000, runAsGroup: 1000 } },
@@ -124,6 +124,13 @@ const controllerPod = {
 
 const storedController = structuredClone(controllerPod);
 const storedMain = storedController.spec.containers[0];
+const leaseEnvironment = [
+  { name: "CONTROLLER_LEADERSHIP_ENABLED", value: "true" },
+  { name: "CONTROLLER_DRAIN_GRACE_MS", value: "3540000" },
+  { name: "POD_NAME", valueFrom: { fieldRef: { fieldPath: "metadata.name" } } },
+  { name: "POD_UID", valueFrom: { fieldRef: { fieldPath: "metadata.uid" } } },
+];
+if (generated) storedMain.env.push(...leaseEnvironment);
 Object.assign(storedMain.securityContext, { runAsUser: 10001, runAsGroup: 1000 });
 storedMain.volumeMounts.push({ name: "session-storage", mountPath: "/sessions", subPath: "data" });
 storedController.spec.volumes.push({
@@ -680,7 +687,9 @@ if (!generated) {
   dryRun(withHome());
   kubectl(["delete", "validatingadmissionpolicybinding", policyName]);
   await eventually(() => dryRun(pod(gitPath, withSessionStorage(optedIn))));
-  dryRun(storedController, { user: replicasetController });
+  const leaseController = structuredClone(storedController);
+  leaseController.spec.containers[0].env.push(...leaseEnvironment);
+  dryRun(leaseController, { user: replicasetController });
 }
 // The relay sidecar is required on every sandbox pod and pinned exactly.
 {
@@ -735,12 +744,6 @@ if (generated) {
   assert.equal(policies.status, 0, policies.stderr);
   kubectl(["apply", "-f", "-"], { input: policies.stdout });
   const rolling = structuredClone(storedController);
-  rolling.spec.containers[0].env.push(
-    { name: "CONTROLLER_LEADERSHIP_ENABLED", value: "true" },
-    { name: "CONTROLLER_DRAIN_GRACE_MS", value: "3540000" },
-    { name: "POD_NAME", valueFrom: { fieldRef: { fieldPath: "metadata.name" } } },
-    { name: "POD_UID", valueFrom: { fieldRef: { fieldPath: "metadata.uid" } } },
-  );
   await eventually(() => dryRun(rolling, { user: replicasetController }));
   const stamped = structuredClone(rolling);
   stamped.spec.containers[0].env.push({ name: "PASEO_SANDBOX_POD_REVISION", value: "a".repeat(64) });

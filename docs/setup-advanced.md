@@ -313,6 +313,72 @@ persistentVolumeClaims:
 
 If the claim should use dynamic provisioning, omit `volumeName` and use a suitable storage class. For static prebinding, the cluster operator provisions a PV for each claim. Set the claim's `volumeName` to that PV and the same `storageClassName` on both resources. Use an empty class on both sides for classless prebinding. Reserve the PV with a matching `claimRef.namespace` and `claimRef.name`, and verify capacity, access modes and volume mode agree. Use a `Retain` reclaim policy for an existing daemon export, and confirm that each vCluster storage alias points at the intended export. The chart places Helm's keep annotation on managed namespaces and claims. Configure corresponding retention in your GitOps controller before managing persistent resources with it.
 
+### Gateway route storage
+
+A normal Gateway install creates a retained RWX filesystem claim. In the shared
+installation values, select an RWX-capable StorageClass in the Gateway namespace.
+Set the equivalent fields under `gateway` when using per-release Helm values.
+The storage provider must support overlapping mounts, atomic same-directory
+rename, and file and directory fsync. Verify the provisioner in a disposable
+namespace before use. For an existing compatible claim, set `stateClaimName`
+and declare its `stateAccessMode` when rendering offline. Live Helm also checks
+its actual access mode. Keep one owner for each claim. Use a new name for a
+chart-managed claim and reserve `persistentVolumeClaims` for other claims.
+
+```yaml
+stateStorage:
+  storageClassName: shared-filesystem
+  size: 2Gi
+```
+
+The default claim name is `<release>-sandbox-gateway-state`. Set
+`stateStorage.claimName` to choose another name. Helm keeps the claim on release
+removal. Argo CD prompts for prune and deletion confirmation. Use a retained
+backing volume and keep backups independently of the release.
+
+#### Move an existing route claim during maintenance
+
+1. Pause launches and execs and let the existing Gateway finish admitted work.
+   Scale the Gateway to zero while it still references the old claim. For
+   GitOps, sync and verify this as a separate step. If migrating a release
+   older than the `replicas` setting, suspend reconciliation and scale its
+   Deployment to zero directly. Wait for every Gateway Pod from every ReplicaSet
+   to retire. In vCluster, also verify the matching host Pods are gone or fenced.
+2. Apply the chart with the following shared values. Remove the old
+   `stateClaimName` and `stateAccessMode` from the Gateway values. Choose a new
+   claim name and wait for it to be `Bound`. The Gateway stays at zero replicas
+   while the chart provisions the new claim.
+
+   ```yaml
+   replicas: 0
+   stateStorage:
+     claimName: gateway-state-rwx
+     storageClassName: shared-filesystem
+     size: 2Gi
+   rollingUpdate:
+     bootstrap: true
+   ```
+
+3. Use a temporary maintenance Pod in the Gateway namespace to mount the old
+   claim read-only and the new claim writable. Back up the old claim. Copy its
+   route JSON files into the root of the new claim, preserving names and
+   contents. Compare the file list and SHA-256 sums on both mounts. Confirm the
+   new files and directory are accessible to Gateway UID/GID 1000. Delete the
+   copy Pod and wait for its mounts to detach. Keep the old claim and backup.
+4. Verify the offline copy and that no legacy Gateway Pod is present. Apply
+   `replicas: 1` and `rollingUpdate.bootstrap: false` while keeping the new
+   `stateStorage` values. Check the Ready lease holder and an existing route
+   before resuming launches. Apply and verify each stage separately in GitOps.
+
+To reverse the storage move, pause and drain again, scale to zero, and back up
+both claims. Copy the complete current route snapshot back to the original
+claim while it has no Gateway writer. Check its checksum and ownership and
+detach the copy Pod. Set `stateClaimName` to the original claim, remove
+`stateStorage.claimName`, and declare the original `stateAccessMode`. Keep the
+new claim and its backup. An RWOP claim requires the explicit maintenance path
+or the pinned previous release. Complete
+the same readiness and route checks before allowing launches.
+
 ### Launch preflight
 
 Controller and Gateway probes report listener health. Authenticated
@@ -530,7 +596,7 @@ controllers:
 
 Set each config directory to the absolute in-pod path the harness resolves. Claude uses `CLAUDE_CONFIG_DIR` or `$HOME/.claude`. Codex uses `CODEX_HOME` or `$HOME/.codex`. If you use a custom path, set the matching environment override on the workspace image or profile. The image must give the sandbox UID a writable config directory and provide `ln -sT` and `readlink`. Create these directories in the image before mounting individual provider files, so that the container runtime keeps the parent directories' ownership. The launcher leaves pre-existing session directories in place and reports a conflict, so migrate session data before you use an image that prepopulates those paths. Every command in the sandbox, including terminals and Git, starts through this check. A mismatch therefore blocks the whole sandbox, not only the agent, until the image or environment is fixed. All profiles that share a backend must run the sandbox as the same UID, so that a workspace keeps write access to its history when it moves between profiles.
 
-Provision a separate retained PVC for each backend. The filesystem must support writable Kubernetes subPath mounts, atomic same-filesystem rename and directory fsync. Use ReadWriteMany when the controller and workspace pods can run on different nodes. Create its `data/` directory as described below. The chart runs the controller with that UID and GID. Set the workspace's effective GID to the same GID, and leave pod-level `fsGroup` unset. On a network filesystem, check that nodes can mount private subdirectories and that workloads cannot connect directly to the storage export. Verify this from both Standard and Docker workloads before rollout. The controller refuses to start without the mount or when its directory-sync check fails.
+Provision a separate retained PVC for each backend. The filesystem must support writable Kubernetes subPath mounts, atomic same-filesystem rename and directory fsync. Use ReadWriteMany when the controller and workspace pods can run on different nodes. ReadWriteOnce is suitable only when the storage topology keeps both controller Pods and all of their workspace Pods on the same node. Before switching session claims, retire the sandbox writers using the old claim while the old controller can finalize their sessions. Pause launches and fully stop the controller before copying or mounting its replacement claim. Create its `data/` directory as described below. The chart runs the controller with that UID and GID. Set the workspace's effective GID to the same GID, and leave pod-level `fsGroup` unset. On a network filesystem, check that nodes can mount private subdirectories and that workloads cannot connect directly to the storage export. Verify this from both Standard and Docker workloads before rollout. The controller refuses to start without the mount or when its directory-sync check fails.
 
 Some NFS servers reject fsync on directories. Longhorn RWX volumes, for example, return `EREMOTEIO`. If the claim is a hard NFS mount of an export you have verified uses `sync`, set `sessionStorage.nfsSyncExport: true`. A server exporting with `sync` commits creates, renames and removals to stable storage before it replies, so the controller then skips directory fsync. The controller still refuses to start if the acknowledged storage is not mounted as NFS, or is mounted `soft` or `softerr`. Do not set it for an `async` export. Without it, the controller keeps requiring directory fsync and refuses to start when that fails. Workloads must not be able to reach the NFS server directly. Block sandbox egress to it, for example port 2049, with a NetworkPolicy.
 

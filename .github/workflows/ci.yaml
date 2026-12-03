@@ -63,7 +63,10 @@ jobs:
           for role in gateway standard docker; do
             scripts/helm-installation "$values" "$role" lint "$chart"
             scripts/helm-installation "$values" "$role" template "$role" "$chart" > "$RUNNER_TEMP/$role-render.yaml"
-            if grep -Eq '^kind: (Namespace|PersistentVolumeClaim)$' "$RUNNER_TEMP/$role-render.yaml"; then
+            if grep -Eq '^kind: Namespace$' "$RUNNER_TEMP/$role-render.yaml"; then exit 1; fi
+            if [ "$role" = gateway ]; then
+              test "$(yq -r 'select(.kind == "PersistentVolumeClaim").metadata.name' "$RUNNER_TEMP/$role-render.yaml")" = gateway-sandbox-gateway-state
+            elif grep -Eq '^kind: PersistentVolumeClaim$' "$RUNNER_TEMP/$role-render.yaml"; then
               exit 1
             fi
             # Every backend, and only backends, guards its session claim; Docker's guest guard stays opt-in.

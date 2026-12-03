@@ -568,12 +568,67 @@ object.spec.containers.all(c, c.name == 'bootstrap' &&
   (!has(c.securityContext.privileged) || !c.securityContext.privileged))
 {{- end -}}
 
+{{- define "sandbox.podHasLease" -}}
+{{- $configured := false -}}
+{{- range .spec.containers -}}
+  {{- range .env -}}
+    {{- if and (eq .name $.env) (eq .value "true") -}}
+      {{- $configured = true -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- $configured -}}
+{{- end -}}
+
+{{- define "sandbox.rollingUpdate" -}}
+{{- if not (deepEqual .settings.enabled true) -}}
+  {{- fail (printf "%s.rollingUpdate.enabled must be true. Use rollingUpdate.bootstrap=true only for the maintenance bootstrap." .component) -}}
+{{- end -}}
+{{- if not (kindIs "bool" .settings.bootstrap) -}}
+  {{- fail (printf "%s.rollingUpdate.bootstrap must be true or false." .component) -}}
+{{- end -}}
+{{- $rolling := not .settings.bootstrap -}}
+{{- if .root.Release.IsUpgrade -}}
+  {{- $namespace := .root.Release.Namespace -}}
+  {{- $existing := lookup "apps/v1" "Deployment" $namespace .deployment -}}
+  {{- if and $rolling $existing (ne (include "sandbox.podHasLease" (dict "spec" $existing.spec.template.spec "env" .leadershipEnv)) "true") -}}
+    {{- fail (printf "%s is configured without Lease leadership. Drain it and use %s.rollingUpdate.bootstrap=true for the maintenance upgrade." .deployment .component) -}}
+  {{- end -}}
+  {{- $pods := lookup "v1" "Pod" $namespace "" -}}
+  {{- range $pods.items -}}
+    {{- $labels := default dict .metadata.labels -}}
+    {{- $componentPod := eq (get $labels "app.kubernetes.io/name") $.deployment -}}
+    {{- $sandboxPod := and (eq $.component "controller") (eq (get $labels "app.kubernetes.io/managed-by") "paseo-sandbox-controller") (eq (get $labels "app.kubernetes.io/instance") $.deployment) -}}
+    {{- if or $componentPod $sandboxPod -}}
+      {{- if and $componentPod (ne (include "sandbox.podHasLease" (dict "spec" .spec "env" $.leadershipEnv)) "true") -}}
+        {{- fail (printf "Lease-unaware Pod %s still exists. Drain and scale %s to zero before the maintenance upgrade." .metadata.name $.deployment) -}}
+      {{- end -}}
+      {{- $mounted := "" -}}
+      {{- range .spec.volumes -}}
+        {{- if and (eq .name $.volume) .persistentVolumeClaim -}}
+          {{- $mounted = .persistentVolumeClaim.claimName -}}
+        {{- end -}}
+      {{- end -}}
+      {{- if ne $mounted $.claim -}}
+        {{- fail (printf "Pod %s is using claim %q. Retire the existing state writers before switching %s to %q." .metadata.name $mounted $.deployment $.claim) -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- $rolling -}}
+{{- end -}}
+
 {{- define "sandbox.rolloutAccessMode" -}}
 {{- if .rolling -}}
   {{- $declared := default dict (index (default dict .root.Values.persistentVolumeClaims) .claim) -}}
   {{- $existing := lookup "v1" "PersistentVolumeClaim" .root.Release.Namespace .claim -}}
   {{- $modes := default list $declared.accessModes -}}
-  {{- if $existing -}}{{- $modes = $existing.spec.accessModes -}}{{- end -}}
+  {{- if $existing -}}
+    {{- if eq (default "Filesystem" $existing.spec.volumeMode) "Block" -}}
+      {{- fail (printf "%s requires a filesystem claim for rolling updates." .setting) -}}
+    {{- end -}}
+    {{- $modes = $existing.spec.accessModes -}}
+  {{- end -}}
   {{- $mode := default "" .mode -}}
   {{- if and (not $mode) (has "ReadWriteMany" $modes) -}}{{- $mode = "ReadWriteMany" -}}{{- end -}}
   {{- if and (not $mode) (has "ReadWriteOnce" $modes) -}}{{- $mode = "ReadWriteOnce" -}}{{- end -}}
