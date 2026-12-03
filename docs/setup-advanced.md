@@ -346,8 +346,8 @@ backing volume and keep backups independently of the release.
    to retire. In vCluster, also verify the matching host Pods are gone or fenced.
 2. Apply the chart with the following shared values. Remove the old
    `stateClaimName` and `stateAccessMode` from the Gateway values. Choose a new
-   claim name and wait for it to be `Bound`. The Gateway stays at zero replicas
-   while the chart provisions the new claim.
+   claim name. Apply this stage without Helm `--wait`. The Gateway stays at zero
+   replicas while the chart creates the claim.
 
    ```yaml
    replicas: 0
@@ -359,10 +359,12 @@ backing volume and keep backups independently of the release.
      bootstrap: true
    ```
 
-3. Use a temporary maintenance Pod in the Gateway namespace to mount the old
-   claim read-only and the new claim writable. Back up the old claim. Copy its
-   route JSON files into the root of the new claim, preserving names and
-   contents. Compare the file list and SHA-256 sums on both mounts. Confirm the
+3. Create a temporary maintenance Pod in the Gateway namespace with the old
+   claim mounted read-only and the new claim writable. For `WaitForFirstConsumer`
+   classes, this Pod allows provisioning while the Gateway stays stopped. Wait
+   for the new claim to be `Bound` and for both mounts to be available. Back up
+   the old claim and copy its route JSON files into the root of the new claim,
+   preserving names and contents. Compare the file list and SHA-256 sums on both mounts. Confirm the
    new files and directory are accessible to Gateway UID/GID 1000. Delete the
    copy Pod and wait for its mounts to detach. Keep the old claim and backup.
 4. Verify the offline copy and that no legacy Gateway Pod is present. Apply
