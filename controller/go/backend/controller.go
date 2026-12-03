@@ -69,6 +69,7 @@ type Controller struct {
 	locks, profileLocks workspaceLocks
 	crashes             *crashTracker
 	replacements        *replacementQueue
+	notices             notices
 	releaseRevision     string
 	activityMu          sync.Mutex
 	activity            map[string]activityEntry
@@ -237,10 +238,13 @@ func (c *Controller) retireDead(ctx context.Context, pod *leadership.SandboxPod,
 		return nil, false, nil
 	}
 	if !c.crashes.died(workspace, pod.Metadata.UID, *failure) {
+		c.reportLoopedOnce(pod, failure)
 		return failure, false, nil
 	}
 	err := c.client.DeleteSandbox(ctx, pod, false)
-	if errors.Is(err, leadership.ErrConflict) {
+	if err == nil {
+		c.reportPod(pod, "pod-failed", failure.describe(), "failed")
+	} else if errors.Is(err, leadership.ErrConflict) {
 		err = nil
 	}
 	return failure, true, err
@@ -307,6 +311,11 @@ func (c *Controller) advanceReplacement(ctx context.Context, item replacementIte
 	if err := c.client.DeleteSandbox(ctx, current, false); err != nil && !errors.Is(err, leadership.ErrConflict) {
 		return replacementResult{}, err
 	}
+	reason := "controller-updated"
+	if item.Reason == "ProfileChanged" {
+		reason = "profile-changed"
+	}
+	c.reportPod(current, reason, "", "deleted")
 	c.crashes.replacing(item.Workspace, item.PodUID, *failure)
 	return replacementResult{failure: failure, retiring: true, pending: true}, nil
 }
@@ -404,6 +413,9 @@ func (c *Controller) Stop(ctx context.Context, call Request) (any, error) {
 	if pod != nil {
 		if err := c.client.DeleteSandbox(ctx, pod, false); err != nil {
 			return nil, err
+		}
+		if pod.Metadata.DeletionTimestamp == nil {
+			c.reportPod(pod, "deleted-by-request", "", "deleted")
 		}
 	}
 	c.crashes.clear(name)
@@ -548,6 +560,7 @@ func (c *Controller) Launch(ctx context.Context, call Request) (any, error) {
 				start["warm"] = true
 			} else if cold != "" {
 				start["cold"] = cold
+				c.reportCold(call, name, cold)
 			}
 		}
 	}

@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"time"
 )
 
 type APIError struct {
@@ -248,4 +249,20 @@ func (k *KubeClient) Service(ctx context.Context, name string) (Metadata, error)
 		return Metadata{}, errors.New("Kubernetes controller Service not found")
 	}
 	return service.Metadata, nil
+}
+
+func (k *KubeClient) CreateEvent(ctx context.Context, pod *SandboxPod, controller, reason, message, eventType string) error {
+	target := map[string]string{"apiVersion": "apps/v1", "kind": "Deployment", "name": controller, "namespace": k.namespace}
+	if pod != nil {
+		target = map[string]string{"apiVersion": "v1", "kind": "Pod", "name": pod.Metadata.Name, "uid": pod.Metadata.UID, "namespace": k.namespace}
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	event := map[string]any{
+		"apiVersion": "v1", "kind": "Event", "metadata": map[string]string{"generateName": target["name"] + "."},
+		"involvedObject": target, "type": eventType, "reason": reason, "message": message,
+		"firstTimestamp": now, "lastTimestamp": now, "count": 1, "source": map[string]string{"component": "paseo-sandbox-controller"},
+	}
+	var result json.RawMessage
+	_, err := k.request(ctx, http.MethodPost, k.path("/api/v1", "events", ""), event, &result)
+	return err
 }

@@ -274,6 +274,7 @@ func (w *warmPool) reconcile(ctx context.Context, current *warmInventory) (map[s
 			}
 			return nil, err
 		}
+		c.reportPod(&pod, problem.Reason, problem.Detail, "discarded")
 		if found {
 			current.discarded[id] = *problem
 		}
@@ -444,6 +445,9 @@ func (w *warmPool) tick(ctx context.Context) error {
 			}
 			if w.item(principal, name) == nil {
 				err = c.client.DeleteSandbox(ctx, &pod, true)
+				if err == nil {
+					c.reportPod(&pod, "no-inventory-after-restart", "", "discarded")
+				}
 			}
 			release()
 			if err != nil && !errors.Is(err, leadership.ErrConflict) {

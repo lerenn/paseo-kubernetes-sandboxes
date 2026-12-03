@@ -3,6 +3,7 @@ package backend
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -26,6 +27,9 @@ func (c *Controller) sweepOwned(ctx context.Context, pod *leadership.SandboxPod,
 		err := c.client.DeleteSandbox(ctx, pod, false)
 		if errors.Is(err, leadership.ErrConflict) {
 			return nil
+		}
+		if err == nil {
+			c.reportPod(pod, "stranded-claim", "workspace pod "+workspace, "deleted")
 		}
 		return err
 	}
@@ -70,6 +74,9 @@ func (c *Controller) sweepOwned(ctx context.Context, pod *leadership.SandboxPod,
 		if err != nil && !errors.Is(err, leadership.ErrConflict) {
 			return err
 		}
+		if err == nil {
+			c.reportPod(pod, "idle-timeout", fmt.Sprintf("%d min", int(idle.Minutes())), "deleted")
+		}
 		c.activityMu.Lock()
 		delete(c.activity, workspace)
 		c.activityMu.Unlock()
@@ -89,6 +96,7 @@ func (c *Controller) sweep(ctx context.Context) error {
 	names := make(map[string]bool, len(pods))
 	for _, pod := range pods {
 		names[pod.Metadata.Name] = true
+		c.reportStuck(&pod)
 	}
 	workspaces := make(map[string]bool, len(pods))
 	for _, pod := range pods {
@@ -121,6 +129,7 @@ func (c *Controller) sweep(ctx context.Context) error {
 	}
 	c.activityMu.Unlock()
 	c.crashes.prune()
+	c.pruneNotices(pods)
 	return nil
 }
 
