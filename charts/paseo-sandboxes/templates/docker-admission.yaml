@@ -84,7 +84,7 @@ spec:
       expression: {{ $controller | toJson | quote }}
     - name: sharedHomeClaim
       expression: {{ default "" $home.claimName | toJson | quote }}
-    # SSH keys (controller/ssh.mjs): read-only shared-home files under ~/.ssh in main, and the generated Git config.
+    # SSH keys (internal/podspec): read-only shared-home files under ~/.ssh in main, and the generated Git config.
     - name: sshPath
       expression: {{ if $profile.ssh }}{{ $profile.ssh.path | toJson | quote }}{{ else }}"''"{{ end }}
     - name: gitConfigMap
@@ -116,7 +116,7 @@ spec:
     - name: repositorySubPath
       expression: >-
         {{ if $repository }}{{ with $repository.subPath }}{{ printf "%s/" . | toJson }} + {{ end }}variables.repositoryPath.substring(size({{ printf "%s/" $repository.basePath | toJson }})){{ else }}''{{ end }}
-    # The Git metadata a sandbox must not write is mounted read-only (controller/pod.mjs writableGitPaths).
+    # The Git metadata a sandbox must not write is mounted read-only (internal/podspec).
     - name: gitLayout
       expression: "('paseo.dev/git-layout' in object.metadata.annotations) ? object.metadata.annotations['paseo.dev/git-layout'] : ''"
     - name: gitAdmin
@@ -130,15 +130,15 @@ spec:
     - name: gitAdminPath
       expression: >-
         variables.gitLayout == 'linked' ? variables.repositoryPath + '/worktrees/' + variables.gitAdmin.split('/')[1] : ''
-    # Every Git mount of main, exactly as controller/pod.mjs builds it: [volume, mountPath, subPath, ro|rw].
+    # Every Git mount of main, exactly as internal/podspec builds it: [volume, mountPath, subPath, ro|rw].
     # The Git directory is read-only; objects, refs, logs and the workspace's own admin directory are
     # writable; other worktrees' admin directories are hidden behind a pod-local empty directory.
-    # Submodule repositories (controller/pod.mjs parseSubmodules), as module:admin pairs.
+    # Submodule repositories (internal/podspec.ParseGitLayout), as module:admin pairs.
     - name: submodules
       expression: >-
         ('paseo.dev/git-submodules' in object.metadata.annotations) && object.metadata.annotations['paseo.dev/git-submodules'] != '' ?
           object.metadata.annotations['paseo.dev/git-submodules'].split(',') : []
-    # Each submodule mount is the one its own annotation entry names, in the annotation's order (controller/pod.mjs
+    # Each submodule mount is the one its own annotation entry names, in the annotation's order (internal/podspec
     # builds them in that order), compared as lists so the check stays linear.
     - name: subPaths
       expression: >-

@@ -25,7 +25,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { sandboxName } from "../../controller/policy.mjs";
+import { sandboxName } from "./sandbox-fixtures.mjs";
 
 const [kubeconfig, node, controllerImage] = process.argv.slice(2);
 const upgradedVersion = "999.0.0";

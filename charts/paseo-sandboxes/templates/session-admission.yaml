@@ -60,7 +60,7 @@ spec:
           !has(c.volumeMounts) || c.volumeMounts.all(m, m.name != 'session-storage'))
     # A sandbox's main container runs as the daemon's UID and shares the checkout's Git directory, which
     # the daemon later runs Git in. It must be mounted read-only, with only objects, refs and logs and
-    # the workspace's own admin directory writable, as the controller builds it (controller/pod.mjs),
+    # the workspace's own admin directory writable, as the controller builds it (internal/podspec),
     # for every profile.
     - name: annotations
       expression: "has(object.metadata.annotations) ? object.metadata.annotations : {}"
@@ -74,7 +74,7 @@ spec:
       expression: "'paseo.dev/git-admin' in variables.annotations ? variables.annotations['paseo.dev/git-admin'] : ''"
     - name: writableGit
       expression: "['objects', 'refs']"
-    # SSH keys (controller/ssh.mjs): shared-home files under ~/.ssh and the generated Git config, read-only
+    # SSH keys (internal/podspec): shared-home files under ~/.ssh and the generated Git config, read-only
     # and in main only; the Git config volume only when the backend enables SSH.
     - name: sshPath
       expression: {{ if $first.ssh }}{{ $first.ssh.path | toJson | quote }}{{ else }}"''"{{ end }}
@@ -93,7 +93,7 @@ spec:
           c.volumeMounts.all(m, m.name != 'sandbox-git' && !(m.name == 'shared-home' && variables.sshPath != '' && has(m.subPath) && m.subPath.startsWith(variables.sshPath + '/'))))) &&
         (!has(object.spec.initContainers) || object.spec.initContainers.all(c, !has(c.volumeMounts) ||
           c.volumeMounts.all(m, m.name != 'sandbox-git' && !(m.name == 'shared-home' && variables.sshPath != '' && has(m.subPath) && m.subPath.startsWith(variables.sshPath + '/')))))
-    # Submodule repositories (controller/pod.mjs parseSubmodules), as module:admin pairs.
+    # Submodule repositories (internal/podspec.ParseGitLayout), as module:admin pairs.
     - name: submodules
       expression: >-
         ('paseo.dev/git-submodules' in variables.annotations) && variables.annotations['paseo.dev/git-submodules'] != '' ?
@@ -104,7 +104,7 @@ spec:
       expression: >-
         object.spec.containers.exists(c, c.name == 'main' && has(c.volumeMounts)) ?
           object.spec.containers.filter(c, c.name == 'main')[0].volumeMounts : []
-    # Each submodule mount is the one its own annotation entry names, in the annotation's order (controller/pod.mjs
+    # Each submodule mount is the one its own annotation entry names, in the annotation's order (internal/podspec
     # builds them in that order), compared as lists so the check stays linear.
     - name: subPaths
       expression: >-

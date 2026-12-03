@@ -1,6 +1,6 @@
 # Go port compatibility
 
-The reference is the published v0.8.20 source at `99b142b2b33fa2395c16de7476dbdae7339a6952`. The Go runtime binaries build from `controller/go/cmd`. The current chart and production image use Go; the Node.js reference and JavaScript tests remain available for interoperability testing.
+The reference is the published v0.8.20 source at `99b142b2b33fa2395c16de7476dbdae7339a6952`. Go entry points live in `controller/cmd` and `gateway/cmd` in one root module. Private service code lives in each service’s `internal` directory, with shared code under the root `internal`. The historical file paths below refer to the v0.8.20 tag. CI builds the pinned v0.8.19 source to exercise the forward migration and rollback against the Go image.
 
 | Contract | Reference | Go implementation |
 |---|---|---|

@@ -50,15 +50,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
-        with: {node-version: '22', cache: npm, cache-dependency-path: controller/package-lock.json}
-      - run: npm ci --ignore-scripts && npm test && node --check server.mjs
-        working-directory: controller
+        with: {node-version: '22'}
       - uses: azure/setup-helm@v4
       - uses: actions/setup-go@v5
         with: {go-version: '1.25', cache: false}
       - name: Test and vet the Go sandbox runtime
         run: go test -race ./... && go vet ./...
-        working-directory: controller/go
       - run: go install github.com/mikefarah/yq/v4@v4.49.1
       - run: |
           chart=charts/paseo-sandboxes
@@ -126,10 +123,11 @@ jobs:
               node --input-type=module -e '
                 import assert from "node:assert/strict";
                 import { readFileSync } from "node:fs";
-                import { createPolicy } from "./controller/policy.mjs";
+                import { validateProfile } from "./.github/scripts/sandbox-fixtures.mjs";
                 const profile = process.argv[1];
-                const policy = createPolicy(JSON.parse(readFileSync(0, "utf8")));
-                assert.equal(policy.profileFor("paseo-daemon", profile).sharedHome.mounts[0].access, "ro");
+                const config = JSON.parse(readFileSync(0, "utf8"));
+                assert.ok(config.principals["paseo-daemon"].profiles.includes(profile));
+                assert.equal(validateProfile(profile, config.profiles[profile]).sharedHome.mounts[0].access, "ro");
               ' "$profile"
           done
       - run: docker build -f controller/Dockerfile -t paseo-sandbox-controller:ci .

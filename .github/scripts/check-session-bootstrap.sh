@@ -4,13 +4,13 @@
 set -euo pipefail
 chart=charts/paseo-sandboxes
 values=config/installation-values.example.yaml
-image=${BOOTSTRAP_IMAGE:-node:22-bookworm-slim}
+image=${BOOTSTRAP_IMAGE:-debian:bookworm-slim}
 dir=$(mktemp -d)
 trap 'docker run --rm -v "$dir:/w" "$image" rm -rf /w/claims; rm -rf "$dir"' EXIT
 command=$(scripts/helm-installation "$values" standard template standard "$chart" -n standard \
   --show-only templates/session-bootstrap.yaml | yq -o=json -I=0 '.spec.template.spec.containers[0].command')
 test "$command" = '["/paseo-session-bootstrap","1000"]'
-(cd controller/go && CGO_ENABLED=0 go build -trimpath -o "$dir/bootstrap" ./cmd/session-bootstrap)
+CGO_ENABLED=0 go build -trimpath -o "$dir/bootstrap" ./controller/cmd/session-bootstrap
 
 # prepare <name> <shell run as root to build the claim root>
 prepare() { docker run --rm -v "$dir:/w" "$image" sh -ec "mkdir -p /w/claims/$1 && cd /w/claims/$1 && $2"; }

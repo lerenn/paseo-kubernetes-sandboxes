@@ -52,10 +52,39 @@ fails_with "Profile standard sets ssh, which is sandbox-wide" --set controller.p
 fails_with "sandbox.ssh.path .claude overlaps" --set controller.sandbox.ssh.path=.claude
 fails_with "sandbox.ssh.path .ssh overlaps .ssh/config" \
   --set-json 'controller.sandbox.sharedHome.mounts=[{"subPath":".ssh/config","mountPath":"/home/paseo/.ssh-config","access":"rw"}]'
-# The rendered Git config is exactly what the controller documents (controller/ssh.mjs sandboxGitConfig).
-# (yq adds a final newline; compare the text itself.)
-diff <(printf '%s\n' "$(gitconfig --set-json 'controller.sandbox.ssh.hosts=["github.com","gitlab.example.com"]')") \
-  <(printf '%s\n' "$(node --input-type=module -e 'import { sandboxGitConfig } from "./controller/ssh.mjs"; process.stdout.write(sandboxGitConfig(["github.com", "gitlab.example.com"]))')")
-diff <(printf '%s\n' "$(gitconfig --set-json 'controller.sandbox.ssh.hosts=["github.com/anyshift-io","gitlab.example.com/a/b"]')") \
-  <(printf '%s\n' "$(node --input-type=module -e 'import { sandboxGitConfig } from "./controller/ssh.mjs"; process.stdout.write(sandboxGitConfig(["github.com/anyshift-io", "gitlab.example.com/a/b"]))')")
+# Verify the generated rewrite table with Git, including canonical SSH and push URLs.
+gitconfig --set-json 'controller.sandbox.ssh.hosts=["github.com/anyshift-io","gitlab.example.com/a/b"]' > "$work/gitconfig"
+for scope in github.com/anyshift-io gitlab.example.com/a/b; do
+  host=${scope%%/*}
+  owner=${scope#*/}
+  canonical="git@$host:$owner/"
+  expected=$(printf '%s\n' "https://$host/$owner/" "ssh://git@$host/$owner/" "$canonical")
+  for rule in insteadOf pushInsteadOf; do
+    test "$(git config --file "$work/gitconfig" --get-all "url.$canonical.$rule")" = "$expected"
+  done
+done
+# The image may rewrite SSH to HTTPS. The generated system config must take
+# precedence for both fetch and push while preserving behavior outside its scope.
+cat > "$work/image-gitconfig" <<'EOF'
+[url "https://github.com/"]
+  insteadOf = git@github.com:
+  insteadOf = ssh://git@github.com/
+  pushInsteadOf = git@github.com:
+  pushInsteadOf = ssh://git@github.com/
+EOF
+export GIT_CONFIG_SYSTEM="$work/system-gitconfig" GIT_CONFIG_GLOBAL=/dev/null
+git init -q "$work/repo"
+git -C "$work/repo" remote add fixture https://github.com/anyshift-io/x
+for scope in github.com github.com/anyshift-io; do
+  gitconfig --set "controller.sandbox.ssh.hosts={$scope}" |
+    sed "s@/etc/gitconfig@$work/image-gitconfig@" > "$GIT_CONFIG_SYSTEM"
+  for url in git@github.com:anyshift-io/x https://github.com/anyshift-io/x ssh://git@github.com/anyshift-io/x; do
+    test "$(git -C "$work/repo" ls-remote --get-url "$url")" = git@github.com:anyshift-io/x
+    git -C "$work/repo" remote set-url fixture "$url"
+    git -C "$work/repo" remote get-url --push fixture |
+      grep -Fxq 'git@github.com:anyshift-io/x'
+  done
+done
+test "$(git -C "$work/repo" ls-remote --get-url git@github.com:other/y)" = https://github.com/other/y
+test "$(git -C "$work/repo" ls-remote --get-url https://github.com/anyshift-iox/y)" = https://github.com/anyshift-iox/y
 echo "SSH: on by default with a shared home, off when disabled or without one, validated, Git config per host."

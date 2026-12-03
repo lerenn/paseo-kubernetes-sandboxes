@@ -4,7 +4,7 @@ import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { runSafeGit } from "./safe-git.js";
 
 // The Git layout a launch reports, so the pod mounts the Git paths that would run code as the daemon
-// read-only (controller/pod.mjs protectedGitPaths), and the checks a launch makes first. Every Git
+// read-only (internal/podspec), and the checks a launch makes first. Every Git
 // command here runs through runSafeGit.
 
 export type GitLayout =
@@ -45,7 +45,7 @@ export async function gitLayout(root: string, commonDir: string | null): Promise
 }
 
 // The Git directory is mounted read-only in sandboxes, with objects, refs and logs mounted read-write
-// over it and worktrees/ hidden behind a pod-local directory (controller/pod.mjs). These must exist
+// over it and worktrees/ hidden behind a pod-local directory (internal/podspec). These must exist
 // before a launch: the kubelet would otherwise create them as root, which the daemon couldn't write later.
 export const writableGitDirectories = ["objects", "refs", "logs"] as const;
 const parkDirectory = "paseo-sandbox-reserved";

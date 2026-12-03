@@ -22,7 +22,7 @@ import { connect as connectSocket } from "node:net";
 
 const REQUEST = { START: 0, STDIN: 1, RESIZE: 2, EOF: 3, SIGNAL: 4 };
 const RESPONSE = { STDOUT: 1, STDERR: 2, EXIT: 3 };
-// Mirrors controller/sandbox-api.mjs: name the level the request is written in and check the echo.
+// Mirrors gateway/internal/gateway/upstream.go: name the level the request is written in and check the echo.
 const supportedSandboxApis = [2];
 const sandboxApi = 2;
 const fail = (message, code = 64) => {
