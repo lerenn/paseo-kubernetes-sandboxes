@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"unicode/utf16"
+	"unicode/utf8"
 )
 
 const (
@@ -150,12 +151,13 @@ func (h *Handler) authenticate(r *http.Request) string {
 		return ""
 	}
 	digest := sha256.Sum256([]byte(match[1]))
+	var found string
 	for name, principal := range h.principals {
 		if subtle.ConstantTimeCompare(digest[:], principal.digest) == 1 {
-			return name
+			found = name
 		}
 	}
-	return ""
+	return found
 }
 
 func (h *Handler) ready() bool {
@@ -306,7 +308,7 @@ func (h *Handler) route(method, path string, request *Request) (operation, int, 
 	}
 	if match := sandboxPath.FindStringSubmatch(path); match != nil {
 		workspace, err := url.PathUnescape(match[1])
-		if err != nil || len(match[1]) > 2400 || workspace == "" || strings.ContainsRune(workspace, 0) || len(utf16.Encode([]rune(workspace))) > 200 {
+		if err != nil || len(match[1]) > 2400 || workspace == "" || !utf8.ValidString(workspace) || strings.ContainsRune(workspace, 0) || len(utf16.Encode([]rune(workspace))) > 200 {
 			return nil, 0, false
 		}
 		request.Workspace = workspace
