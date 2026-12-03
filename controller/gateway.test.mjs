@@ -11,6 +11,7 @@ import { test } from "node:test";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { createGateway, shutdownGateway } from "./gateway.mjs";
+import { trackConnections } from "./http-drain.mjs";
 import { createPolicy } from "./policy.mjs";
 
 const token = (character) => character.repeat(43);
@@ -48,7 +49,7 @@ async function fixture(t, { commandFixture = false, launchFailure, controllerApi
   const files = new Map([["ca", ca], ["/credentials/tls.key", legitimate.key], ["/credentials/tls.crt", legitimate.cert]]);
   const accesses = [];
   let onCancel;
-  const sessions = new Set();
+  let connections;
   function backend(name, privileged, credentials) {
     const sandboxes = new Map();
     const policy = createPolicy({
@@ -139,14 +140,11 @@ async function fixture(t, { commandFixture = false, launchFailure, controllerApi
   let gateway;
   async function start() {
     gateway = createGateway({ config, state, tls, load: (key) => files.get(key) });
-    gateway.on("session", (session) => {
-      sessions.add(session);
-      session.once("close", () => sessions.delete(session));
-    });
+    connections = trackConnections(gateway);
     url = await listen(gateway);
   }
   async function stop() {
-    for (const session of sessions) session.destroy();
+    connections.destroy();
     await new Promise((resolve) => gateway.close(resolve));
   }
   await start();
@@ -166,7 +164,7 @@ async function fixture(t, { commandFixture = false, launchFailure, controllerApi
   }
   return {
     call, accesses, config, address: () => url, ca, start, stop, gateway: () => gateway,
-    drain: (graceMs) => shutdownGateway(gateway, sessions, graceMs),
+    drain: (graceMs) => shutdownGateway(gateway, connections, graceMs),
     useClient(material) {
       files.set("/credentials/tls.key", material.key);
       files.set("/credentials/tls.crt", material.cert);
@@ -194,6 +192,7 @@ test("SIGTERM drain lets an active exec stream finish and rejects a fresh stream
   const active = launch();
   active.write("start");
   await once(active, "response");
+  const closed = once(session, "close");
   const draining = drain(1000);
   const fresh = launch();
   fresh.end();
@@ -203,8 +202,20 @@ test("SIGTERM drain lets an active exec stream finish and rejects a fresh stream
   const chunks = [];
   for await (const chunk of active) chunks.push(chunk);
   assert.equal(Buffer.concat(chunks).toString(), "startfinished after SIGTERM");
-  session.close();
   await draining;
+  await closed;
+});
+
+test("SIGTERM closes an idle HTTP/2 session before the drain deadline", { timeout: 1000 }, async (t) => {
+  const { address, ca, drain } = await fixture(t);
+  const session = connect(address(), { ca });
+  t.after(() => session.destroy());
+  const idle = session.request({ ":method": "GET", ":path": "/healthz" });
+  idle.resume();
+  await once(idle, "end");
+  const closed = once(session, "close");
+  await drain(10_000);
+  await closed;
 });
 
 test("Gateway drain deadline force closes an unfinished HTTP/2 stream", { timeout: 10000 }, async (t) => {
