@@ -6,13 +6,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"path"
 	"regexp"
 	"slices"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/lerenn/paseo-kubernetes-sandboxes/controller/podspec"
 
 	"github.com/lerenn/paseo-kubernetes-sandboxes/controller/leadership"
 )
@@ -319,7 +320,9 @@ func (w *warmPool) publish(ctx context.Context, call Request, profile controller
 	if json.Unmarshal(call.Body["credentialRevision"], &current.credential) != nil || !tokenHash.MatchString(current.credential) {
 		decodeErr = errors.New("Invalid provider revision.")
 	} else {
-		current.reservations, decodeErr = decodeReservations(call, profile)
+		if _, decodeErr = podspec.ParseSSHFiles(call.Body["ssh"]); decodeErr == nil {
+			current.reservations, decodeErr = decodeReservations(call, profile)
+		}
 	}
 	if decodeErr != nil {
 		current.invalid = limitMessage(decodeErr.Error())
@@ -402,8 +405,9 @@ func (w *warmPool) claim(ctx context.Context, call Request, profile controllerPr
 				onlyFlexible = onlyFlexible && (field == "ssh-files" || field == "git-submodules")
 			}
 			if onlyFlexible && own == "" {
-				own = fmt.Sprintf("%s (%s)", problem.Reason, problem.Detail)
+				own = warmMiss(problem)
 			}
+			w.controller.reportPod(&pod, problem.Reason, problem.Detail, "skipped")
 			continue
 		}
 		claimed, err := w.controller.client.ClaimSandbox(ctx, &pod, map[string]string{assignmentLabel: workspace}, nil)
@@ -473,4 +477,26 @@ func (w *warmPool) tick(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+func warmMiss(problem *warmProblem) string {
+	switch problem.Reason {
+	case "checkout-mismatch":
+		detail := strings.NewReplacer("ssh-files", "SSH files", "git-submodules", "submodule mounts", ", ", " and ").Replace(problem.Detail)
+		return "the warm pod was built with other " + detail
+	case "revision-mismatch":
+		if problem.Detail == "built by an older controller" {
+			return "the warm pod was " + problem.Detail
+		}
+		return "the warm pod was built before its " + problem.Detail
+	default:
+		description := discardReasons[problem.Reason]
+		if description == "" {
+			description = problem.Reason
+		}
+		if problem.Detail != "" {
+			description += " (" + problem.Detail + ")"
+		}
+		return description
+	}
 }

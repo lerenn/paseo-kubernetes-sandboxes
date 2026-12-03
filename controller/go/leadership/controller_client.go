@@ -151,7 +151,14 @@ func listResource[T any](ctx context.Context, client *KubeClient, path, selector
 }
 
 func (k *KubeClient) ClaimSandbox(ctx context.Context, pod *SandboxPod, labels, annotations map[string]string) (*SandboxPod, error) {
-	return k.patchSandbox(ctx, pod, map[string]any{"labels": labels, "annotations": annotations})
+	metadata := map[string]any{}
+	if labels != nil {
+		metadata["labels"] = labels
+	}
+	if annotations != nil {
+		metadata["annotations"] = annotations
+	}
+	return k.patchSandbox(ctx, pod, metadata)
 }
 
 func (k *KubeClient) RemoveSandboxFinalizer(ctx context.Context, pod *SandboxPod, finalizer string) error {
