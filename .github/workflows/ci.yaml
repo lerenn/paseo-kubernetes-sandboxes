@@ -56,6 +56,9 @@ jobs:
       - uses: azure/setup-helm@v4
       - uses: actions/setup-go@v5
         with: {go-version: '1.25', cache: false}
+      - name: Test and vet the Go sandbox runtime
+        run: go test -race ./... && go vet ./...
+        working-directory: controller/go
       - run: go install github.com/mikefarah/yq/v4@v4.49.1
       - run: |
           chart=charts/paseo-sandboxes
@@ -130,6 +133,21 @@ jobs:
               ' "$profile"
           done
       - run: docker build -f controller/Dockerfile -t paseo-sandbox-controller:ci .
+      - name: Verify the production image contains the Go runtime without Node
+        run: |
+          set -euo pipefail
+          image=paseo-sandbox-controller:ci
+          test "$(docker image inspect "$image" --format '{{json .Config.Entrypoint}}')" = '["/paseo-controller"]'
+          container=$(docker create "$image")
+          trap 'docker rm "$container" >/dev/null' EXIT
+          docker export "$container" | tar -tf - | sed 's#^\./##' > "$RUNNER_TEMP/sandbox-image-files"
+          for binary in controller gateway mcp-relay session-bootstrap retire-fenced; do
+            grep -Fxq "paseo-$binary" "$RUNNER_TEMP/sandbox-image-files"
+          done
+          if grep -Eq '(^|/)(node|nodejs|npm|npx|[^/]*\.(js|mjs|cjs))$|(^|/)node_modules/' "$RUNNER_TEMP/sandbox-image-files"; then
+            echo "Production image contains Node tools or JavaScript runtime files" >&2
+            exit 1
+          fi
   docker-guest-admission:
     runs-on: ubuntu-latest
     steps:
@@ -150,6 +168,8 @@ jobs:
   warm-session-e2e:
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    env:
+      E2E_FIXTURE_IMAGE: node:22-bookworm-slim
     steps:
       - uses: actions/checkout@v4
         with: {fetch-depth: 0}
@@ -169,7 +189,7 @@ jobs:
           docker build -f .github/e2e/workspace.Dockerfile -t paseo-e2e-workspace:1 .github/e2e
           kind load docker-image paseo-e2e-workspace:1 --name e2e
           # Pull workspace images into the node before the test's readiness timers start.
-          for image in alpine:3.20 docker:28.5.2-dind; do
+          for image in alpine:3.20 docker:28.5.2-dind "$E2E_FIXTURE_IMAGE"; do
             docker exec e2e-control-plane crictl pull "$image" > /dev/null
           done
           node .github/scripts/e2e-warm-session.mjs "$RUNNER_TEMP/e2e.kubeconfig" e2e-control-plane paseo-controller:e2e | tee "$RUNNER_TEMP/e2e.log"
