@@ -9,11 +9,14 @@ function fixture() {
   const kube = {
     async getLease() { return lease && structuredClone(lease); },
     async createLease(value) {
+      assert.match(value.spec.renewTime, /\.\d{6}Z$/);
+      assert.match(value.spec.acquireTime, /\.\d{6}Z$/);
       if (lease) throw Object.assign(new Error("conflict"), { status: 409 });
       lease = { ...structuredClone(value), metadata: { ...value.metadata, resourceVersion: String(++version) } };
       return structuredClone(lease);
     },
     async replaceLease(_name, value) {
+      assert.match(value.spec.renewTime, /\.\d{6}Z$/);
       if (!lease || value.metadata.resourceVersion !== lease.metadata.resourceVersion) {
         throw Object.assign(new Error("conflict"), { status: 409 });
       }

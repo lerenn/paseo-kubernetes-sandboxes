@@ -1,4 +1,5 @@
-{{- if eq (include "sandbox.installationRole" .) "backend" }}
+{{- $rollout := default dict (default dict .Values.controller).rollingUpdate }}
+{{- if and (eq (include "sandbox.installationRole" .) "backend") (or (not $rollout.enabled) $rollout.bootstrap) }}
 {{- $profiles := include "sandbox.workspaceProfiles" . | fromJson }}
 {{- $sessions := (first (values $profiles)).sessionPersistence }}
 {{- $bootstrap := include "sandbox.sessionBootstrap" . | fromJson }}

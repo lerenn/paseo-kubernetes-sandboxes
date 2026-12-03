@@ -1,3 +1,6 @@
+// Kubernetes MicroTime requires six fractional digits, while Date supplies three.
+const microTime = (time) => new Date(time).toISOString().replace(/Z$/, "000Z");
+
 // The resourceVersion on every update makes acquisition and release compare-and-swap.
 export function createLeaseLeadership({ kube, name, identity, now = Date.now, durationMs = 15_000,
   canTakeoverExpired = async () => true, canAcquire = canTakeoverExpired, holderAnnotations = {} }) {
@@ -35,7 +38,7 @@ export function createLeaseLeadership({ kube, name, identity, now = Date.now, du
         return result();
       }
       const transitions = Number(current?.spec?.leaseTransitions ?? 0) + (ours ? 0 : 1);
-      const timestamp = new Date(at).toISOString();
+      const timestamp = microTime(at);
       const next = {
         ...current, apiVersion: "coordination.k8s.io/v1", kind: "Lease",
         metadata: metadata(current, ours ? {} : holderAnnotations),
@@ -71,7 +74,7 @@ export function createLeaseLeadership({ kube, name, identity, now = Date.now, du
       return false;
     }
     const next = { ...current, metadata: metadata(current, annotations),
-      spec: { ...current.spec, holderIdentity: "", renewTime: new Date(now()).toISOString() } };
+      spec: { ...current.spec, holderIdentity: "", renewTime: microTime(now()) } };
     try { lease = await kube.replaceLease(name, next); }
     catch (error) {
       if (error.status === 409) return false;
