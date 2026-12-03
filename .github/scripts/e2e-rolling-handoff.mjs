@@ -365,13 +365,21 @@ async function verifyForwardMigration(currentGateway, identities) {
   const currentEdge = await forward(currentGateway, tls());
   assert.deepEqual(["sessions", "legacy-routes", "routes"].map(claimIdentity), identities);
   assert.deepEqual(routeChecksums("routes"), routeChecksums("legacy-routes"));
+  // The migrated-route proof depends on backend profile discovery. Confirm
+  // routing from this Gateway before probing the route, without creating it.
+  await until("the Gateway to discover the standard profile from its backend", async () => {
+    const response = await call(currentEdge, "GET", "/v1/gateway/profiles");
+    assert.equal(response.status, 200, JSON.stringify(response.body));
+    return response.body.profiles?.some(({ id, controller }) => id === settings.profile && controller === "standard");
+  });
   const { port, ...credentials } = currentEdge;
   const session = connect(`https://127.0.0.1:${port}`, credentials);
   try {
     // The existing route rejects a mismatched profile before the workspace is relaunched.
     const stream = session.request({ ":method": "POST", ":path": path("long") + "/exec", ...auth,
       "x-paseo-sandbox-api": "2", "x-paseo-sandbox-profile": "different-profile" });
-    stream.setTimeout(10_000, () => stream.destroy(new Error("Migrated route probe timed out.")));
+    // Let the Gateway's Kubernetes and backend request deadlines fire first.
+    stream.setTimeout(30_000, () => stream.destroy(new Error("Migrated route probe timed out after Gateway profile discovery succeeded.")));
     stream.end();
     const [headers] = await once(stream, "response");
     const chunks = [];
@@ -511,9 +519,9 @@ try {
   helm("upgrade", "standard", initial);
   // RWO placement becomes part of the Gateway Pod template. Transition it without claiming a stream survived.
   helm("upgrade", "edge", edge, nodeGatewayChart ?? chart);
-  const oldBackend = await until("the stamped rolling backend leader", () => {
+  const oldBackend = await until("the stamped rolling backend leader's Ready Service endpoint", () => {
     const pod = active(backend);
-    return pod && pod.metadata.uid !== previousBackend.metadata.uid && pod;
+    return pod && pod.metadata.uid !== previousBackend.metadata.uid && endpoint(backend, pod.metadata.uid) && pod;
   });
   const oldGateway = await until("the RWO Gateway leader", () => {
     const pod = active(gateway);
