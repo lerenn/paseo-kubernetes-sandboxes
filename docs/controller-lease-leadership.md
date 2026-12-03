@@ -60,6 +60,20 @@ deadline. The exec launcher retries those marked refusals on fresh, verified
 TLS connections for up to 30 seconds. A connection reset after exec dispatch
 can have an unknown outcome and the launcher surfaces the connection failure.
 
+## Sandbox pod replacement
+
+A fully enabled backend stamps sandbox pods with the controller image and chart
+release revision. Stale assigned pods, including claimed warm pods, keep their
+existing commands until idle. An explicit `profileChange: immediate` can still
+request immediate replacement for a profile-only change on the current controller.
+
+Each backend serializes its workspace writer handoffs. It records the active
+handoff on the controller-owned session PVC before requesting pod deletion. The
+queue advances after the session-writer finalizer moves the transcripts back to
+the workspace and Kubernetes retires the old Pod UID. Launches for stale idle
+assignments report a pending replacement while the queue is busy. The next
+launch keeps the existing workspace identity and session data.
+
 ## Storage and admission requirements
 
 Rolling is disabled by default. Use `controller.sessionStorage.accessMode` and

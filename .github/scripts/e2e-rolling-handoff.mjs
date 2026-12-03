@@ -215,8 +215,10 @@ try {
   helm("upgrade", "standard", initial);
   // RWO placement becomes part of the Gateway Pod template. Transition it without claiming a stream survived.
   helm("upgrade", "edge", edge);
-  const oldBackend = await until("the rolling backend leader", () => active(backend));
-  assert.equal(oldBackend.metadata.uid, previousBackend.metadata.uid, "RWX bootstrap changes only the rollout strategy");
+  const oldBackend = await until("the stamped rolling backend leader", () => {
+    const pod = active(backend);
+    return pod && pod.metadata.uid !== previousBackend.metadata.uid && pod;
+  });
   const oldGateway = await until("the RWO Gateway leader", () => {
     const pod = active(gateway);
     return pod && pod.metadata.uid !== previousGateway.metadata.uid && pod;
