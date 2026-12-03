@@ -24,6 +24,58 @@ reject() {
 for id in gateway standard docker; do
   "$helper" "$values" "$id" template "$id" "$chart" > "$dir/$id.yaml"
 done
+# Default installs use a single Lease-backed Deployment that rolls without an enable switch.
+for id in gateway standard docker; do
+  yq -o=json 'select(.kind == "Deployment")' "$dir/$id.yaml" | jq -e '
+    .spec.replicas == 1 and .spec.strategy.type == "RollingUpdate" and
+    .spec.strategy.rollingUpdate == {maxSurge: 1, maxUnavailable: 0} and
+    any(.spec.template.spec.containers[0].env[];
+      (.name == "GATEWAY_LEADERSHIP_ENABLED" or .name == "CONTROLLER_LEADERSHIP_ENABLED") and .value == "true")'
+done
+yq -o=json 'select(.kind == "PersistentVolumeClaim")' "$dir/gateway.yaml" | jq -e '
+  .metadata.name == "gateway-sandbox-gateway-state" and
+  .metadata.namespace == "paseo-sandboxes" and
+  .metadata.annotations["helm.sh/resource-policy"] == "keep" and
+  .metadata.annotations["argocd.argoproj.io/sync-options"] == "Prune=confirm,Delete=confirm" and
+  .spec.accessModes == ["ReadWriteMany"] and
+  .spec.storageClassName == "REPLACE_WITH_RWX_STORAGE_CLASS" and
+  .spec.resources.requests.storage == "1Gi"'
+"$helper" "$values" gateway template gateway "$chart" --set gateway.replicas=0 \
+  --set 'gateway.stateStorage.claimName=routes-rwx,gateway.stateStorage.storageClassName=shared-nfs,gateway.stateStorage.size=5Gi' \
+  > "$dir/staged-gateway.yaml"
+yq -o=json 'select(.kind == "Deployment")' "$dir/staged-gateway.yaml" | jq -e '
+  .spec.replicas == 0 and .spec.strategy.type == "RollingUpdate" and
+  any(.spec.template.spec.volumes[]; .name == "state" and .persistentVolumeClaim.claimName == "routes-rwx") and
+  any(.spec.template.spec.containers[0].volumeMounts[]; .name == "state" and .mountPath == "/state")'
+yq -o=json 'select(.kind == "PersistentVolumeClaim")' "$dir/staged-gateway.yaml" | jq -e '
+  .metadata.name == "routes-rwx" and .spec.storageClassName == "shared-nfs" and .spec.resources.requests.storage == "5Gi"'
+"$helper" "$values" gateway template gateway "$chart" --set 'gateway.stateClaimName=existing,gateway.stateAccessMode=ReadWriteOnce' \
+  > "$dir/external-gateway.yaml"
+if grep -q '^kind: PersistentVolumeClaim$' "$dir/external-gateway.yaml"; then exit 1; fi
+yq -o=json 'select(.kind == "Deployment")' "$dir/external-gateway.yaml" | jq -e '
+  .spec.template.spec.affinity.podAffinity.requiredDuringSchedulingIgnoredDuringExecution[0].topologyKey == "kubernetes.io/hostname" and
+  any(.spec.template.spec.volumes[]; .name == "state" and .persistentVolumeClaim.claimName == "existing")'
+reject 'Set gateway.stateStorage.storageClassName' "$helper" "$values" gateway template gateway "$chart" \
+  --set gateway.stateStorage.storageClassName=
+reject 'Choose one claim owner' "$helper" "$values" gateway template gateway "$chart" \
+  --set-json 'persistentVolumeClaims={"gateway-sandbox-gateway-state":{"accessModes":["ReadWriteMany"],"size":"1Gi"}}'
+reject 'gateway.replicas must be 0 or 1' "$helper" "$values" gateway template gateway "$chart" --set gateway.replicas=2
+reject 'gateway.stateAccessMode must match' "$helper" "$values" gateway template gateway "$chart" \
+  --set 'gateway.stateClaimName=legacy,gateway.stateAccessMode=ReadWriteOncePod'
+reject 'controller.sessionStorage.accessMode must match' "$helper" "$values" standard template standard "$chart" \
+  --set controller.sessionStorage.accessMode=ReadWriteOncePod
+for component in gateway controller; do
+  role=$component
+  if [ "$role" = controller ]; then role=standard; fi
+  reject "$component.rollingUpdate.enabled must be true" "$helper" "$values" "$role" template "$role" "$chart" \
+    --set "$component.rollingUpdate.enabled=false"
+done
+"$helper" "$values" gateway template gateway "$chart" \
+  --set 'gateway.stateClaimName=legacy,gateway.stateAccessMode=ReadWriteOncePod,gateway.rollingUpdate.bootstrap=true' \
+  | yq -o=json 'select(.kind == "Deployment")' | jq -e '
+    .spec.strategy.type == "Recreate" and any(.spec.template.spec.containers[0].env[];
+      .name == "GATEWAY_LEADERSHIP_ENABLED" and .value == "true")'
+
 yq 'del(.controllers)' "$values" > "$dir/no-controllers.yaml"
 reject 'Configure at least one controller under controllers' "$helper" "$dir/no-controllers.yaml" gateway template gateway "$chart"
 yq '.controllers = {}' "$values" > "$dir/empty-controllers.yaml"

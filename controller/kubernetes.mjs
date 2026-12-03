@@ -49,10 +49,12 @@ export function sandboxOperationError(error) {
 
 export function kubeClient({ namespace, connection }) {
   const base = `https://${connection.authority}/api/v1/namespaces/${encodeURIComponent(namespace)}`;
-  async function call(method, path, body, contentType = "application/json") {
+  const appsBase = `https://${connection.authority}/apis/apps/v1/namespaces/${encodeURIComponent(namespace)}`;
+  const leasesBase = `https://${connection.authority}/apis/coordination.k8s.io/v1/namespaces/${encodeURIComponent(namespace)}/leases`;
+  async function callFrom(resourceBase, method, path, body, contentType = "application/json") {
     const payload = body === undefined ? undefined : JSON.stringify(body);
     return new Promise((resolve, reject) => {
-      const req = request(base + path, {
+      const req = request(resourceBase + path, {
         method,
         ca: connection.ca,
         signal: AbortSignal.timeout(15_000),
@@ -90,6 +92,8 @@ export function kubeClient({ namespace, connection }) {
       req.end(payload);
     });
   }
+  const call = (method, path, body, contentType) => callFrom(base, method, path, body, contentType);
+  const callLease = (method, path, body, contentType) => callFrom(leasesBase, method, path, body, contentType);
   const ignoreNotFound = (error) => {
     if (error instanceof KubernetesError && error.status === 404) return null;
     throw error;
@@ -102,7 +106,27 @@ export function kubeClient({ namespace, connection }) {
       metadata: { resourceVersion: record.metadata.resourceVersion },
       data,
     }, "application/merge-patch+json"),
+    getReplicaSet: (name) => callFrom(appsBase, "GET", `/replicasets/${encodeURIComponent(name)}`).catch(ignoreNotFound),
     getService: (name) => call("GET", `/services/${encodeURIComponent(name)}`),
+    getLease: (name) => callLease("GET", `/${encodeURIComponent(name)}`).catch(ignoreNotFound),
+    createLease: (lease) => callLease("POST", "", lease),
+    replaceLease: (name, lease) => callLease("PUT", `/${encodeURIComponent(name)}`, lease),
+    deleteLease: (name, lease) => callLease("DELETE", `/${encodeURIComponent(name)}`, {
+      apiVersion: "v1", kind: "DeleteOptions",
+      preconditions: {
+        ...(lease?.metadata?.uid && { uid: lease.metadata.uid }),
+        ...(lease?.metadata?.resourceVersion && { resourceVersion: lease.metadata.resourceVersion }),
+      },
+    }).catch(ignoreNotFound),
+    async *listLeases(labelSelector) {
+      const params = new URLSearchParams({ limit: "100", ...(labelSelector ? { labelSelector } : {}) });
+      for (;;) {
+        const page = await callLease("GET", `?${params}`);
+        yield* page.items;
+        if (!page.metadata.continue) return;
+        params.set("continue", page.metadata.continue);
+      }
+    },
     // An Event on a pod, or on another object given as { apiVersion, kind, metadata: { name } }, as
     // `kubectl get events` shows it (and `kubectl describe` for objects given with their uid).
     createEvent: (target, reason, message, type = "Warning") => {

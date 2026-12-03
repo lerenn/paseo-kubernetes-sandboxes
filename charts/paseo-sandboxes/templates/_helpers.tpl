@@ -6,6 +6,10 @@
 {{- default (printf "%s:v%s" .Values.imageRepository .Chart.AppVersion) .Values.image -}}
 {{- end -}}
 
+{{- define "sandbox.podRevision" -}}
+{{- printf "%s:%s" .Chart.AppVersion (include "sandbox.image" .) | sha256sum -}}
+{{- end -}}
+
 {{- define "sandbox.profileIDPattern" -}}
 ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$
 {{- end -}}
@@ -377,8 +381,8 @@ whose claim holds the daemon's home; otherwise NOTES and the installation helper
   {{- if not (and (kindIs "map" $storage) (kindIs "string" $storage.claimName) (regexMatch (include "sandbox.profileIDPattern" $) $storage.claimName)) -}}
     {{- fail "Set controller.sessionStorage.claimName to a dedicated, initialized session PVC before installing or upgrading a backend." -}}
   {{- end -}}
-  {{- if omit $storage "claimName" "gid" "claudeConfigDir" "codexConfigDir" "nfsSyncExport" -}}
-    {{- fail "controller.sessionStorage accepts claimName, gid, claudeConfigDir, codexConfigDir and nfsSyncExport." -}}
+  {{- if omit $storage "claimName" "gid" "claudeConfigDir" "codexConfigDir" "nfsSyncExport" "accessMode" -}}
+    {{- fail "controller.sessionStorage accepts claimName, gid, claudeConfigDir, codexConfigDir, nfsSyncExport and accessMode." -}}
   {{- end -}}
   {{- if and (hasKey $storage "nfsSyncExport") (not (kindIs "bool" $storage.nfsSyncExport)) -}}
     {{- fail "controller.sessionStorage.nfsSyncExport must be true or false." -}}
@@ -562,4 +566,86 @@ object.spec.containers.all(c, c.name == 'bootstrap' &&
   has(c.securityContext.capabilities) && c.securityContext.capabilities.drop == ['ALL'] &&
   (!has(c.securityContext.capabilities.add) || size(c.securityContext.capabilities.add) == 0) &&
   (!has(c.securityContext.privileged) || !c.securityContext.privileged))
+{{- end -}}
+
+{{- define "sandbox.podHasLease" -}}
+{{- $configured := false -}}
+{{- range .spec.containers -}}
+  {{- range .env -}}
+    {{- if and (eq .name $.env) (eq .value "true") -}}
+      {{- $configured = true -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- $configured -}}
+{{- end -}}
+
+{{- define "sandbox.rollingUpdate" -}}
+{{- if not (deepEqual .settings.enabled true) -}}
+  {{- fail (printf "%s.rollingUpdate.enabled must be true. Use rollingUpdate.bootstrap=true only for the maintenance bootstrap." .component) -}}
+{{- end -}}
+{{- if not (kindIs "bool" .settings.bootstrap) -}}
+  {{- fail (printf "%s.rollingUpdate.bootstrap must be true or false." .component) -}}
+{{- end -}}
+{{- $rolling := not .settings.bootstrap -}}
+{{- if .root.Release.IsUpgrade -}}
+  {{- $namespace := .root.Release.Namespace -}}
+  {{- $existing := lookup "apps/v1" "Deployment" $namespace .deployment -}}
+  {{- if and $rolling $existing (ne (include "sandbox.podHasLease" (dict "spec" $existing.spec.template.spec "env" .leadershipEnv)) "true") -}}
+    {{- fail (printf "%s is configured without Lease leadership. Drain it and use %s.rollingUpdate.bootstrap=true for the maintenance upgrade." .deployment .component) -}}
+  {{- end -}}
+  {{- $pods := lookup "v1" "Pod" $namespace "" -}}
+  {{- range $pods.items -}}
+    {{- $labels := default dict .metadata.labels -}}
+    {{- $componentPod := eq (get $labels "app.kubernetes.io/name") $.deployment -}}
+    {{- $sandboxPod := and (eq $.component "controller") (eq (get $labels "app.kubernetes.io/managed-by") "paseo-sandbox-controller") (eq (get $labels "app.kubernetes.io/instance") $.deployment) -}}
+    {{- if or $componentPod $sandboxPod -}}
+      {{- if and $componentPod (ne (include "sandbox.podHasLease" (dict "spec" .spec "env" $.leadershipEnv)) "true") -}}
+        {{- fail (printf "Lease-unaware Pod %s still exists. Drain and scale %s to zero before the maintenance upgrade." .metadata.name $.deployment) -}}
+      {{- end -}}
+      {{- $mounted := "" -}}
+      {{- range .spec.volumes -}}
+        {{- if and (eq .name $.volume) .persistentVolumeClaim -}}
+          {{- $mounted = .persistentVolumeClaim.claimName -}}
+        {{- end -}}
+      {{- end -}}
+      {{- if ne $mounted $.claim -}}
+        {{- fail (printf "Pod %s is using claim %q. Retire the existing state writers before switching %s to %q." .metadata.name $mounted $.deployment $.claim) -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- $rolling -}}
+{{- end -}}
+
+{{- define "sandbox.rolloutAccessMode" -}}
+{{- if .rolling -}}
+  {{- $declared := default dict (index (default dict .root.Values.persistentVolumeClaims) .claim) -}}
+  {{- $existing := lookup "v1" "PersistentVolumeClaim" .root.Release.Namespace .claim -}}
+  {{- $modes := default list $declared.accessModes -}}
+  {{- if $existing -}}
+    {{- if eq (default "Filesystem" $existing.spec.volumeMode) "Block" -}}
+      {{- fail (printf "%s requires a filesystem claim for rolling updates." .setting) -}}
+    {{- end -}}
+    {{- $modes = $existing.spec.accessModes -}}
+  {{- end -}}
+  {{- $mode := default "" .mode -}}
+  {{- if and (not $mode) (has "ReadWriteMany" $modes) -}}{{- $mode = "ReadWriteMany" -}}{{- end -}}
+  {{- if and (not $mode) (has "ReadWriteOnce" $modes) -}}{{- $mode = "ReadWriteOnce" -}}{{- end -}}
+  {{- if or (not (has $mode (list "ReadWriteMany" "ReadWriteOnce"))) (and $modes (not (has $mode $modes))) -}}
+    {{- fail (printf "%s must match a ReadWriteMany or ReadWriteOnce claim for rolling updates. Set rollingUpdate.bootstrap=true to use Recreate." .setting) -}}
+  {{- end -}}
+  {{- $mode -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "sandbox.rolloutDrainGrace" -}}
+{{- $value := .default -}}
+{{- if and (hasKey .values "drainGraceMs") (ne .values.drainGraceMs nil) -}}
+  {{- $value = .values.drainGraceMs -}}
+{{- end -}}
+{{- if or (not (regexMatch "^[0-9]+$" (toString $value))) (gt (int $value) 3540000) -}}
+  {{- fail "drainGraceMs must be an integer between 0 and 3540000." -}}
+{{- end -}}
+{{- $value -}}
 {{- end -}}

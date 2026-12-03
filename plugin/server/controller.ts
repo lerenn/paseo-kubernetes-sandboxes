@@ -8,6 +8,7 @@ import { compatibleSandboxApi, initialSandboxApi, levelForPeer, sandboxApiHeader
 // The level to write each Gateway's requests at: the oldest level until the Gateway advertises
 // its levels, then the highest shared one.
 const gatewayLevels = new Map<string, number>();
+const rolloutRetryHeader = "x-paseo-rollout-retry";
 import type { Connection } from "../shared/settings.js";
 
 export class ControllerError extends Error {
@@ -57,8 +58,23 @@ const sandboxStart = z.object({
 export type SandboxStart = z.infer<typeof sandboxStart>;
 export type SandboxStatus = z.infer<typeof sandboxStatus>;
 
+// Retry only a named refusal before the sandbox operation was dispatched, using a fresh connection.
+export async function call<T>(c: Connection, method: string, path: string, body?: unknown, timeoutMs = 15_000): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      return await requestGateway<T>(c, method, path, body, Math.max(1, deadline - Date.now()));
+    } catch (error) {
+      if (!(error instanceof RolloutRefusal) || Date.now() + 500 >= deadline) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+  }
+}
+
+class RolloutRefusal extends ControllerError {}
+
 // One JSON request to the Gateway. The token is read per call (a rotated file is picked up) and never logged.
-export function call<T>(c: Connection, method: string, path: string, body?: unknown, timeoutMs = 15_000, retried = false): Promise<T> {
+function requestGateway<T>(c: Connection, method: string, path: string, body?: unknown, timeoutMs = 15_000, retried = false): Promise<T> {
   const level = gatewayLevels.get(c.controllerUrl) ?? initialSandboxApi;
   return new Promise((resolve, reject) => {
     let token = "";
@@ -75,6 +91,7 @@ export function call<T>(c: Connection, method: string, path: string, body?: unkn
       url,
       {
         method,
+        agent: false,
         ca,
         rejectUnauthorized: true,
         timeout: timeoutMs,
@@ -107,10 +124,13 @@ export function call<T>(c: Connection, method: string, path: string, body?: unkn
           } catch {
             return reject(new ControllerError(status, "The Gateway returned an invalid response."));
           }
+          if (status === 503 && res.headers[rolloutRetryHeader] === "1") {
+            return reject(new RolloutRefusal(status, String(parsed?.error ?? "Sandbox leadership is changing.")));
+          }
           // A refused request was never acted on, so it is safe to resend at the level the Gateway serves.
           // The body is the same at every level today; see controller/sandbox-api.mjs before adding a level.
           if (status === 409 && parsed?.sandboxApi && next !== undefined && next !== level && !retried) {
-            return void call<T>(c, method, path, body, timeoutMs, true).then(resolve, reject);
+            return void requestGateway<T>(c, method, path, body, timeoutMs, true).then(resolve, reject);
           }
           if (status >= 200 && status < 300) resolve(parsed as T);
           else reject(new ControllerError(status, String(parsed?.error ?? `The Gateway answered ${status}.`),

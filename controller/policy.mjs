@@ -258,13 +258,21 @@ export function podSettingsRevision({ optionalMounts, label, description, idleMi
   return profileRevision(settings);
 }
 
-// Whether a pod was built from older settings of its profile. Pods from before settings revisions
-// compare their whole-profile revision.
-export function podStale(pod, profile) {
+// Enabled by the opt-in rollout chart. An omitted revision preserves the existing release behavior.
+export function sandboxPodRevision() {
+  return process.env.PASEO_SANDBOX_POD_REVISION;
+}
+
+// Release changes always drain active commands, including when a release changes the relay image
+// or other profile settings at the same time. Older settings revisions compare the full profile.
+export function podStalenessReason(pod, profile) {
   const annotations = pod.metadata.annotations ?? {};
-  return "paseo.dev/settings-revision" in annotations
-    ? annotations["paseo.dev/settings-revision"] !== podSettingsRevision(profile)
-    : annotations["paseo.dev/profile-revision"] !== podProfileRevision(profile);
+  const revision = sandboxPodRevision();
+  if (revision && annotations["paseo.dev/sandbox-pod-revision"] !== revision) return "SandboxUpdated";
+  const current = "paseo.dev/settings-revision" in annotations
+    ? annotations["paseo.dev/settings-revision"] === podSettingsRevision(profile)
+    : annotations["paseo.dev/profile-revision"] === podProfileRevision(profile);
+  return current ? undefined : "ProfileChanged";
 }
 
 export function createPolicy(config) {

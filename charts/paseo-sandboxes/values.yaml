@@ -20,8 +20,24 @@ gateway:
   backendTrustSecretName: ""
   # DNS SAN on the dedicated client certificate. Set the same identity in backend principal grants.
   clientIdentity: ""
-  # Existing, dedicated PVC. Use ReadWriteOncePod and retain across deployment changes.
+  # Existing dedicated RWX or RWO claim. Leave empty to let the Gateway chart create a retained RWX claim.
   stateClaimName: ""
+  stateStorage:
+    # Defaults to <release>-sandbox-gateway-state. Choose a new name when migrating an existing claim.
+    claimName: ""
+    # Required for chart-managed state. Select a StorageClass that supports ReadWriteMany.
+    storageClassName: ""
+    size: 1Gi
+  # Set for an external claim when rendering offline. Live Helm also checks the actual claim.
+  stateAccessMode: ""
+  # Set to zero before staging an offline state copy.
+  replicas: 1
+  # Recreate with Lease leadership is reserved for the one-time maintenance bootstrap.
+  rollingUpdate:
+    enabled: true
+    bootstrap: false
+  # Leave a one-minute kubelet termination margin after the application drain deadline.
+  drainGraceMs: null
   # The install helper generates this map from controllers in the shared installation values.
   # For a direct Gateway install, set one route per controller with its HTTPS origin (url).
   # The key defaults to the public alias and controller profile ID. Optional overrides:
@@ -39,6 +55,14 @@ gateway:
 # Define at least one backend under `controllers` in config/installation-values.example.yaml.
 # Each controller is a separate Helm release and exposes one execution profile.
 # See docs/setup.md#install-controllers for the installation steps.
+
+controller:
+  # Normal upgrades require RWX or colocated RWO session storage.
+  # Recreate with Lease leadership is reserved for the one-time maintenance bootstrap.
+  rollingUpdate:
+    enabled: true
+    bootstrap: false
+  drainGraceMs: null
 
 # Use a dedicated private issuer restricted to this installation. Set issuerName on all releases
 # for cert-manager-managed leaf certificates, or provide existing Secrets below.

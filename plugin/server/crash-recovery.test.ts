@@ -46,6 +46,17 @@ test("a turn ended by a dead sandbox pod reopens the agent once and asks it to c
   assert.deepEqual(again.calls, []);
 });
 
+test("a turn interrupted by a controller update reopens the same agent once", async () => {
+  const failure = { reason: "SandboxUpdated", podUid: "retired-pod", replaced: true };
+  const recovery = createCrashRecovery({ ...quick, lastFailure: async () => failure });
+  const existing = fakeAgent();
+  await recovery.turnFailed(agent(), existing.control);
+  await recovery.turnFailed(agent(existing.metadata), existing.control);
+  assert.deepEqual(existing.calls, [
+    `metadata:${JSON.stringify({ [continuedKey]: "retired-pod" })}`, "refresh", "reload", "refresh", `send:${continueMessage(failure)}`,
+  ]);
+});
+
 test("no message when the user moved on, the agent is busy, the pod did not die, or the agent is a helper", async () => {
   const failure = async () => ({ ...oom, at: new Date().toISOString() });
   // The user sent a message while the agent was being reopened.
@@ -127,6 +138,10 @@ test("restarts and kept crashes come from what the daemon saw, in one record for
     "The sandbox was restarted because its profile changed. Running processes and Docker containers were lost. Continue where you left off.");
   recovery.restarted("ws9", { reason: "ProfileChanged" });
   assert.equal(recovery.recentRestarts().ws9?.short, "profile changed");
+  assert.equal(continueMessage({ reason: "SandboxUpdated" }),
+    "The sandbox was restarted after a controller update. Running processes and Docker containers were lost. Continue where you left off.");
+  recovery.restarted("ws10", { reason: "SandboxUpdated" });
+  assert.equal(recovery.recentRestarts().ws10?.short, "controller updated");
   assert.equal(describeFailure({ container: "main", reason: "Error", exitCode: 137, limit: "6Gi", likelyOOM: true }),
     "Killed in main (exit code 137, likely out of memory; limit 6Gi)");
 });

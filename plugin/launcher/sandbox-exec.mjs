@@ -120,35 +120,68 @@ const frame = (type, payload = Buffer.alloc(0)) => {
 const json = (value) => Buffer.from(JSON.stringify(value));
 const size = () => ({ cols: process.stdout.columns || 80, rows: process.stdout.rows || 24 });
 
-const session = connect(url.origin, { ca, rejectUnauthorized: true });
-const preflightError = () => {};
-session.on("error", preflightError);
+const rolloutRetryHeader = "x-paseo-rollout-retry";
+const rolloutRetryMs = 30_000;
+class RolloutRefusal extends Error {}
+
+async function verifyGateway(timeoutMs) {
+  const candidate = connect(url.origin, { ca, rejectUnauthorized: true });
+  candidate.on("error", () => {});
+  try {
+    // Verify the Gateway on the same TLS session that will carry the token.
+    await new Promise((resolve, reject) => {
+      const probe = candidate.request({ ":method": "GET", ":path": "/v1/gateway/healthz" });
+      const timer = setTimeout(() => probe.destroy(new Error("Gateway verification timed out")), timeoutMs).unref();
+      let headers;
+      let body = "";
+      probe.setEncoding("utf8");
+      probe.on("response", (value) => { headers = value; });
+      probe.on("data", (chunk) => {
+        body += chunk;
+        if (body.length > 1024) probe.destroy(new Error("Gateway verification response is too large"));
+      });
+      probe.once("error", reject);
+      probe.once("close", () => {
+        clearTimeout(timer);
+        reject(new Error("Gateway verification response closed"));
+      });
+      probe.once("end", () => {
+        let result;
+        try { result = JSON.parse(body); } catch {}
+        if (result?.type === "gateway") {
+          if (headers?.[":status"] === 200 && result.ok === true) return resolve();
+          if (headers?.[":status"] === 503 && headers[rolloutRetryHeader] === "1") {
+            return reject(new RolloutRefusal("Gateway leadership is changing."));
+          }
+        }
+        reject(new Error("Gateway verification failed"));
+      });
+      probe.end();
+    });
+    return candidate;
+  } catch (error) {
+    candidate.destroy();
+    throw error;
+  }
+}
+
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+async function openGateway(deadline) {
+  for (;;) {
+    try {
+      return await verifyGateway(Math.max(1, Math.min(10_000, deadline - performance.now())));
+    } catch (error) {
+      if (!(error instanceof RolloutRefusal) || performance.now() + 500 >= deadline) throw error;
+      await wait(500);
+    }
+  }
+}
+
+let session;
 try {
-  // Verify the versioned Gateway endpoint on this same TLS session before sending the token.
-  await new Promise((resolve, reject) => {
-    const probe = session.request({ ":method": "GET", ":path": "/v1/gateway/healthz" });
-    const timer = setTimeout(() => probe.destroy(new Error("Gateway verification timed out")), 10_000).unref();
-    let status;
-    let body = "";
-    probe.setEncoding("utf8");
-    probe.on("response", (headers) => { status = headers[":status"]; });
-    probe.on("data", (chunk) => {
-      body += chunk;
-      if (body.length > 1024) probe.destroy(new Error("Gateway verification response is too large"));
-    });
-    probe.once("error", reject);
-    probe.once("close", () => clearTimeout(timer));
-    probe.once("end", () => {
-      try {
-        const result = JSON.parse(body);
-        if (status === 200 && result?.ok === true && result.type === "gateway") return resolve();
-      } catch {}
-      reject(new Error("Gateway verification failed"));
-    });
-    probe.end();
-  });
-} catch {
-  session.destroy();
+  session = await openGateway(performance.now() + rolloutRetryMs);
+} catch (error) {
+  if (error instanceof RolloutRefusal) fail(error.message, 125);
   fail("the HTTPS endpoint did not verify as a Sandbox Gateway", 77);
 }
 // Answers that mean no usable pod serves the workspace: a respawned harness (Paseo reuses the wrap
@@ -173,9 +206,6 @@ function ensureSandbox() {
   });
 }
 
-session.off("error", preflightError);
-session.on("error", (error) => connectionError("could not reach the Gateway", error));
-
 let exited = false;
 let buffer = Buffer.alloc(0);
 let httpStatus = 0;
@@ -195,97 +225,123 @@ function leave(code) {
   process.stdin.pause();
   if (tty) process.stdin.setRawMode(false);
   const done = () => process.exit(code);
-  process.stdout.write("", () => process.stderr.write("", () => { session.destroy(); done(); }));
+  process.stdout.write("", () => process.stderr.write("", () => { session?.destroy(); done(); }));
 }
 
 let stream;
 let retried = false;
-function startExec() {
-stream = session.request({
-  "x-paseo-sandbox-api": String(sandboxApi),
-  ":method": "POST",
-  ...(options.privileged === undefined ? {} : { "x-paseo-sandbox-privileged": options.privileged }),
-  ...(options.profile ? { "x-paseo-sandbox-profile": options.profile } : {}),
-  ":path": `/v1/gateway/sandboxes/${encodeURIComponent(options.workspace)}/exec`,
-  authorization: `Bearer ${token}`,
-  "content-type": "application/octet-stream",
-});
-stream.on("error", (error) => connectionError("connection to the Gateway failed", error));
-stream.write(frame(REQUEST.START, json({ command, cwd: options.cwd, env, tty, ...(tty ? size() : {}) })));
-httpStatus = 0;
-errorBody.length = 0;
-buffer = Buffer.alloc(0);
-clearTimeout(responseTimer);
-responseTimer = setTimeout(() => connectionError("timed out waiting for the Gateway"), 45_000).unref();
+let rolloutDeadline;
 
-
-stream.on("response", (headers) => {
-  clearTimeout(responseTimer);
-  const served = headers["x-paseo-sandbox-api"];
-  if (served !== undefined && !(/^[1-9][0-9]{0,3}$/.test(served) && supportedSandboxApis.includes(Number(served)))) {
-    process.stderr.write(`sandbox-exec: the Gateway speaks sandbox API ${served}, but this plugin supports ` +
-      `${supportedSandboxApis.join(", ")}. Install the plugin release that matches the Gateway.\n`);
-    stream.close();
-    return leave(125);
-  }
-  httpStatus = headers[":status"];
-  if (httpStatus === 200) {
-    if (tty) process.stdin.setRawMode(true);
-    process.stdin.resume();
-  }
-});
-stream.on("data", (chunk) => {
-  if (httpStatus !== 200) return void errorBody.push(chunk);
-  buffer = Buffer.concat([buffer, chunk]);
-  while (buffer.length >= 5) {
-    const length = buffer.readUInt32BE(1);
-    if (buffer.length < 5 + length) return;
-    const type = buffer[0];
-    const payload = buffer.subarray(5, 5 + length);
-    buffer = buffer.subarray(5 + length);
-    if (type === RESPONSE.STDOUT || type === RESPONSE.STDERR) {
-      const output = type === RESPONSE.STDOUT ? process.stdout : process.stderr;
-      if (!output.write(payload)) {
-        stream.pause();
-        output.once("drain", () => stream.resume());
-      }
-    }
-    else if (type === RESPONSE.EXIT) return leave(payload[0] ?? 255);
-  }
-});
-stream.on("end", () => {
-  if (exited) return;
-  if (httpStatus !== 200) {
-    let message = `the Gateway answered ${httpStatus || "nothing"}`;
-    try { message = JSON.parse(Buffer.concat(errorBody).toString()).error || message; } catch {}
-    if (httpStatus === 409 && restartable(message) && options.ensureSocket && !retried) {
-      retried = true;
-      process.stderr.write(`Kubernetes Sandbox: ${message} Starting the sandbox again…\n`);
-      // The refused stream is done: a reset of it later must not end the retried command.
-      const refused = stream;
-      refused.removeAllListeners();
-      refused.on("error", () => {});
-      refused.close();
-      return void ensureSandbox().then(() => {
-        try {
-          startExec();
-        } catch (error) {
-          // The Gateway connection closed while the sandbox started (GOAWAY, idle timeout).
-          process.stderr.write(`sandbox-exec: the Gateway connection closed while the sandbox started (${error.message}); run it again\n`);
-          leave(125);
-        }
-      }, (error) => {
-        process.stderr.write(`sandbox-exec: could not start the sandbox again: ${error.message}\n`);
-        leave(125);
-      });
-    }
-    process.stderr.write(`sandbox-exec: ${message}\n`);
-    return leave(httpStatus === 401 || httpStatus === 403 ? 77 : 125);
-  }
-  process.stderr.write("sandbox-exec: the Gateway ended the stream early\n");
-  leave(255);
-});
+function closeRefusedStream() {
+  stream.removeAllListeners();
+  stream.on("error", () => {});
+  stream.close();
+  stream = undefined;
+  session.removeAllListeners("error");
+  session.on("error", () => {});
+  session.destroy();
+  session = undefined;
 }
+
+async function reconnect(deadline) {
+  session = await openGateway(deadline);
+  if (exited) session.destroy();
+  else startExec();
+}
+
+function startExec() {
+  session.on("error", (error) => connectionError("could not reach the Gateway", error));
+  stream = session.request({
+    "x-paseo-sandbox-api": String(sandboxApi),
+    ":method": "POST",
+    ...(options.privileged === undefined ? {} : { "x-paseo-sandbox-privileged": options.privileged }),
+    ...(options.profile ? { "x-paseo-sandbox-profile": options.profile } : {}),
+    ":path": `/v1/gateway/sandboxes/${encodeURIComponent(options.workspace)}/exec`,
+    authorization: `Bearer ${token}`,
+    "content-type": "application/octet-stream",
+  });
+  const attempt = stream;
+  stream.on("error", (error) => connectionError("connection to the Gateway failed", error));
+  stream.once("close", () => {
+    if (stream === attempt && !exited) connectionError("the Gateway closed the stream early");
+  });
+  stream.write(frame(REQUEST.START, json({ command, cwd: options.cwd, env, tty, ...(tty ? size() : {}) })));
+  httpStatus = 0;
+  errorBody.length = 0;
+  buffer = Buffer.alloc(0);
+  let rolloutRefusal = false;
+  clearTimeout(responseTimer);
+  responseTimer = setTimeout(() => connectionError("timed out waiting for the Gateway"),
+    rolloutDeadline ? Math.max(1, rolloutDeadline - performance.now()) : 45_000).unref();
+
+  stream.on("response", (headers) => {
+    clearTimeout(responseTimer);
+    const served = headers["x-paseo-sandbox-api"];
+    if (served !== undefined && !(/^[1-9][0-9]{0,3}$/.test(served) && supportedSandboxApis.includes(Number(served)))) {
+      process.stderr.write(`sandbox-exec: the Gateway speaks sandbox API ${served}, but this plugin supports ` +
+        `${supportedSandboxApis.join(", ")}. Install the plugin release that matches the Gateway.\n`);
+      stream.close();
+      return leave(125);
+    }
+    httpStatus = headers[":status"];
+    rolloutRefusal = httpStatus === 503 && headers[rolloutRetryHeader] === "1";
+    if (httpStatus === 200) {
+      if (tty) process.stdin.setRawMode(true);
+      process.stdin.resume();
+    }
+  });
+  stream.on("data", (chunk) => {
+    if (httpStatus !== 200) return void errorBody.push(chunk);
+    buffer = Buffer.concat([buffer, chunk]);
+    while (buffer.length >= 5) {
+      const length = buffer.readUInt32BE(1);
+      if (buffer.length < 5 + length) return;
+      const type = buffer[0];
+      const payload = buffer.subarray(5, 5 + length);
+      buffer = buffer.subarray(5 + length);
+      if (type === RESPONSE.STDOUT || type === RESPONSE.STDERR) {
+        const output = type === RESPONSE.STDOUT ? process.stdout : process.stderr;
+        if (!output.write(payload)) {
+          stream.pause();
+          output.once("drain", () => stream?.resume());
+        }
+      } else if (type === RESPONSE.EXIT) return leave(payload[0] ?? 255);
+    }
+  });
+  stream.on("end", () => {
+    if (exited) return;
+    if (httpStatus !== 200) {
+      let message = `the Gateway answered ${httpStatus || "nothing"}`;
+      try { message = JSON.parse(Buffer.concat(errorBody).toString()).error || message; } catch {}
+      if (rolloutRefusal) {
+        rolloutDeadline ??= performance.now() + rolloutRetryMs;
+        if (performance.now() + 500 < rolloutDeadline) {
+          closeRefusedStream();
+          void wait(500).then(() => !exited && reconnect(rolloutDeadline)).catch((error) => {
+            process.stderr.write(`sandbox-exec: ${error.message}\n`);
+            leave(125);
+          });
+          return;
+        }
+      }
+      if (httpStatus === 409 && restartable(message) && options.ensureSocket && !retried) {
+        retried = true;
+        process.stderr.write(`Kubernetes Sandbox: ${message} Starting the sandbox again…\n`);
+        closeRefusedStream();
+        void ensureSandbox().then(() => !exited && reconnect(performance.now() + rolloutRetryMs)).catch((error) => {
+          process.stderr.write(`sandbox-exec: could not start the sandbox again: ${error.message}\n`);
+          leave(125);
+        });
+        return;
+      }
+      process.stderr.write(`sandbox-exec: ${message}\n`);
+      return leave(httpStatus === 401 || httpStatus === 403 ? 77 : 125);
+    }
+    process.stderr.write("sandbox-exec: the Gateway ended the stream early\n");
+    leave(255);
+  });
+}
+
 startExec();
 
 // Input: a terminal is raw (every key goes to the sandbox, including ^C); otherwise plain pipes.
@@ -298,14 +354,14 @@ process.stdin.on("data", (chunk) => {
   }
 });
 process.stdin.pause();
-process.stdin.on("end", () => { if (!exited) stream.write(frame(REQUEST.EOF)); });
+process.stdin.on("end", () => { if (!exited) stream?.write(frame(REQUEST.EOF)); });
 process.stdin.on("error", () => {});
-if (tty) process.stdout.on("resize", () => stream.write(frame(REQUEST.RESIZE, json(size()))));
+if (tty) process.stdout.on("resize", () => stream?.write(frame(REQUEST.RESIZE, json(size()))));
 
 // Stop signals reach the sandbox process; if it does not end, leave with the conventional status.
 for (const [signal, number] of [["SIGTERM", 15], ["SIGINT", 2], ["SIGHUP", 1]]) {
   process.on(signal, () => {
-    if (!stream.writableEnded) stream.write(frame(REQUEST.SIGNAL, json({ signal: signal.slice(3) })));
-    setTimeout(() => { stream.close(); leave(128 + number); }, 3000).unref();
+    if (stream && !stream.writableEnded) stream.write(frame(REQUEST.SIGNAL, json({ signal: signal.slice(3) })));
+    setTimeout(() => { stream?.close(); leave(128 + number); }, 3000).unref();
   });
 }

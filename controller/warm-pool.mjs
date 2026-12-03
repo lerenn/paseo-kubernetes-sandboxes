@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { KubernetesError } from "./kubernetes.mjs";
 import { buildPod, label, parseSubmodules, sameGitAdmin, submoduleAnnotation } from "./pod.mjs";
 import { parseSshFiles, sshMounts } from "./ssh.mjs";
-import { absolutePath, pathsOverlap, podProfileRevision, profileRevision } from "./policy.mjs";
+import { absolutePath, pathsOverlap, podProfileRevision, profileRevision, sandboxPodRevision } from "./policy.mjs";
 
 // Every warm pod is built for one prepared checkout reserved on the Paseo daemon, with the same
 // exact worktree and Git mounts a cold launch of that checkout would get. A launch claims the pod
@@ -51,7 +51,7 @@ export async function claimOrCold(pool, principal, profileName, workspace, paths
 // Kubernetes Event, with only what the pod's labels and annotations already show.
 export const discardReasons = [
   "reservation-gone", "inventory-expired", "inventory-invalid", "no-inventory-after-restart", "pod-not-live",
-  "checkout-mismatch", "revision-mismatch", "idle-timeout", "stranded-claim", "deleted-by-request", "pod-failed", "profile-changed",
+  "checkout-mismatch", "revision-mismatch", "idle-timeout", "stranded-claim", "deleted-by-request", "pod-failed", "profile-changed", "controller-updated",
 ];
 const reasonText = {
   "reservation-gone": "its checkout is no longer reserved on the Paseo daemon",
@@ -66,6 +66,7 @@ const reasonText = {
   "deleted-by-request": "Paseo asked to stop it",
   "pod-failed": "the pod failed",
   "profile-changed": "its profile changed; the next launch starts it with the new settings",
+  "controller-updated": "it was built by an older sandbox controller release",
 };
 export function describeDiscard({ reason, detail }) {
   return `${reasonText[reason] ?? reason}${detail ? ` (${detail})` : ""}`;
@@ -120,7 +121,8 @@ export function strandedClaims(pods) {
 
 // Bumped when buildPod's output changes for the same profile, so unclaimed warm pods built by an
 // older controller are replaced instead of claimed. Assigned pods are never affected.
-const podShape = "git-protection-2";
+const revision = sandboxPodRevision();
+const podShape = revision ? `git-protection-2:${revision}` : "git-protection-2";
 
 export function podReady(pod) {
   return !pod.metadata.deletionTimestamp &&

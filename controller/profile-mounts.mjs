@@ -71,8 +71,8 @@ export class MountUpdateError extends Error {
   }
 }
 
-// The backend Deployment uses Recreate. Serialize writes across profiles so each update
-// replaces the latest ConfigMap snapshot and retains other principals' settings.
+// The active controller serializes writes across profiles so each update replaces
+// the latest ConfigMap snapshot and retains other principals' settings.
 export async function createMountSelections({ policy, load, save }) {
   let records = await load();
   let pending = Promise.resolve();
@@ -88,6 +88,7 @@ export async function createMountSelections({ policy, load, save }) {
   }
 
   return {
+    async reload() { records = await load(); },
     available,
     effective(principal, name) {
       return available(principal, name).filter(({ enabled }) => enabled).map(({ enabled, id, revision, ...mount }) => mount);

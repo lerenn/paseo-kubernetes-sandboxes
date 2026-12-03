@@ -1,4 +1,4 @@
-import { chmod, lstat, mkdir, open, readdir, readlink, rename, rmdir, stat, symlink, unlink } from "node:fs/promises";
+import { chmod, lstat, mkdir, open, readdir, readFile, readlink, rename, rmdir, stat, symlink, unlink } from "node:fs/promises";
 import { join } from "node:path";
 
 export const sessionVolume = "session-storage";
@@ -81,7 +81,7 @@ async function fsyncDirectory(path) {
   finally { await directory.close(); }
 }
 
-export async function sessionStorage(root, { uid, gid, directorySync = "fsync" }) {
+export async function sessionStorage(root, { uid, gid, directorySync = "fsync", initialize = true }) {
   if (!["fsync", "nfs-sync-export"].includes(directorySync)) throw new Error("Unknown session storage sync mode.");
   const syncDirectory = directorySync === "fsync" ? fsyncDirectory : async () => {};
   // The controller owns structural directories. The sandbox group can write only
@@ -103,11 +103,16 @@ export async function sessionStorage(root, { uid, gid, directorySync = "fsync" }
   const slots = join(root, "slots");
   const workspaces = join(root, "workspaces");
   const bindings = join(root, "bindings");
-  for (const directory of [slots, workspaces, bindings]) {
-    await ensureDirectory(directory, 0o2700);
-    await syncDirectory(directory);
+  const handoff = join(root, "rolling-replacement.json");
+  const pendingHandoff = join(root, "rolling-replacement.tmp");
+  async function initializeDirectories() {
+    for (const directory of [slots, workspaces, bindings]) {
+      await ensureDirectory(directory, 0o2700);
+      await syncDirectory(directory);
+    }
+    await syncDirectory(root);
   }
-  await syncDirectory(root);
+  if (initialize) await initializeDirectories();
 
   function workspace(name) { return sandboxDirectory(workspaces, name); }
   function slot(name) { return sandboxDirectory(slots, name); }
@@ -161,6 +166,7 @@ export async function sessionStorage(root, { uid, gid, directorySync = "fsync" }
   // Slots whose pod creation is still in flight in this controller process.
   const creating = new Set();
   return {
+    initialize: initializeDirectories,
     async requireUnbound(name) {
       if (await activeSlot(name)) throw new Error("Session storage is still bound to a previous sandbox pod.");
     },
@@ -189,6 +195,31 @@ export async function sessionStorage(root, { uid, gid, directorySync = "fsync" }
       await move(workspace(name), target, workspaces, parent);
     },
     retire,
+    rollingHandoff: {
+      async load() {
+        try { return JSON.parse(await readFile(handoff, "utf8")); }
+        catch (error) {
+          if (error.code === "ENOENT") return undefined;
+          throw error;
+        }
+      },
+      async save(item) {
+        const file = await open(pendingHandoff, "w", 0o600);
+        try {
+          await file.writeFile(JSON.stringify(item));
+          await file.sync();
+        } finally {
+          await file.close();
+        }
+        await rename(pendingHandoff, handoff);
+        await syncDirectory(root);
+      },
+      async clear() {
+        try { await unlink(handoff); }
+        catch (error) { if (error.code !== "ENOENT") throw error; }
+        await syncDirectory(root);
+      },
+    },
     // The pod a workspace's session state is bound to, or undefined.
     boundPod: (name) => activeSlot(name),
     // A missing Pod object is insufficient evidence to fence a bound writer.

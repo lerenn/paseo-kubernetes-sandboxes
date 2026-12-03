@@ -122,7 +122,7 @@ function exitCode(payload) {
 
 // Serves one exec request: the client's frames drive a pod process; its output goes back as frames.
 // `open` is injectable (tests); `track(+1|-1)` reports activity to the idle sweeper.
-export function serveExec(request, response, { root, namespace, pod, open, track = () => {}, keepEnvironment = [], sessions }) {
+export function serveExec(request, response, { root, namespace, pod, open, track = () => {}, keepEnvironment = [], sessions, onAttach }) {
   const id = randomBytes(8).toString("hex");
   let conn = null;
   let remote = null;
@@ -262,4 +262,6 @@ export function serveExec(request, response, { root, namespace, pod, open, track
   });
   request.on("error", abort);
   response.on("close", abort);
+  const detach = onAttach?.();
+  if (detach) response.once("close", detach);
 }

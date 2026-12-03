@@ -27,6 +27,7 @@
 {{- $controller := include "sandbox.controllerName" $ }}
 {{- $tls := include "sandbox.backendTLSNames" $ | fromJson }}
 {{- $controllerImage := include "sandbox.image" $ }}
+{{- $controllerRolling := (default false (default dict (default dict $.Values.controller).rollingUpdate).enabled) }}
 {{- $relay := required "Every sandbox pod carries the MCP relay; the Docker guest guard needs its settings." $profile.mcpRelay }}
 {{- $sessions := $profile.sessionPersistence }}
 {{- $sandboxSecurity := mergeOverwrite (deepCopy (default dict (default dict $profile.podSpec).securityContext)) (default dict (default dict $profile.container).securityContext) }}
@@ -241,14 +242,27 @@ spec:
             !has(c.command) && !has(c.args) && !has(c.lifecycle) && !has(c.envFrom) &&
             !has(c.livenessProbe) && !has(c.startupProbe) &&
             (!has(c.readinessProbe) || !has(c.readinessProbe.exec)) &&
-            has(c.env) && size(c.env) == {{ ternary 5 4 (eq (toString (default dict (default dict $.Values.controller).sessionStorage).nfsSyncExport) "true") }} &&
+            has(c.env) && size(c.env) == {{ add (ternary 5 4 (eq (toString (default dict (default dict $.Values.controller).sessionStorage).nfsSyncExport) "true")) (ternary 4 0 $controllerRolling) }}
+              {{- if $controllerRolling }}
+              + size(c.env.filter(e, e.name == 'PASEO_SANDBOX_POD_REVISION')) &&
+              size(c.env.filter(e, e.name == 'PASEO_SANDBOX_POD_REVISION')) <= 1
+              {{- end }} &&
             c.env.all(e,
               {{- if eq (toString (default dict (default dict $.Values.controller).sessionStorage).nfsSyncExport) "true" }}
               (e.name == 'SESSION_STORAGE_NFS_SYNC_EXPORT' && e.value == 'true' && !has(e.valueFrom)) ||
               {{- end }}
               (e.name == 'CONTROLLER_CONFIG' && e.value == '/config/config.json' && !has(e.valueFrom)) ||
+              {{- if $controllerRolling }}
+              (e.name == 'PASEO_SANDBOX_POD_REVISION' && e.value.matches('^[a-f0-9]{64}$') && !has(e.valueFrom)) ||
+              {{- end }}
               (e.name == 'CONTROLLER_SERVICE' && e.value == variables.controller && !has(e.valueFrom)) ||
               (e.name == 'GATEWAY_CLIENT_CA_FILE' && e.value == '/gateway-trust/ca.crt' && !has(e.valueFrom)) ||
+              {{- if $controllerRolling }}
+              (e.name == 'CONTROLLER_LEADERSHIP_ENABLED' && e.value == 'true' && !has(e.valueFrom)) ||
+              (e.name == 'CONTROLLER_DRAIN_GRACE_MS' && e.value == {{ include "sandbox.rolloutDrainGrace" (dict "values" (default dict $.Values.controller) "default" 3540000) | quote }} && !has(e.valueFrom)) ||
+              (e.name == 'POD_NAME' && has(e.valueFrom) && has(e.valueFrom.fieldRef) && e.valueFrom.fieldRef.fieldPath == 'metadata.name') ||
+              (e.name == 'POD_UID' && has(e.valueFrom) && has(e.valueFrom.fieldRef) && e.valueFrom.fieldRef.fieldPath == 'metadata.uid') ||
+              {{- end }}
               (e.name == 'SANDBOX_NAMESPACE' && has(e.valueFrom) && has(e.valueFrom.fieldRef) &&
                 e.valueFrom.fieldRef.fieldPath == 'metadata.namespace')) &&
             has(c.securityContext) &&

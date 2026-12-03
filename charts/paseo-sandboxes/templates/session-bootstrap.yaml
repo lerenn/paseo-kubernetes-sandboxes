@@ -1,4 +1,5 @@
-{{- if eq (include "sandbox.installationRole" .) "backend" }}
+{{- $rollout := default dict (default dict .Values.controller).rollingUpdate }}
+{{- if and (eq (include "sandbox.installationRole" .) "backend") (or .Release.IsInstall $rollout.bootstrap) }}
 {{- $profiles := include "sandbox.workspaceProfiles" . | fromJson }}
 {{- $sessions := (first (values $profiles)).sessionPersistence }}
 {{- $bootstrap := include "sandbox.sessionBootstrap" . | fromJson }}
@@ -8,10 +9,10 @@ kind: Job
 metadata:
   name: {{ $bootstrap.name }}
   annotations:
-    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook: {{ ternary "pre-install,pre-upgrade" "pre-install" (default false $rollout.bootstrap) }}
     helm.sh/hook-weight: "0"
     helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
-    argocd.argoproj.io/hook: PreSync
+    argocd.argoproj.io/hook: {{ ternary "PreSync" "Skip" (default false $rollout.bootstrap) }}
     argocd.argoproj.io/hook-delete-policy: BeforeHookCreation,HookSucceeded
 spec:
   backoffLimit: 0

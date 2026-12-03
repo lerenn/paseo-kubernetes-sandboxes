@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { createSecureServer } from "node:http2";
+import { constants, createSecureServer } from "node:http2";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,17 +11,34 @@ import { serveEnsureSocket } from "./ensure-socket.js";
 const launcher = new URL("../launcher/sandbox-exec.mjs", import.meta.url).pathname;
 
 // A Gateway that answers exec with 409 "Sandbox is not ready." until the sandbox exists, then runs it.
-async function fakeGateway(dir: string, state: { ready: boolean; execs: number }) {
+async function fakeGateway(dir: string, state: { ready: boolean; execs: number; reply?: "rollout" | "generic" | "reset"; probeRefusal?: boolean }) {
   execFileSync("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
     "-keyout", "key.pem", "-out", "cert.pem", "-days", "1", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1"],
   { cwd: dir, stdio: "ignore" });
   const server = createSecureServer({ key: readFileSync(join(dir, "key.pem")), cert: readFileSync(join(dir, "cert.pem")) });
+  const sessions = new Set();
+  server.on("session", (session) => sessions.add(session));
   server.on("stream", (stream, headers) => {
     if (headers[":path"] === "/v1/gateway/healthz") {
+      if (state.probeRefusal) {
+        state.probeRefusal = false;
+        stream.respond({ ":status": 503, "x-paseo-rollout-retry": "1" });
+        return void stream.end(JSON.stringify({ ok: false, type: "gateway" }));
+      }
       stream.respond({ ":status": 200, "content-type": "application/json" });
       return void stream.end(JSON.stringify({ ok: true, type: "gateway" }));
     }
     state.execs++;
+    if (state.reply) {
+      const reply = state.reply;
+      state.reply = undefined;
+      if (reply === "reset") {
+        stream.on("error", () => {});
+        return stream.close(constants.NGHTTP2_INTERNAL_ERROR);
+      }
+      stream.respond({ ":status": 503, ...(reply === "rollout" && { "x-paseo-rollout-retry": "1" }) });
+      return void stream.end(JSON.stringify({ error: "Unavailable" }));
+    }
     if (!state.ready) {
       stream.respond({ ":status": 409, "content-type": "application/json", "x-paseo-sandbox-api": "2" });
       return void stream.end(JSON.stringify({ error: "Sandbox is not ready." }));
@@ -37,7 +54,7 @@ async function fakeGateway(dir: string, state: { ready: boolean; execs: number }
     stream.end(frame(3, Buffer.from([0])));
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  return { server, url: `https://127.0.0.1:${(server.address() as AddressInfo).port}/`, ca: join(dir, "cert.pem") };
+  return { server, sessions, url: `https://127.0.0.1:${(server.address() as AddressInfo).port}/`, ca: join(dir, "cert.pem") };
 }
 
 function run(dir: string, url: string, ca: string, socket?: string) {
@@ -90,6 +107,32 @@ test("a harness respawned without the launch hook starts its missing sandbox thr
     await refusing!.close();
   } finally {
     await socket?.close().catch(() => undefined);
+    gateway.server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the launcher retries explicit rollout refusals on fresh connections and never replays an unconfirmed exec", async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "launcher-rollout-")));
+  const state = { ready: true, execs: 0, probeRefusal: true, reply: "rollout" as "rollout" | "generic" | "reset" };
+  const gateway = await fakeGateway(dir, state);
+  try {
+    const retried = await run(dir, gateway.url, gateway.ca);
+    assert.equal(retried.code, 0, retried.stderr);
+    assert.equal(retried.stdout, "hello\n");
+    assert.equal(state.execs, 2);
+    assert.equal(gateway.sessions.size, 3, "probe and exec refusals each require a new verified TLS session");
+
+    state.reply = "generic";
+    const generic = await run(dir, gateway.url, gateway.ca);
+    assert.equal(generic.code, 125);
+    assert.equal(state.execs, 3);
+
+    state.reply = "reset";
+    const reset = await run(dir, gateway.url, gateway.ca);
+    assert.equal(reset.code, 255);
+    assert.equal(state.execs, 4);
+  } finally {
     gateway.server.close();
     rmSync(dir, { recursive: true, force: true });
   }

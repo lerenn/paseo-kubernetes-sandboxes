@@ -63,7 +63,10 @@ jobs:
           for role in gateway standard docker; do
             scripts/helm-installation "$values" "$role" lint "$chart"
             scripts/helm-installation "$values" "$role" template "$role" "$chart" > "$RUNNER_TEMP/$role-render.yaml"
-            if grep -Eq '^kind: (Namespace|PersistentVolumeClaim)$' "$RUNNER_TEMP/$role-render.yaml"; then
+            if grep -Eq '^kind: Namespace$' "$RUNNER_TEMP/$role-render.yaml"; then exit 1; fi
+            if [ "$role" = gateway ]; then
+              test "$(yq -r 'select(.kind == "PersistentVolumeClaim").metadata.name' "$RUNNER_TEMP/$role-render.yaml")" = gateway-sandbox-gateway-state
+            elif grep -Eq '^kind: PersistentVolumeClaim$' "$RUNNER_TEMP/$role-render.yaml"; then
               exit 1
             fi
             # Every backend, and only backends, guards its session claim; Docker's guest guard stays opt-in.
@@ -149,6 +152,7 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+        with: {fetch-depth: 0}
       - uses: actions/setup-node@v4
         with: {node-version: '22'}
       - uses: actions/setup-go@v5
@@ -179,7 +183,19 @@ jobs:
             grep -q "^$check: sandbox Git metadata protected; commit, fetch and branch work$" "$RUNNER_TEMP/e2e.log"
             grep -q "^$check: Git over SSH works with the read-only key; unknown hosts are refused$" "$RUNNER_TEMP/e2e.log"
           done
+          for role in standard docker; do
+            grep -q "^$role: the old controller finished its exec after the successor admitted a new workspace\.$" "$RUNNER_TEMP/e2e.log"
+            grep -q "^$role: claimed warm pod .* retired after release revision update; same sessions resumed" "$RUNNER_TEMP/e2e.log"
+          done
+          grep -q '^standard: workspace handoffs stayed serialized through old UID retirement and queued launches retried\.$' "$RUNNER_TEMP/e2e.log"
           grep -q '^Warm pod session persistence end-to-end checks passed.$' "$RUNNER_TEMP/e2e.log"
+      - name: Rolling handoff and maintenance rollback to v0.8.19
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/rollback-v0819" refs/tags/v0.8.19
+          docker build -f "$RUNNER_TEMP/rollback-v0819/controller/Dockerfile" -t paseo-controller:rollback-v0819 "$RUNNER_TEMP/rollback-v0819"
+          kind load docker-image paseo-controller:rollback-v0819 --name e2e
+          E2E_ROLLBACK_CHART="$RUNNER_TEMP/rollback-v0819/charts/paseo-sandboxes" E2E_ROLLBACK_IMAGE=paseo-controller:rollback-v0819 \
+            node .github/scripts/e2e-rolling-handoff.mjs "$RUNNER_TEMP/e2e.kubeconfig" e2e-control-plane paseo-controller:e2e
   version:
     runs-on: ubuntu-latest
     steps:
