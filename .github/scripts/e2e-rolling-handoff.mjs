@@ -19,6 +19,7 @@ assert.match(namespace, /^[a-z0-9-]+$/);
 const backend = "standard-sandbox-controller";
 const gateway = "edge-sandbox-gateway";
 const chart = "charts/paseo-sandboxes";
+const goGatewayImage = process.env.E2E_GO_GATEWAY_IMAGE;
 const rollbackChart = process.env.E2E_ROLLBACK_CHART;
 const rollbackImage = process.env.E2E_ROLLBACK_IMAGE;
 assert.equal(Boolean(rollbackChart), Boolean(rollbackImage), "Set both the rollback chart and image, or neither.");
@@ -255,6 +256,10 @@ async function verifyManagedGatewayState() {
   delete values.gateway.stateClaimName;
   delete values.gateway.rollingUpdate;
   values.gateway.stateStorage = { storageClassName: className };
+  if (goGatewayImage) {
+    values.gateway.runtime = "go";
+    values.gateway.goImage = goGatewayImage;
+  }
   values.gateway.replicas = 0;
   helm("install", release, values);
   const claim = await until("the chart-created RWX claim while Gateway is at zero", () => {
@@ -399,7 +404,13 @@ try {
   const pending = jsonRequest(oldEdge, "PUT", path("contended"), settings, true);
   pending.result.catch(() => {});
   await delay(1_000);
-  k("rollout", "restart", `deployment/${gateway}`);
+  if (goGatewayImage) {
+    edge.gateway.runtime = "go";
+    edge.gateway.goImage = goGatewayImage;
+    helm("upgrade", "edge", edge);
+  } else {
+    k("rollout", "restart", `deployment/${gateway}`);
+  }
   await until("the old Gateway refusing new work", async () => {
     const response = await call(oldEdge, "GET", "/v1/gateway/profiles");
     return response.status === 503 && response.headers[retryHeader] === "1";
@@ -413,6 +424,10 @@ try {
     return pod && pod.metadata.uid !== oldGateway.metadata.uid && endpoint(gateway, pod.metadata.uid) && pod;
   });
   assert.equal(newGateway.spec.nodeName, oldGateway.spec.nodeName, "RWO Pods share the claim on the same node");
+  if (goGatewayImage) {
+    assert.equal(newGateway.spec.containers[0].image, goGatewayImage);
+    assert.deepEqual(newGateway.spec.containers[0].command, ["/paseo-gateway"]);
+  }
   const newEdge = await forward(newGateway, tls());
   await until("the successor seeing the held request's route", async () => (await call(newEdge, "GET", path("contended"))).body.sandbox?.ready);
   const routeFiles = onNode("ls", `/e2e/${namespace}/routes`).trim().split("\n");
@@ -428,6 +443,28 @@ try {
   });
   assert.deepEqual(await exec(newEdge, "long", 'cat "$HOME/.claude/projects/rollout.jsonl"'), { code: 0, stdout: "transcript\n" });
   console.log("Kind controller and Gateway rolling handoff preserved HTTP/2 exec and the session transcript.");
+  if (goGatewayImage) {
+    let goStreamStarted = false;
+    const goStream = exec(newEdge, "long",
+      "printf 'go-started\\n'; while [ ! -e /tmp/go-rollout-release ]; do sleep 0.1; done; printf 'go-finished\\n'",
+      (output) => { if (output.includes("go-started")) goStreamStarted = true; });
+    await until("an attached stream on the Go Gateway", () => goStreamStarted);
+    delete edge.gateway.runtime;
+    delete edge.gateway.goImage;
+    helm("upgrade", "edge", edge);
+    const nodeGateway = await until("the Node Gateway after rolling back from Go", () => {
+      const pod = active(gateway);
+      return pod && pod.metadata.uid !== newGateway.metadata.uid && endpoint(gateway, pod.metadata.uid) && pod;
+    });
+    assert.equal(nodeGateway.spec.containers[0].image, image);
+    assert.deepEqual(nodeGateway.spec.containers[0].command, ["node"]);
+    const rollbackEdge = await forward(nodeGateway, tls());
+    k("exec", workspacePod("long"), "-c", "main", "--", "touch", "/tmp/go-rollout-release");
+    assert.deepEqual(await goStream, { code: 0, stdout: "go-started\ngo-finished\n" });
+    assert.equal((await call(rollbackEdge, "GET", path("contended"))).body.sandbox?.ready, true);
+    assert.deepEqual(await exec(rollbackEdge, "long", 'cat "$HOME/.claude/projects/rollout.jsonl"'), { code: 0, stdout: "transcript\n" });
+    console.log("Kind rolled Node Gateway to Go and back against the Node backend without losing routes or session state.");
+  }
   await verifyManagedGatewayState();
   const swappedBackend = structuredClone(initial);
   swappedBackend.controller.sessionStorage.claimName = "another-session-claim";

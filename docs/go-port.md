@@ -13,3 +13,34 @@ The reference is the published v0.8.20 source at `99b142b2b33fa2395c16de7476dbda
 | Packaging | `controller/Dockerfile`, `controller/mcp-relay.mjs`, Helm chart | Pending. Keep the bootstrap and sidecar contracts. Validate new images, command/args, runtime UID, admission and vCluster translation. |
 
 Before switching the executable default, exercise mixed Go/Node Gateway and backend combinations under the existing wire protocol. Add end-to-end coverage for a live HTTP/2 exec during controller and Gateway takeover, the same route PVC across versions, credential rotation, stale-holder rejection, and serialized idle sandbox replacement. Rehearse rolling rollback while retaining the original session and route state. A Go release changes the image identity and needs the corresponding Lab/Forge policy review and rollout validation.
+
+## Disposable mixed-runtime rehearsal
+
+Build the candidate Gateway image from the repository root:
+
+```sh
+docker build -f controller/go/Dockerfile -t paseo-go-gateway:disposable .
+```
+
+The Gateway release accepts `gateway.runtime=go` with an explicit
+`gateway.goImage`. The default remains `node`, and the backend and relay continue
+using their existing image. The opt-in is intended for disposable rehearsals.
+Keep the route claim, Gateway identity and routing configuration unchanged when
+switching the runtime.
+
+Load the Go Gateway, v0.8.20 Node controller and workspace images into your
+disposable kind cluster, then run the mixed-runtime variant of the rolling test:
+
+```sh
+E2E_NAMESPACE=go-gateway-parity \
+E2E_GO_GATEWAY_IMAGE=paseo-go-gateway:disposable \
+node .github/scripts/e2e-rolling-handoff.mjs \
+  /path/to/disposable-kind.kubeconfig kind-control-plane paseo-controller:v0.8.20
+```
+
+The test uses the real v0.8.20 controller with Node and Go Gateway participants.
+It verifies Lease handoff with an in-flight mutation, shared route ownership,
+active HTTP/2 streaming across both runtime switches, transcript persistence,
+and a separate chart-managed Gateway claim rehearsal. The kind storage fixture
+uses local hostPath and does not verify multi-node CSI behavior or production
+admission.

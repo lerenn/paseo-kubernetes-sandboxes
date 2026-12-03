@@ -1,6 +1,10 @@
 {{- if eq (include "sandbox.installationRole" .) "gateway" }}
 {{- $name := printf "%s-sandbox-gateway" (.Release.Name | trunc 47 | trimSuffix "-") }}
 {{- $gateway := .Values.gateway }}
+{{- $runtime := default "node" $gateway.runtime }}
+{{- if not (has $runtime (list "node" "go")) }}
+{{- fail "gateway.runtime must be node or go." }}
+{{- end }}
 {{- if empty $gateway.backends }}
 {{- fail "Configure at least one controller under controllers in the shared installation values, or set gateway.backends when installing the Gateway directly." }}
 {{- end }}
@@ -178,9 +182,14 @@ spec:
       {{- end }}
       containers:
         - name: gateway
+          {{- if eq $runtime "go" }}
+          image: {{ required "Set gateway.goImage to a Go Gateway image when gateway.runtime is go." $gateway.goImage | quote }}
+          command: ["/paseo-gateway"]
+          {{- else }}
           image: {{ default (printf "%s:v%s" .Values.imageRepository .Chart.AppVersion) .Values.image | quote }}
           args: ["gateway.mjs"]
           command: ["node"]
+          {{- end }}
           env:
             - name: GATEWAY_CONFIG
               value: /config/config.json

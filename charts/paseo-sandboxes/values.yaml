@@ -8,6 +8,9 @@ namespace:
   labels: {}
 
 gateway:
+  # Select go only for disposable mixed-runtime validation.
+  runtime: node
+  goImage: ""
   internalTLS:
     # Bootstrap the dedicated ClusterIssuer from the Gateway release.
     bootstrap: false
