@@ -459,7 +459,7 @@ try {
     assert.deepEqual(await goStream, { code: 0, stdout: "go-started\ngo-finished\n" });
     assert.equal((await call(rollbackEdge, "GET", path("contended"))).body.sandbox?.ready, true);
     assert.deepEqual(await exec(rollbackEdge, "long", 'cat "$HOME/.claude/projects/rollout.jsonl"'), { code: 0, stdout: "transcript\n" });
-    console.log("Kind rolled Node Gateway to Go and back against the Node backend without losing routes or session state.");
+    console.log("Kind rolled Node Gateway to Go and back without losing routes or session state.");
   }
   await verifyManagedGatewayState();
   const swappedBackend = structuredClone(initial);
