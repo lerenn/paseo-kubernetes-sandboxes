@@ -933,6 +933,10 @@ async function sandboxRevisionRoll(id, port, namespace, launch, starts, root, sa
       });
       return state?.ready && !state.deleting;
     }, 60_000);
+    const drain = JSON.parse(kubectl("-n", namespace, "get", "lease", `paseo-drain-${oldController.metadata.uid}`, "-o", "json"));
+    assert.equal(drain.spec.holderIdentity, oldController.metadata.uid);
+    assert.ok(JSON.parse(drain.metadata.annotations["paseo.dev/active-workspaces"]).includes(sandbox),
+      "the old leader still registers the claimed warm workspace under its stable identity");
     await assert.rejects(launch(root, successorPort), /503.*previous controller/i);
     assert.ok(stale() && !stale().metadata.deletionTimestamp);
     await call(successorPort, "DELETE", "/v1/sandboxes/ws-leader-handoff");
