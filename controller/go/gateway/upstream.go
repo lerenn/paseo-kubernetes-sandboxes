@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 )
@@ -30,7 +29,7 @@ func (u Upstream) RoundTrip(ctx context.Context, route Route, method, path strin
 	if !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") {
 		return nil, fmt.Errorf("invalid controller request path")
 	}
-	cert, err := tls.LoadX509KeyPair(filepath.Join(u.CredentialsDirectory, "tls.crt"), filepath.Join(u.CredentialsDirectory, "tls.key"))
+	cert, err := LoadProjectedKeyPair(u.CredentialsDirectory)
 	if err != nil {
 		return nil, err
 	}

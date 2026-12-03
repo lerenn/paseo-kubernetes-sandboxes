@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -157,5 +158,161 @@ func TestUpstreamKeepsHTTP2DuplexStreamOpen(t *testing.T) {
 	}()
 	if got, err := stream.ReadString('\n'); got != "second\n" || err != nil {
 		t.Fatalf("second response: %q, %v", got, err)
+	}
+}
+
+type backendFunc func(context.Context, Route, string, string, io.Reader, string) (*http.Response, error)
+
+func (fn backendFunc) RoundTrip(ctx context.Context, route Route, method, path string, body io.Reader, contentType string) (*http.Response, error) {
+	return fn(ctx, route, method, path, body, contentType)
+}
+
+type testLeader struct {
+	active atomic.Int64
+}
+
+func (l *testLeader) Accepting() bool { return true }
+func (l *testLeader) EnterMutation(context.Context) (func(), bool) {
+	l.active.Add(1)
+	return func() { l.active.Add(-1) }, true
+}
+
+func TestGatewayPreservesWorkspaceRouteAndReleasesPermitAtExecAttach(t *testing.T) {
+	token := strings.Repeat("X", 43)
+	hash := sha256.Sum256([]byte(token))
+	unprivileged := false
+	policy, err := NewPolicy(Config{
+		Backends: map[string]BackendConfig{"standard": {URL: "https://standard.test"}},
+		Profiles: map[string]ProfileConfig{"standard": {Backend: "standard", Profile: "pod", Privileged: &unprivileged}},
+		Principals: map[string]PrincipalConfig{"daemon": {TokenSHA256: hex.EncodeToString(hash[:]), Profiles: []string{"standard"},
+			BackendPrincipals: map[string]string{"standard": "agent"}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := RouteStore{Directory: t.TempDir()}
+	key := WorkspaceKey("daemon", "repo/feature")
+	leadership := &testLeader{}
+	execReader, execWriter := io.Pipe()
+	defer execWriter.Close()
+	calls := make(chan string, 20)
+	upstream := backendFunc(func(_ context.Context, route Route, method, path string, input io.Reader, contentType string) (*http.Response, error) {
+		calls <- method + " " + path
+		result := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}}
+		switch path {
+		case "/v1/profiles":
+			result.Body = io.NopCloser(strings.NewReader(`{"profiles":[{"id":"pod","privileged":false,"label":"Pod"}]}`))
+		case SandboxPath(key, "standard"):
+			if method == http.MethodPut {
+				if stored, err := store.Load(key); err != nil || stored != route.Record {
+					t.Errorf("route was not committed before create: %+v, %v", stored, err)
+				}
+				data, _ := io.ReadAll(input)
+				if strings.Contains(string(data), "untrustedField") || !strings.Contains(string(data), `"profile":"pod"`) {
+					t.Errorf("unexpected backend payload: %s", data)
+				}
+			}
+			result.Body = io.NopCloser(strings.NewReader(`{"sandbox":{"profile":"pod"}}`))
+		case SandboxPath(key, "standard") + "/exec":
+			if contentType != "application/octet-stream" || route.Principal != "agent" {
+				t.Errorf("unexpected exec route: %+v", route)
+			}
+			result.Body = execReader
+			result.Header.Set("Content-Type", "application/octet-stream")
+		default:
+			return nil, fmt.Errorf("unexpected route: %s", path)
+		}
+		return result, nil
+	})
+	g := NewGateway(policy, store, upstream, leadership)
+	server := httptest.NewUnstartedServer(g)
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+	client := server.Client()
+	client.Timeout = 3 * time.Second
+	makeRequest := func(method, path, body string) *http.Request {
+		t.Helper()
+		req, err := http.NewRequest(method, server.URL+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		return req
+	}
+
+	resp, err := client.Do(makeRequest(http.MethodPut, "/v1/gateway/sandboxes/repo%2Ffeature", `{"profile":"standard","root":"/repo","untrustedField":"no"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(data), `"profile":"standard"`) {
+		t.Fatalf("launch = %d, %s", resp.StatusCode, data)
+	}
+
+	execRequest := makeRequest(http.MethodPost, "/v1/sandboxes/repo%2Ffeature/exec", "")
+	execRequest.Header.Set("X-Paseo-Sandbox-Profile", "standard")
+	resp, err = client.Do(execRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("exec attach = %d", resp.StatusCode)
+	}
+
+	// The same workspace stays accessible while its exec stream is open.
+	status, err := client.Do(makeRequest(http.MethodGet, "/v1/sandboxes/repo%2Ffeature", ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	status.Body.Close()
+	if status.StatusCode != http.StatusOK || leadership.active.Load() != 0 {
+		t.Fatal("attached exec retained an ownership permit")
+	}
+
+	g.BeginDrain()
+	refused, err := client.Do(makeRequest(http.MethodGet, "/v1/profiles", ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused.Body.Close()
+	if refused.StatusCode != http.StatusServiceUnavailable || refused.Header.Get(rolloutRetryHeader) != "1" {
+		t.Fatal("draining Gateway started new request work")
+	}
+	go func() { _, _ = io.WriteString(execWriter, "stream survives"); _ = execWriter.Close() }()
+	data, err = io.ReadAll(resp.Body)
+	if err != nil || string(data) != "stream survives" {
+		t.Fatalf("exec interrupted by drain: %q, %v", data, err)
+	}
+}
+
+func TestGatewayRejectsIncompatibleVersionBeforeAccess(t *testing.T) {
+	g := NewGateway(nil, RouteStore{}, nil, nil)
+	req := httptest.NewRequest(http.MethodPut, "/v1/sandboxes/w", strings.NewReader("{}"))
+	req.Header.Set(sandboxAPIHeader, "1")
+	w := httptest.NewRecorder()
+	g.ServeHTTP(w, req)
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"supported":[2]`) {
+		t.Fatalf("wire version refusal = %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestServerKeepsLastTLSRevisionWhenReloadFails(t *testing.T) {
+	previous := tls.Certificate{Certificate: [][]byte{[]byte("previous")}}
+	s := &Server{}
+	s.cert.Store(&previous)
+	s.load = func() (tls.Certificate, error) {
+		return tls.Certificate{}, fmt.Errorf("projected certificate is malformed")
+	}
+	if err := s.reload(); err == nil || s.cert.Load() != &previous {
+		t.Fatal("invalid reload discarded the last usable certificate")
+	}
+	s.load = func() (tls.Certificate, error) {
+		return tls.Certificate{Certificate: [][]byte{[]byte("new")}}, nil
+	}
+	if err := s.reload(); err != nil || string(s.cert.Load().Certificate[0]) != "new" {
+		t.Fatal("valid reload did not replace the serving certificate")
 	}
 }

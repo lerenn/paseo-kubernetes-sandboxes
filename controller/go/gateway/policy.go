@@ -52,9 +52,10 @@ type Route struct {
 }
 
 type Principal struct {
-	Name   string
-	hash   []byte
-	routes map[string]Route
+	Name    string
+	hash    []byte
+	routes  map[string]Route
+	aliases []string
 }
 
 func (p Principal) Route(alias string) (Route, bool) {
@@ -130,6 +131,9 @@ func NewPolicy(cfg Config) (*Policy, error) {
 			}
 			owners[key] = name
 			route.Principal = target
+			if _, exists := principal.routes[alias]; !exists {
+				principal.aliases = append(principal.aliases, alias)
+			}
 			principal.routes[alias] = route
 		}
 		if len(principal.routes) == 0 {
