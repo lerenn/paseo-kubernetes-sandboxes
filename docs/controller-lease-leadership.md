@@ -74,6 +74,31 @@ the workspace and Kubernetes retires the old Pod UID. Launches for stale idle
 assignments report a pending replacement while the queue is busy. The next
 launch keeps the existing workspace identity and session data.
 
+## Maintenance rollback to v0.8.19
+
+Keep launches paused throughout rollback. An ordinary Helm rollback across
+this version boundary is unsafe while a controller or Gateway can still
+write. The v0.8.19 binaries start serving without consulting the Lease.
+
+1. Hold new launches and execs and pause warm-pool publishing. Let existing
+   streams and admitted mutations finish. Scale the Gateway and all affected
+   backend Deployments to zero and verify every current and draining process
+   has stopped. In vCluster, also verify the matching host Pods are gone or
+   the node is fenced. A missing guest Pod object alone is insufficient.
+2. Retain the session and Gateway route PVCs and the existing workspace
+   bindings. Preserve the Service identities, claim names and GIDs. Keep
+   terminating session writers fenced until normal retirement or verified
+   operator recovery.
+3. While the Deployments are stopped, stage and verify the paired host and
+   guest Deny policies for the exact v0.8.19 controller, bootstrap and sandbox
+   forms. Verify already-admitted sandbox Pods can still receive retirement
+   metadata updates. Keep the guards enforced throughout the change.
+4. Install the pinned v0.8.19 chart and images with the existing storage and
+   route settings, starting the backends before the Gateway. Verify the claims,
+   route mappings and session transcripts with a test workspace, then resume
+   launches. Use the maintenance bootstrap procedure again when re-enabling
+   Lease leadership.
+
 ## Storage and admission requirements
 
 Rolling is disabled by default. Use `controller.sessionStorage.accessMode` and

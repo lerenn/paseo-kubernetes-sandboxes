@@ -19,6 +19,9 @@ assert.match(namespace, /^[a-z0-9-]+$/);
 const backend = "standard-sandbox-controller";
 const gateway = "edge-sandbox-gateway";
 const chart = "charts/paseo-sandboxes";
+const rollbackChart = process.env.E2E_ROLLBACK_CHART;
+const rollbackImage = process.env.E2E_ROLLBACK_IMAGE;
+assert.equal(Boolean(rollbackChart), Boolean(rollbackImage), "Set both the rollback chart and image, or neither.");
 const root = "/home/paseo/worktrees/checkout";
 const identity = "gateway.rolling-handoff.test";
 const token = randomBytes(32).toString("base64url");
@@ -92,7 +95,8 @@ function provision() {
     spec: { selector: { app: "relay" }, ports: [{ port: 8443, targetPort: 8443 }] } });
 }
 
-const helm = (verb, name, values) => run("helm", ["--kubeconfig", kubeconfig, verb, name, chart, "-n", namespace, "-f", "-"], JSON.stringify(values));
+const helm = (verb, name, values, selectedChart = chart) => run("helm", ["--kubeconfig", kubeconfig,
+  verb, name, selectedChart, "-n", namespace, ...(verb === "upgrade" ? ["--reset-values"] : []), "-f", "-"], JSON.stringify(values));
 const initial = {
   installation: { role: "backend" }, image, namespace: { create: false }, controller: {
     image: process.env.E2E_WORKSPACE_IMAGE ?? "paseo-e2e-workspace:1",
@@ -223,6 +227,42 @@ function exec(server, workspace, script, onOutput = () => {}) {
 const workspacePod = (workspace) => sandboxName("operator", `gw-${digest(JSON.stringify([digest(JSON.stringify(["operator", workspace])), "standard"]))}`, backend);
 const tls = () => ({ ca: readFileSync(file("ca.crt")), servername: "localhost" });
 
+async function verifyMaintenanceRollback(routeFiles) {
+  const claims = () => ["sessions", "routes"].map((name) => {
+    const claim = get("pvc", name);
+    return { uid: claim.metadata.uid, volume: claim.spec.volumeName };
+  });
+  const existingClaims = claims();
+  // Stop accepting launches, then wait for all current and draining Pods before starting any
+  // Lease-unaware binaries on the same claims. This is native kind, with no translated vCluster Pods.
+  k("scale", `deployment/${gateway}`, `deployment/${backend}`, "--replicas=0");
+  await until("the rolling controller and Gateway processes to finish", () =>
+    podsFor(backend).length === 0 && podsFor(gateway).length === 0);
+
+  const baselineBackend = structuredClone(initial);
+  baselineBackend.image = rollbackImage;
+  delete baselineBackend.controller.rollingUpdate;
+  delete baselineBackend.controller.drainGraceMs;
+  const baselineGateway = structuredClone(edge);
+  baselineGateway.image = rollbackImage;
+  delete baselineGateway.gateway.rollingUpdate;
+  delete baselineGateway.gateway.drainGraceMs;
+
+  helm("upgrade", "standard", baselineBackend, rollbackChart);
+  await until("the v0.8.19 controller", () => podsFor(backend).find(ready));
+  helm("upgrade", "edge", baselineGateway, rollbackChart);
+  const oldVersion = await until("the v0.8.19 Gateway", () => podsFor(gateway).find(ready));
+  const rolledBack = await forward(oldVersion, tls());
+  await until("the workspace to resume after maintenance rollback", async () => {
+    const response = await call(rolledBack, "PUT", path("long"), settings);
+    return response.body.sandbox?.ready && !response.body.sandbox.deleting;
+  });
+  assert.deepEqual(await exec(rolledBack, "long", 'cat "$HOME/.claude/projects/rollout.jsonl"'), { code: 0, stdout: "transcript\n" });
+  assert.deepEqual(claims(), existingClaims);
+  assert.deepEqual(onNode("ls", `/e2e/${namespace}/routes`).trim().split("\n"), routeFiles);
+  console.log("Kind maintenance rollback to v0.8.19 preserved both claims, routes and the workspace transcript.");
+}
+
 try {
   provision();
   helm("install", "standard", initial);
@@ -300,6 +340,7 @@ try {
   });
   assert.deepEqual(await exec(newEdge, "long", 'cat "$HOME/.claude/projects/rollout.jsonl"'), { code: 0, stdout: "transcript\n" });
   console.log("Kind controller and Gateway rolling handoff preserved HTTP/2 exec and the session transcript.");
+  if (rollbackChart) await verifyMaintenanceRollback(routeFiles);
 } finally {
   for (const session of sessions) session.destroy();
   for (const child of children) child.kill();

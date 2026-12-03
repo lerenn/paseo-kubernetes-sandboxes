@@ -149,6 +149,7 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+        with: {fetch-depth: 0}
       - uses: actions/setup-node@v4
         with: {node-version: '22'}
       - uses: actions/setup-go@v5
@@ -185,8 +186,13 @@ jobs:
           done
           grep -q '^standard: workspace handoffs stayed serialized through old UID retirement and queued launches retried\.$' "$RUNNER_TEMP/e2e.log"
           grep -q '^Warm pod session persistence end-to-end checks passed.$' "$RUNNER_TEMP/e2e.log"
-      - name: Rolling controller and Gateway handoff on Kubernetes
-        run: node .github/scripts/e2e-rolling-handoff.mjs "$RUNNER_TEMP/e2e.kubeconfig" e2e-control-plane paseo-controller:e2e
+      - name: Rolling handoff and maintenance rollback to v0.8.19
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/rollback-v0819" refs/tags/v0.8.19
+          docker build -f "$RUNNER_TEMP/rollback-v0819/controller/Dockerfile" -t paseo-controller:rollback-v0819 "$RUNNER_TEMP/rollback-v0819"
+          kind load docker-image paseo-controller:rollback-v0819 --name e2e
+          E2E_ROLLBACK_CHART="$RUNNER_TEMP/rollback-v0819/charts/paseo-sandboxes" E2E_ROLLBACK_IMAGE=paseo-controller:rollback-v0819 \
+            node .github/scripts/e2e-rolling-handoff.mjs "$RUNNER_TEMP/e2e.kubeconfig" e2e-control-plane paseo-controller:e2e
   version:
     runs-on: ubuntu-latest
     steps:
