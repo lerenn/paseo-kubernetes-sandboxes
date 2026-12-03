@@ -236,8 +236,17 @@ async function verifyMaintenanceRollback(routeFiles) {
   // Stop accepting launches, then wait for all current and draining Pods before starting any
   // Lease-unaware binaries on the same claims. This is native kind, with no translated vCluster Pods.
   k("scale", `deployment/${gateway}`, `deployment/${backend}`, "--replicas=0");
-  await until("the rolling controller and Gateway processes to finish", () =>
-    podsFor(backend).length === 0 && podsFor(gateway).length === 0);
+  try {
+    await until("the rolling controller and Gateway processes to finish", () =>
+      podsFor(backend).length === 0 && podsFor(gateway).length === 0);
+  } catch (error) {
+    const remaining = [...podsFor(backend), ...podsFor(gateway)].map(({ metadata, status }) => ({
+      name: metadata.name, uid: metadata.uid, deletionTimestamp: metadata.deletionTimestamp,
+      phase: status?.phase, containers: status?.containerStatuses?.map(({ name, state }) => ({ name, state })),
+    }));
+    console.error("Pods still present at the maintenance fence:", JSON.stringify(remaining));
+    throw error;
+  }
   k("delete", `deployment/${gateway}`, `deployment/${backend}`, "--cascade=foreground");
 
   const baselineBackend = structuredClone(initial);

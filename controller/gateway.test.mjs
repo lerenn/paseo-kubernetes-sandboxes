@@ -164,7 +164,7 @@ async function fixture(t, { commandFixture = false, launchFailure, controllerApi
   }
   return {
     call, accesses, config, address: () => url, ca, start, stop, gateway: () => gateway,
-    drain: (graceMs) => shutdownGateway(gateway, connections, graceMs),
+    drain: (graceMs, release) => shutdownGateway(gateway, connections, graceMs, release),
     useClient(material) {
       files.set("/credentials/tls.key", material.key);
       files.set("/credentials/tls.crt", material.cert);
@@ -218,7 +218,7 @@ test("SIGTERM closes an idle HTTP/2 session before the drain deadline", { timeou
   await closed;
 });
 
-test("Gateway drain deadline force closes an unfinished HTTP/2 stream", { timeout: 10000 }, async (t) => {
+test("Gateway drain deadline closes streams and still waits for the admitted mutation", { timeout: 10000 }, async (t) => {
   const { call, address, ca, drain } = await fixture(t);
   await call("PUT", path, "A", { profile: "standard" });
   const session = connect(address(), { ca });
@@ -228,9 +228,15 @@ test("Gateway drain deadline force closes an unfinished HTTP/2 stream", { timeou
   active.write("start");
   await once(active, "response");
   const closed = once(active, "close");
-  await drain(25);
+  let finishMutation;
+  const release = new Promise((resolve) => { finishMutation = resolve; });
+  let stopped = false;
+  const draining = drain(25, release).then(() => { stopped = true; });
   await closed;
   assert.equal(session.destroyed, true);
+  assert.equal(stopped, false);
+  finishMutation();
+  await draining;
 });
 
 test("gateway filters discovery and routes colliding backend profile IDs with durable ownership", { timeout: 10000 }, async (t) => {

@@ -659,7 +659,8 @@ function shutdownController() {
   if (shutdownStarted) return;
   shutdownStarted = true;
   health?.close();
-  void drainServer(server, connections, controllerDrainGraceMs, leadership?.stop());
+  const drained = drainServer(server, connections, controllerDrainGraceMs, leadership?.stop());
+  if (leadership) void drained.then(() => process.exit(0));
 }
 process.once("SIGTERM", shutdownController);
 process.once("SIGINT", shutdownController);

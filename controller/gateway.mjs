@@ -524,7 +524,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const shutdown = () => {
     if (stopping) return;
     stopping = true;
-    void shutdownGateway(server, connections, graceMs, leadership?.stop());
+    const drained = shutdownGateway(server, connections, graceMs, leadership?.stop());
+    if (leadership) void drained.then(() => process.exit(0));
   };
   process.once("SIGTERM", shutdown);
   process.once("SIGINT", shutdown);

@@ -42,18 +42,20 @@ export function drainGrace(value, fallback) {
   return graceMs;
 }
 
-export function drainServer(server, connections, graceMs, releaseLeadership) {
-  return new Promise((resolve) => {
+export async function drainServer(server, connections, graceMs, releaseLeadership) {
+  await new Promise((resolve) => {
     const deadline = setTimeout(() => {
       connections.destroy();
       server.closeAllConnections?.();
       resolve();
     }, graceMs);
-    const closed = new Promise((done) => server.close(done));
-    connections.closeIdleSessions();
-    void Promise.allSettled([closed, releaseLeadership]).then(() => {
+    server.close(() => {
       clearTimeout(deadline);
       resolve();
     });
+    connections.closeIdleSessions();
   });
+  // The socket deadline only bounds streams. A writer must finish its admitted mutations and
+  // complete the Lease handoff before the caller can exit normally.
+  await releaseLeadership;
 }
