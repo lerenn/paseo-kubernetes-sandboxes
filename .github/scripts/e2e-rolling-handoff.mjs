@@ -2,12 +2,12 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { once } from "node:events";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { connect } from "node:http2";
 import { request } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { sandboxName } from "../../controller/policy.mjs";
 
@@ -136,11 +136,29 @@ const active = (name) => podsFor(name).find((pod) => ready(pod) && pod.metadata.
 const endpoint = (name, uid) => get("endpointslices", "-l", `kubernetes.io/service-name=${name}`).items
   .some(({ endpoints }) => endpoints.some(({ targetRef, conditions }) => targetRef?.uid === uid && conditions.ready));
 
-async function forward(pod, port, opts = {}) {
-  const child = spawn("kubectl", ["--kubeconfig", kubeconfig, "-n", namespace, "port-forward", `pod/${pod.metadata.name}`, `${port}:8443`]);
+async function forward(pod, opts = {}) {
+  const child = spawn("kubectl", ["--kubeconfig", kubeconfig, "-n", namespace, "port-forward", "--address", "127.0.0.1",
+    `pod/${pod.metadata.name}`, ":8443"]);
   children.push(child);
-  await once(child.stdout, "data");
-  return { port, ...opts };
+  const lines = createInterface({ input: child.stdout });
+  let stderr = "";
+  child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
+  let timer;
+  try {
+    const port = await new Promise((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", (code) => reject(new Error(`kubectl port-forward exited ${code}: ${stderr.trim()}`)));
+      timer = setTimeout(() => reject(new Error(`kubectl port-forward timed out: ${stderr.trim()}`)), 10_000);
+      lines.on("line", (line) => {
+        const address = /^Forwarding from 127\.0\.0\.1:(\d+) -> 8443$/.exec(line);
+        if (address) resolve(Number(address[1]));
+      });
+    });
+    return { port, ...opts };
+  } finally {
+    clearTimeout(timer);
+    lines.close();
+  }
 }
 
 function jsonRequest({ port, ...tls }, method, path, body, hold = false) {
@@ -223,7 +241,7 @@ try {
     const pod = active(gateway);
     return pod && pod.metadata.uid !== previousGateway.metadata.uid && pod;
   });
-  const oldEdge = await forward(oldGateway, 18641, tls());
+  const oldEdge = await forward(oldGateway, tls());
   await until("the initial sandbox", async () => (await call(oldEdge, "PUT", path("long"), settings)).body.sandbox?.ready);
   const oldWorkspace = get("pod", workspacePod("long"));
   let started = false;
@@ -266,7 +284,7 @@ try {
     return pod && pod.metadata.uid !== oldGateway.metadata.uid && endpoint(gateway, pod.metadata.uid) && pod;
   });
   assert.equal(newGateway.spec.nodeName, oldGateway.spec.nodeName, "RWO Pods share the claim on the same node");
-  const newEdge = await forward(newGateway, 18642, tls());
+  const newEdge = await forward(newGateway, tls());
   await until("the successor seeing the held request's route", async () => (await call(newEdge, "GET", path("contended"))).body.sandbox?.ready);
   const routeFiles = onNode("ls", `/e2e/${namespace}/routes`).trim().split("\n");
   assert.equal(routeFiles.length, 3);
