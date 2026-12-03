@@ -14,6 +14,20 @@ The reference is the published v0.8.20 source at `99b142b2b33fa2395c16de7476dbda
 
 Before releasing, exercise mixed Go/Node Gateway and backend combinations under the existing wire protocol. Add end-to-end coverage for a live HTTP/2 exec during controller and Gateway takeover, the same route PVC across versions, credential rotation, stale-holder rejection, and serialized idle sandbox replacement. Rehearse rolling rollback while retaining the original session and route state. A Go release changes the image identity and needs the corresponding Lab/Forge policy review and rollout validation.
 
+## Admission during the first Go upgrade
+
+The pre-upgrade session bootstrap uses `/paseo-session-bootstrap`. The old
+release's admission policy admits the old shell command only. Helm runs
+pre-upgrade hooks before it updates normal resources.
+
+After all old writers have stopped, stage the target release's exact
+session-claim policy and binding before running its Helm upgrade hook.
+Validate that the target Job-shaped Pod is admitted for the Job controller
+and that a different command is denied. Where there are both host and guest
+admission policies, stage the reviewed host changes first, then the guest
+changes. Rollback uses the same ordering for the target legacy policies and
+rollback Job shape.
+
 ## Disposable mixed-runtime rehearsal
 
 Build the candidate runtime image from the repository root:
