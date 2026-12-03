@@ -152,3 +152,13 @@ test("a candidate that restarts while the old request runs must announce again b
   await until(() => next.state().accepting);
   await Promise.all([old.stop(), next.stop()]);
 });
+
+
+test("Downward API identity must match the Pod in the Kubernetes API before acquisition", async (t) => {
+  const f = fixture(t);
+  const candidate = f.make("guest", 1, { identity: "host-uid" });
+  await candidate.start();
+  assert.equal(candidate.state().accepting, false);
+  assert.equal(f.leases.has("controller"), false);
+  await candidate.stop();
+});

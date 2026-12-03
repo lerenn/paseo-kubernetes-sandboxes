@@ -119,6 +119,12 @@ async function body(stream, max) {
   return JSON.parse(Buffer.concat(chunks).toString());
 }
 
+async function readRequestBody(request, max) {
+  const deadline = setTimeout(() => request.destroy(), 30_000).unref();
+  try { return await body(request, max); }
+  finally { clearTimeout(deadline); }
+}
+
 function upstream(load, route, method, path, headers = {}) {
   const session = connect(route.origin, {
     ...readTLS("/credentials", load),
@@ -137,6 +143,7 @@ function upstream(load, route, method, path, headers = {}) {
 }
 
 class BackendHandoffError extends Error {}
+class BackendTransportError extends Error {}
 
 async function backendJson(load, route, method, path, data, retried = false) {
   const stream = upstream(load, route, method, path, data ? { "content-type": "application/json" } : {});
@@ -148,8 +155,12 @@ async function backendJson(load, route, method, path, data, retried = false) {
   let result;
   let changed;
   try {
-    result = await body(stream, 256 * 1024);
-    if (response === undefined) throw new Error("Missing controller response.");
+    try { result = await body(stream, 256 * 1024); }
+    catch (error) {
+      if (response === undefined) throw new BackendTransportError("Missing controller response.", { cause: error });
+      throw error;
+    }
+    if (response === undefined) throw new BackendTransportError("Missing controller response.");
     status = response[":status"];
     changed = recordLevel(route, response);
     if (status === 503 && response[rolloutRetryHeader] === "1") {
@@ -273,7 +284,12 @@ export function createGateway({ config, state, tls, load = readFileSync, leaders
   }
 
   async function authorizedProfiles(route) {
-    const { status, result } = await backendJson(load, route, "GET", "/v1/profiles");
+    const { status, result } = await backendJson(load, route, "GET", "/v1/profiles").catch((error) => {
+      // A refused or interrupted discovery is safe to retry. The requested operation
+      // has not been dispatched to the backend at this point.
+      if (error instanceof BackendTransportError) throw new BackendHandoffError("Controller is temporarily unavailable.");
+      throw error;
+    });
     if (status === 401 || status === 403) return [];
     if (status === 409 && typeof result?.error === "string" && Array.isArray(result.sandboxApi?.supported)) {
       throw Object.assign(new IncompatibleSandboxApi(`controller for backend ${route.backend}`, undefined), { message: result.error });
@@ -348,7 +364,7 @@ export function createGateway({ config, state, tls, load = readFileSync, leaders
         }
         let data;
         if (method === "PUT") {
-          try { data = await body(request, 4096); } catch {}
+          try { data = await readRequestBody(request, 4096); } catch {}
           if (typeof data?.id !== "string" || !id.test(data.id) || typeof data.enabled !== "boolean" ||
               typeof data.revision !== "string" || !/^[a-f0-9]{64}$/.test(data.revision)) {
             return send(response, 400, { error: "Choose an approved optional mount." });
@@ -361,7 +377,7 @@ export function createGateway({ config, state, tls, load = readFileSync, leaders
 
       if (method === "PUT" && url === "/v1/warm-pool") {
         let data;
-        try { data = await body(request, 32_768); } catch {}
+        try { data = await readRequestBody(request, 32_768); } catch {}
         const route = principal.allowed.get(data?.profile);
         if (!route) return send(response, 403, { error: "Warm pool is unavailable for this credential." });
         const { status, result } = await backendJson(load, route, method, url, {
@@ -383,7 +399,7 @@ export function createGateway({ config, state, tls, load = readFileSync, leaders
       let data;
       let desired;
       if (method === "PUT") {
-        try { data = await body(request, 32_768); } catch {}
+        try { data = await readRequestBody(request, 32_768); } catch {}
         if (!data || typeof data !== "object" || Array.isArray(data)) {
           return send(response, 400, { error: "Invalid sandbox request." });
         }

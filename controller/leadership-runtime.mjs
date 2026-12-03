@@ -40,6 +40,7 @@ export function createLeadershipRuntime({
   let started = false;
   let mutations = 0;
   let preparedEpoch;
+  let identityVerified = false;
   let lastRenewal = -Infinity;
   let drainWorkspaces = new Set();
   let drainDirty = false;
@@ -123,7 +124,7 @@ export function createLeadershipRuntime({
     if (!oldName || !nextName || oldUID === nextUID) return undefined;
     const [old, next] = await Promise.all([kube.getPod(oldName), kube.getPod(nextName)]);
     const container = next?.status?.containerStatuses?.[0];
-    if (old?.metadata.uid !== oldUID || next?.metadata.uid !== nextUID || next.metadata.deletionTimestamp || !container?.state.running) return undefined;
+    if (old?.metadata.uid !== oldUID || next?.metadata.uid !== nextUID || next.metadata.deletionTimestamp || !container?.state?.running) return undefined;
     const [previous, replacement] = await Promise.all([replicaSet(kube, old), replicaSet(kube, next)]);
     if (previous && replacement && previous.deployment === replacement.deployment && replacement.revision > previous.revision) {
       return container.restartCount;
@@ -151,6 +152,17 @@ export function createLeadershipRuntime({
   }
 
   async function step() {
+    if (!identityVerified) {
+      if (shutdownRequested) {
+        relinquished = true;
+        return;
+      }
+      const pod = await kube.getPod(podName);
+      if (pod?.metadata.uid !== identity) {
+        throw new Error("Downward API Pod name and UID must match this Pod in the Kubernetes API.");
+      }
+      identityVerified = true;
+    }
     if (shutdownRequested && relinquished) {
       if (drainDirty) await writeDrainRecord();
       return;

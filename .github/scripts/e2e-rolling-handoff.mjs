@@ -1,0 +1,286 @@
+// Run against a disposable kind cluster with the controller and workspace images loaded.
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import { once } from "node:events";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { connect } from "node:http2";
+import { request } from "node:https";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { sandboxName } from "../../controller/policy.mjs";
+
+const [kubeconfig, node, image] = process.argv.slice(2);
+assert.ok(kubeconfig && node && image, "Expected the kind kubeconfig, node container, and controller image.");
+const namespace = process.env.E2E_NAMESPACE ?? "rolling-handoff";
+assert.match(namespace, /^[a-z0-9-]+$/);
+const backend = "standard-sandbox-controller";
+const gateway = "edge-sandbox-gateway";
+const chart = "charts/paseo-sandboxes";
+const root = "/home/paseo/worktrees/checkout";
+const identity = "gateway.rolling-handoff.test";
+const token = randomBytes(32).toString("base64url");
+const digest = (value) => createHash("sha256").update(value).digest("hex");
+const auth = { authorization: `Bearer ${token}` };
+const children = [];
+const sessions = [];
+const temp = mkdtempSync(join(tmpdir(), "rolling-handoff-"));
+const retryHeader = "x-paseo-rollout-retry";
+
+function run(command, args, input) {
+  const result = spawnSync(command, args, { input, encoding: "utf8", timeout: 90_000 });
+  if (result.error) throw result.error;
+  assert.equal(result.status, 0, `${command} ${args.join(" ")}\n${result.stderr}`);
+  return result.stdout;
+}
+const k = (...args) => run("kubectl", ["--kubeconfig", kubeconfig, "-n", namespace, ...args]);
+const onNode = (...args) => run("docker", ["exec", node, ...args]);
+const kubectlApply = (object) => run("kubectl", ["--kubeconfig", kubeconfig, "-n", namespace, "apply", "-f", "-"], JSON.stringify(object));
+const get = (kind, ...args) => JSON.parse(k("get", kind, ...args, "-o", "json"));
+const ssl = (...args) => run("openssl", args);
+const file = (name) => join(temp, name);
+
+function certificates() {
+  ssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "2",
+    "-subj", "/CN=e2e-ca", "-keyout", file("ca.key"), "-out", file("ca.crt"));
+  for (const [name, host, usage] of [["backend-serving", `${backend}.${namespace}.svc`, "serverAuth"],
+    ["gateway-serving", "localhost", "serverAuth"], ["gateway-client", identity, "clientAuth"],
+    ["relay-serving", `relay.${namespace}.svc`, "serverAuth"]]) {
+    const key = file(`${name}.key`);
+    const cert = file(`${name}.crt`);
+    const csr = file(`${name}.csr`);
+    writeFileSync(file("ext"), `subjectAltName=DNS:${host}\nextendedKeyUsage=${usage}\n`);
+    ssl("req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-subj", `/CN=${host}`, "-keyout", key, "-out", csr);
+    ssl("x509", "-req", "-in", csr, "-CA", file("ca.crt"), "-CAkey", file("ca.key"), "-CAcreateserial",
+      "-days", "2", "-extfile", file("ext"), "-out", cert);
+    if (name === "gateway-client") {
+      k("create", "secret", "generic", name, "--from-file", `tls.key=${key}`, "--from-file", `tls.crt=${cert}`, "--from-file", `ca.crt=${file("ca.crt")}`);
+    } else k("create", "secret", "tls", name, "--key", key, "--cert", cert);
+  }
+  k("create", "secret", "generic", "ca", "--from-file", `ca.crt=${file("ca.crt")}`);
+}
+
+function provision() {
+  k("create", "namespace", namespace);
+  certificates();
+  onNode("sh", "-ec", `
+    mkdir -p /e2e/${namespace}/sessions/data /e2e/${namespace}/routes /e2e/${namespace}/worktrees/checkout
+    chown 10001:1000 /e2e/${namespace}/sessions/data
+    chmod 2700 /e2e/${namespace}/sessions/data
+    chown -R 1000:1000 /e2e/${namespace}/routes /e2e/${namespace}/worktrees
+  `);
+  for (const [claim, accessMode] of [["sessions", "ReadWriteMany"], ["routes", "ReadWriteOnce"], ["worktrees", "ReadWriteMany"]]) {
+    const name = `${namespace}-${claim}`;
+    kubectlApply({
+      apiVersion: "v1", kind: "PersistentVolume", metadata: { name },
+      spec: { capacity: { storage: "1Gi" }, accessModes: [accessMode], storageClassName: "", claimRef: { namespace, name: claim },
+        persistentVolumeReclaimPolicy: "Retain", hostPath: { path: `/e2e/${namespace}/${claim}`, type: "Directory" } },
+    });
+    kubectlApply({ apiVersion: "v1", kind: "PersistentVolumeClaim", metadata: { namespace, name: claim },
+      spec: { accessModes: [accessMode], storageClassName: "", volumeName: name, resources: { requests: { storage: "1Gi" } } } });
+  }
+  // The relay needs a real TCP/TLS listener for its startup checks. These execs do not call it.
+  const relay = `const fs=require('node:fs');require('node:https').createServer({key:fs.readFileSync('/tls/tls.key'),cert:fs.readFileSync('/tls/tls.crt')},(req,res)=>{res.statusCode=401;res.end();}).listen(8443);`;
+  kubectlApply({ apiVersion: "v1", kind: "Pod", metadata: { namespace, name: "relay", labels: { app: "relay" } }, spec: {
+    containers: [{ name: "relay", image, imagePullPolicy: "IfNotPresent", command: ["node", "-e", relay],
+      volumeMounts: [{ name: "tls", mountPath: "/tls", readOnly: true }] }],
+    volumes: [{ name: "tls", secret: { secretName: "relay-serving" } }],
+  } });
+  kubectlApply({ apiVersion: "v1", kind: "Service", metadata: { namespace, name: "relay" },
+    spec: { selector: { app: "relay" }, ports: [{ port: 8443, targetPort: 8443 }] } });
+}
+
+const helm = (verb, name, values) => run("helm", ["--kubeconfig", kubeconfig, verb, name, chart, "-n", namespace, "-f", "-"], JSON.stringify(values));
+const initial = {
+  installation: { role: "backend" }, image, namespace: { create: false }, controller: {
+    image: process.env.E2E_WORKSPACE_IMAGE ?? "paseo-e2e-workspace:1",
+    tlsSecretName: "backend-serving", gatewayClientCASecretName: "ca", rollingUpdate: { enabled: true, bootstrap: true },
+    drainGraceMs: 60_000,
+    sessionStorage: { claimName: "sessions", claudeConfigDir: "/home/paseo/.claude", codexConfigDir: "/home/paseo/.codex" },
+    principals: { operator: { gatewayIdentity: identity, profiles: ["standard"] } },
+    sandbox: {
+      mcpRelay: { upstreamURL: `https://relay.${namespace}.svc:8443/mcp/agents`, caSecretName: "ca" },
+      worktree: { claimName: "worktrees", basePath: "/home/paseo/worktrees", pathDepth: 1 },
+      idleMinutes: 0, container: { securityContext: { runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000 } },
+    },
+    profile: { id: "standard", container: { resources: { limits: { memory: "256Mi" } } } },
+  },
+};
+const edge = {
+  installation: { role: "gateway" }, image, namespace: { create: false }, gateway: {
+    tlsSecretName: "gateway-serving", credentialsSecretName: "gateway-client", clientIdentity: identity, stateClaimName: "routes",
+    rollingUpdate: { enabled: true, bootstrap: true }, drainGraceMs: 60_000,
+    backends: { standard: { url: `https://${backend}.${namespace}.svc` } },
+    principals: { operator: { tokenSha256: digest(token), profiles: ["standard"], backendPrincipals: { standard: "operator" } } },
+  },
+};
+
+async function until(description, check) {
+  const deadline = Date.now() + 90_000;
+  let last;
+  while (Date.now() < deadline) {
+    try {
+      const value = await check();
+      if (value) return value;
+    } catch (error) { last = error; }
+    await delay(250);
+  }
+  throw new Error(`Timed out waiting for ${description}.`, { cause: last });
+}
+
+const holder = (name) => get("lease", name).spec.holderIdentity;
+const podsFor = (name) => get("pods", "-l", `app.kubernetes.io/name=${name}`).items;
+const ready = (pod) => !pod.metadata.deletionTimestamp && pod.status?.conditions?.some(({ type, status }) => type === "Ready" && status === "True");
+const active = (name) => podsFor(name).find((pod) => ready(pod) && pod.metadata.uid === holder(name));
+const endpoint = (name, uid) => get("endpointslices", "-l", `kubernetes.io/service-name=${name}`).items
+  .some(({ endpoints }) => endpoints.some(({ targetRef, conditions }) => targetRef?.uid === uid && conditions.ready));
+
+async function forward(pod, port, opts = {}) {
+  const child = spawn("kubectl", ["--kubeconfig", kubeconfig, "-n", namespace, "port-forward", `pod/${pod.metadata.name}`, `${port}:8443`]);
+  children.push(child);
+  await once(child.stdout, "data");
+  return { port, ...opts };
+}
+
+function jsonRequest({ port, ...tls }, method, path, body, hold = false) {
+  let req;
+  const result = new Promise((resolve, reject) => {
+    const data = body && JSON.stringify(body);
+    req = request({ host: "127.0.0.1", port, method, path, agent: false, ...tls, headers: {
+      ...auth, ...(data && { "content-type": "application/json", "content-length": Buffer.byteLength(data) }),
+    } }, async (response) => {
+      try {
+        const chunks = [];
+        for await (const chunk of response) chunks.push(chunk);
+        resolve({ status: response.statusCode, headers: response.headers, body: JSON.parse(Buffer.concat(chunks).toString()) });
+      } catch (error) { reject(error); }
+    });
+    req.on("error", reject);
+    req.setTimeout(60_000, () => req.destroy(new Error("request timed out")));
+    if (hold) req.write(data.slice(0, -1));
+    else req.end(data);
+  });
+  return { result, release: () => req.end("}") };
+}
+const call = (server, method, path, data) => jsonRequest(server, method, path, data).result;
+const path = (workspace) => `/v1/gateway/sandboxes/${workspace}`;
+const settings = { profile: "standard", privileged: false, root, git: { layout: "none" } };
+
+function exec(server, workspace, script, onOutput = () => {}) {
+  const { port, ...tls } = server;
+  const session = connect(`https://127.0.0.1:${port}`, tls);
+  sessions.push(session);
+  const stream = session.request({ ":method": "POST", ":path": path(workspace) + "/exec", ...auth, "x-paseo-sandbox-api": "2" });
+  const frame = (type, payload = Buffer.alloc(0)) => {
+    const header = Buffer.alloc(5);
+    header[0] = type;
+    header.writeUInt32BE(payload.length, 1);
+    return Buffer.concat([header, payload]);
+  };
+  const result = (async () => {
+    const [headers] = await once(stream, "response");
+    assert.equal(headers[":status"], 200);
+    let buffer = Buffer.alloc(0);
+    let stdout = "";
+    for await (const chunk of stream) {
+      buffer = Buffer.concat([buffer, chunk]);
+      while (buffer.length >= 5) {
+        const length = buffer.readUInt32BE(1);
+        if (buffer.length < 5 + length) break;
+        const type = buffer[0];
+        const payload = buffer.subarray(5, 5 + length);
+        buffer = buffer.subarray(5 + length);
+        if (type === 1) { stdout += payload; onOutput(stdout); }
+        if (type === 3) return { code: payload[0], stdout };
+      }
+    }
+    throw new Error("exec ended without an exit frame");
+  })().finally(() => session.close());
+  result.catch(() => {});
+  stream.end(Buffer.concat([frame(0, Buffer.from(JSON.stringify({ command: ["sh", "-ec", script], cwd: root, tty: false }))), frame(3)]));
+  return result;
+}
+const workspacePod = (workspace) => sandboxName("operator", `gw-${digest(JSON.stringify([digest(JSON.stringify(["operator", workspace])), "standard"]))}`, backend);
+const tls = () => ({ ca: readFileSync(file("ca.crt")), servername: "localhost" });
+
+try {
+  provision();
+  helm("install", "standard", initial);
+  helm("install", "edge", edge);
+  const previousBackend = await until("the bootstrap backend leader", () => active(backend));
+  const previousGateway = await until("the bootstrap Gateway leader", () => active(gateway));
+  initial.controller.rollingUpdate.bootstrap = false;
+  edge.gateway.rollingUpdate.bootstrap = false;
+  helm("upgrade", "standard", initial);
+  // RWO placement becomes part of the Gateway Pod template. Transition it without claiming a stream survived.
+  helm("upgrade", "edge", edge);
+  const oldBackend = await until("the rolling backend leader", () => active(backend));
+  assert.equal(oldBackend.metadata.uid, previousBackend.metadata.uid, "RWX bootstrap changes only the rollout strategy");
+  const oldGateway = await until("the RWO Gateway leader", () => {
+    const pod = active(gateway);
+    return pod && pod.metadata.uid !== previousGateway.metadata.uid && pod;
+  });
+  const oldEdge = await forward(oldGateway, 18641, tls());
+  await until("the initial sandbox", async () => (await call(oldEdge, "PUT", path("long"), settings)).body.sandbox?.ready);
+  const oldWorkspace = get("pod", workspacePod("long"));
+  let started = false;
+  const long = exec(oldEdge, "long", `printf 'started\\n'; echo transcript > "$HOME/.claude/projects/rollout.jsonl"; while [ ! -e /tmp/rollout-release ]; do sleep 0.1; done; printf 'finished\\n'`,
+    (output) => { if (output.includes("started")) started = true; });
+  await until("an active exec on the old Gateway and backend", () => started);
+
+  initial.controller.profile.container.resources.limits.memory = "320Mi";
+  helm("upgrade", "standard", initial);
+  const newBackend = await until("the successor backend endpoint", () => {
+    const pod = active(backend);
+    return pod && pod.metadata.uid !== oldBackend.metadata.uid && endpoint(backend, pod.metadata.uid) && pod;
+  });
+  const protection = get("lease", `paseo-drain-${oldBackend.metadata.uid}`);
+  assert.ok(JSON.parse(protection.metadata.annotations["paseo.dev/active-workspaces"]).includes(oldWorkspace.metadata.name));
+  await until("the successor protecting the previous controller's active workspace", async () => {
+    const response = await call(oldEdge, "PUT", path("long"), settings);
+    assert.equal(response.status, 503, JSON.stringify(response.body));
+    return response.headers[retryHeader] === "1" && /previous controller/.test(response.body.error);
+  });
+  assert.equal(get("pod", oldWorkspace.metadata.name).metadata.uid, oldWorkspace.metadata.uid);
+  await until("a new sandbox created by the successor backend", async () => (await call(oldEdge, "PUT", path("new"), settings)).body.sandbox?.ready);
+  assert.equal(get("pod", workspacePod("new")).spec.containers.find(({ name }) => name === "main").resources.limits.memory, "320Mi");
+  assert.equal(holder(backend), newBackend.metadata.uid);
+
+  const pending = jsonRequest(oldEdge, "PUT", path("contended"), settings, true);
+  pending.result.catch(() => {});
+  await delay(1_000);
+  k("rollout", "restart", `deployment/${gateway}`);
+  await until("the old Gateway refusing new work", async () => {
+    const response = await call(oldEdge, "GET", "/v1/gateway/profiles");
+    return response.status === 503 && response.headers[retryHeader] === "1";
+  });
+  assert.equal(holder(gateway), oldGateway.metadata.uid, "Gateway cannot hand off while its old request can still mutate the claim");
+  assert.ok(podsFor(gateway).some((pod) => pod.metadata.uid !== oldGateway.metadata.uid && !ready(pod)));
+  pending.release();
+  assert.equal((await pending.result).status, 200);
+  const newGateway = await until("the successor Gateway endpoint", () => {
+    const pod = active(gateway);
+    return pod && pod.metadata.uid !== oldGateway.metadata.uid && endpoint(gateway, pod.metadata.uid) && pod;
+  });
+  assert.equal(newGateway.spec.nodeName, oldGateway.spec.nodeName, "RWO Pods share the claim on the same node");
+  const newEdge = await forward(newGateway, 18642, tls());
+  await until("the successor seeing the held request's route", async () => (await call(newEdge, "GET", path("contended"))).body.sandbox?.ready);
+  const routeFiles = onNode("ls", `/e2e/${namespace}/routes`).trim().split("\n");
+  assert.equal(routeFiles.length, 3);
+  assert.ok(routeFiles.every((name) => /^[0-9a-f]{64}\.json$/.test(name)));
+
+  k("exec", oldWorkspace.metadata.name, "-c", "main", "--", "touch", "/tmp/rollout-release");
+  assert.deepEqual(await long, { code: 0, stdout: "started\nfinished\n" });
+  await until("the drained workspace being replaced", async () => {
+    const response = await call(newEdge, "PUT", path("long"), settings);
+    if (!response.body.sandbox?.ready || response.body.sandbox.deleting) return false;
+    return get("pod", oldWorkspace.metadata.name).metadata.uid !== oldWorkspace.metadata.uid;
+  });
+  assert.deepEqual(await exec(newEdge, "long", 'cat "$HOME/.claude/projects/rollout.jsonl"'), { code: 0, stdout: "transcript\n" });
+  console.log("Kind controller and Gateway rolling handoff preserved HTTP/2 exec and the session transcript.");
+} finally {
+  for (const session of sessions) session.destroy();
+  for (const child of children) child.kill();
+  rmSync(temp, { recursive: true, force: true });
+}

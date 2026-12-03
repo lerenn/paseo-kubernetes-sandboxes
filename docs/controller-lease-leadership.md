@@ -1,49 +1,93 @@
-# Controller Lease leadership: first phase
+# Rolling controller and Gateway upgrades
 
-This change adds optional single-writer leadership to the controller. When
-`controller.leadership.enabled` is true, the process renews a namespaced Lease,
-serves mutations and starts background reconciliation only while it holds that
-Lease, reports leadership on `/readyz`, and releases its Lease after HTTP
-connections drain during SIGTERM. The Helm default remains leadership disabled,
-one replica, and `Recreate`.
+## First upgrade from v0.8.19
 
-The opt-in path now uses `RollingUpdate` with one desired replica, `maxSurge: 1`
-and `maxUnavailable: 0`. The active controller detects a running pod with a new
-Deployment template hash, becomes unready, refuses new mutations, waits for
-in-flight writes, records workspaces with active exec streams in drain Leases,
-and releases leadership. The successor will not take an expired Lease from a
-still-running holder pod. The new leader reads drain Leases and skips idle
-retirement for those workspaces. The old process continues serving its existing
-exec streams until Kubernetes terminates it or the configured grace period ends.
+The first upgrade from v0.8.19 requires a one-time maintenance restart. The
+v0.8.19 binaries do not participate in Lease handoff or retain active streams
+for their successors. Pause launches and drain active commands, preserve the
+session and route claims, and update the controllers and Gateway with
+`rollingUpdate.enabled: true` and `rollingUpdate.bootstrap: true` under each
+component's values. Bootstrap uses `Recreate` while enabling Lease leadership
+in the new processes. Use the same bootstrap values on a fresh install to
+initialize the session claim.
 
-This remains a prototype, not a rollout-ready guarantee. The handoff test models
-the Lease and drain sequence with fakes. A kind upgrade test with a real long exec
-is still required before enabling it in Lab. Lease checks are cooperative rather
-than a Kubernetes API epoch fence, so every path must continue to be audited for
-in-flight writes.
+Preserve the PVC names, existing route mappings, session storage layout and
+GIDs during the bootstrap. Apply the admission policies for both the host and
+guest Pod shapes before updating an admission-protected backend. Upgrade the
+Paseo plugin to pick up the bounded retries for the rollout responses. After
+bootstrap, check that each Deployment has one Ready Pod and that the Lease
+named after the Deployment lists that Pod's UID as `spec.holderIdentity`.
+Clear `rollingUpdate.bootstrap` to enable `RollingUpdate` for later compatible
+upgrades. A move to RWO placement can itself update the Pod template. The
+bootstrap holder already supports handoff at that point.
 
-Before enabling multiple replicas, every controller write path must be
-serialized across leadership loss: sandbox create/claim/delete, warm-pool
-publish/claim and replacement, idle retirement, and any future mutating
-operation. The current request check is cooperative. It cannot revoke an
-already-running asynchronous operation, and Kubernetes Pod API writes do not
-carry a Lease epoch precondition. Strong fencing therefore requires either an
-API design that validates the epoch at the mutation boundary or a handoff that
-proves the old process has stopped writing before the new holder performs writes.
+## Controller and Gateway handoff
 
-Gateway upgrades still interrupt active HTTP/2 streams. Gateway needs its own
-bounded drain before it can use a rolling strategy. Admission and profile
-changes also need compatibility validation because the new controller may
-create pod shapes the current policy rejects.
+Each Deployment has one desired replica with `maxSurge: 1` and
+`maxUnavailable: 0`. Its active Pod renews a namespaced Lease every two seconds
+with a fifteen-second lifetime. A candidate from a newer ReplicaSet of the
+same Deployment requests handoff after initializing. The incumbent confirms
+that the candidate container is running and has the advertised restart count.
+It then marks itself unready, refuses new work, and waits for admitted requests
+and reconciliation to finish before releasing the Lease. The candidate must
+acquire the Lease and load current state before it becomes Ready. An expired
+Lease remains held while the original Pod is still present and potentially
+running.
 
-## Required follow-up before activation
+The controller publishes a drain Lease before relinquishing leadership when
+it has active execs. It keeps those HTTP/2 streams attached to the old Pod.
+The successor reads the records before it serves traffic and protects the
+recorded workspaces from changes and session retirement until their streams
+close. A drain record stays active while the old Pod can still be serving its
+streams, even if API connectivity temporarily prevents record updates. For a
+stale sandbox Pod, the session finalizer still requires the kubelet's writer
+termination evidence before the controller moves session data. A successful
+DELETE request only starts termination.
 
-- Run a kind e2e rollout with a long exec, a new launch during handoff, the old
-  stream finishing, and exactly one retirement after the drain Lease clears.
-- Test Lease API loss, a paused process, stale holders, and every mutation and
-  reconciliation path under leadership changes.
-- Implement and test Gateway stream draining before allowing Gateway rollouts.
-- Validate old and new sandbox pod forms against overlapping admission policies
-  before changing controller or profile settings in Lab.
-- Keep leadership disabled in Lab until controller, Gateway, and admission
-  rollout tests pass.
+The Gateway uses its own Lease. The incumbent waits for admitted route
+operations to finish before releasing it. Each route is published with a
+unique temporary file and atomic rename, and the successor reads and validates
+the route state before it serves traffic. Established HTTP/2 streams stay on
+the old Gateway through SIGTERM. The old controller and Gateway close their
+listeners on SIGTERM and drain existing connections for up to 59 minutes by
+default, within the one-hour Pod termination grace period. Set `drainGraceMs`
+under each component to tune that deadline.
+
+Traffic arriving before the new Service endpoint propagates can receive a 503
+marked `x-paseo-rollout-retry: 1` before the sandbox operation is dispatched.
+The plugin reconnects and retries those responses within its existing launch
+deadline. The exec launcher retries those marked refusals on fresh, verified
+TLS connections for up to 30 seconds. A connection reset after exec dispatch
+can have an unknown outcome and the launcher surfaces the connection failure.
+
+## Storage and admission requirements
+
+Rolling is disabled by default. Use `controller.sessionStorage.accessMode` and
+`gateway.stateAccessMode` to declare existing claims for offline rendering, or
+set the access mode in `persistentVolumeClaims`. A live Helm install also
+checks the actual claim. The Deployment supports RWX overlap and RWO overlap
+with required same-node Pod affinity. RWOP needs `Recreate` and can use
+`rollingUpdate.bootstrap: true` to run a Lease-capable image without overlapping
+Pods. Rolling upgrades skip the pre-upgrade session bootstrap Job, so run
+storage initialization and data layout migrations during maintenance.
+
+Force deletion requires verified process termination or infrastructure fencing
+before Kubernetes removes the holder Pod object. Keep the election Lease
+while the workload is live. [Controller and Gateway force-delete fencing](https://github.com/lerenn/paseo-kubernetes-sandboxes/issues/76)
+
+The kind test uses real Kubernetes Deployments, Services, Leases, admission and
+hostPath-backed claims. It exercises an RWX controller and a colocated RWO
+Gateway, a held route mutation across Gateway handoff, a new workspace on the
+successor controller, a long exec through both old Pods, and the session
+transcript after sandbox replacement. RWOP stream preservation and multi-node
+CSI scheduling and mounts have separate coverage requirements.
+[RWOP rollout](https://github.com/lerenn/paseo-kubernetes-sandboxes/issues/77), [Multi-node CSI rollout](https://github.com/lerenn/paseo-kubernetes-sandboxes/issues/78)
+
+Lab requires verifying the paired host and guest Deny policies with the exact
+old and new controller Pod templates and images. Confirm admission of the new
+Pod, continued operation of the already-admitted draining Pod and denial of
+unauthorized Pod shapes. The guest Pod needs the rollout environment variables
+and projected service account credentials. The translated Pod must retain
+its policy-approved identity, credentials and mounts. Check the Leases and
+Service endpoints on the cluster where each Deployment runs before resuming
+launches. [Lab vCluster admission gate](https://github.com/lerenn/paseo-kubernetes-sandboxes/issues/79)

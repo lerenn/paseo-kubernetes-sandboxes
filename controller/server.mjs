@@ -323,16 +323,21 @@ function alertStuck(pod) {
 }
 
 async function readBody(request) {
-  const chunks = [];
-  let size = 0;
-  for await (const chunk of request) {
-    size += chunk.length;
-    if (size > 32_768) throw new Error("Request body is too large.");
-    chunks.push(chunk);
+  const deadline = setTimeout(() => request.destroy(), 30_000).unref();
+  try {
+    const chunks = [];
+    let size = 0;
+    for await (const chunk of request) {
+      size += chunk.length;
+      if (size > 32_768) throw new Error("Request body is too large.");
+      chunks.push(chunk);
+    }
+    const body = JSON.parse(Buffer.concat(chunks).toString());
+    if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("Expected a JSON object.");
+    return body;
+  } finally {
+    clearTimeout(deadline);
   }
-  const body = JSON.parse(Buffer.concat(chunks).toString());
-  if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("Expected a JSON object.");
-  return body;
 }
 
 function send(response, status, body) {
