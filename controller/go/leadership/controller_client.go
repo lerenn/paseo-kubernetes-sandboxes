@@ -40,27 +40,38 @@ type SandboxPod struct {
 		Finalizers []string          `json:"finalizers"`
 	} `json:"metadata"`
 	Spec struct {
-		NodeName string `json:"nodeName"`
+		NodeName   string `json:"nodeName"`
+		Containers []struct {
+			Name      string `json:"name"`
+			Resources struct {
+				Limits map[string]string `json:"limits"`
+			} `json:"resources"`
+		} `json:"containers"`
 	} `json:"spec"`
 	Status struct {
 		Phase      string `json:"phase"`
 		Reason     string `json:"reason"`
+		Message    string `json:"message"`
 		Conditions []struct {
 			Type   string `json:"type"`
 			Status string `json:"status"`
 		} `json:"conditions"`
-		ContainerStatuses []struct {
-			Name        string `json:"name"`
-			ContainerID string `json:"containerID"`
-			State       struct {
-				Terminated *struct {
-					ExitCode    int    `json:"exitCode"`
-					Reason      string `json:"reason"`
-					ContainerID string `json:"containerID"`
-				} `json:"terminated"`
-			} `json:"state"`
-		} `json:"containerStatuses"`
+		ContainerStatuses     []ContainerStatus `json:"containerStatuses"`
+		InitContainerStatuses []ContainerStatus `json:"initContainerStatuses"`
 	} `json:"status"`
+}
+
+type ContainerStatus struct {
+	Name        string `json:"name"`
+	ContainerID string `json:"containerID"`
+	State       struct {
+		Terminated *struct {
+			ExitCode    int    `json:"exitCode"`
+			Reason      string `json:"reason"`
+			ContainerID string `json:"containerID"`
+			FinishedAt  string `json:"finishedAt"`
+		} `json:"terminated"`
+	} `json:"state"`
 }
 
 // SessionWriterStopped requires kubelet termination evidence once a Pod was assigned to a node.
