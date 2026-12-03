@@ -155,3 +155,43 @@ func TestUnsafeProfileMountsCannotBuild(t *testing.T) {
 		}
 	}
 }
+
+func TestRequiredMountsMatchLegacyBuilder(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("legacy parity comparison requires the Node development tool")
+	}
+	const script = `
+import { readFileSync } from 'node:fs';
+import { requiredProfileMounts } from './pod.mjs';
+console.log(JSON.stringify(requiredProfileMounts(JSON.parse(readFileSync(0,'utf8')))));
+`
+	docker := strings.TrimSuffix(strings.TrimSpace(fixtureProfile), "}") + `,"docker":{"enabled":true,"image":"docker:dind"}}`
+	for _, tc := range []struct{ id, profile string }{{"standard", fixtureProfile}, {"docker", docker}} {
+		t.Run(tc.id, func(t *testing.T) {
+			p, err := DecodeProfile(tc.id, json.RawMessage(tc.profile))
+			if err != nil {
+				t.Fatal(err)
+			}
+			rows, err := p.RequiredMounts()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command(node, "--input-type=module", "-e", script)
+			cmd.Dir, cmd.Stdin = "../..", strings.NewReader(tc.profile)
+			legacyRows, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("legacy inventory: %v\n%s", err, legacyRows)
+			}
+			var expected []Object
+			if err := json.Unmarshal(legacyRows, &expected); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(expected, rows) {
+				a, _ := json.MarshalIndent(expected, "", " ")
+				b, _ := json.MarshalIndent(rows, "", " ")
+				t.Fatalf("different inventory\nlegacy:\n%s\nGo:\n%s", a, b)
+			}
+		})
+	}
+}

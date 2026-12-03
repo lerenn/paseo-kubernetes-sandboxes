@@ -2,6 +2,7 @@ package podspec
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"io"
@@ -16,6 +17,19 @@ type jsonField struct {
 }
 
 type orderedJSON []jsonField
+
+// MountSelectionKey and Mount.Revision preserve existing ConfigMap selections
+// across a controller upgrade. Enabled states refer to this exact mount.
+func MountSelectionKey(principal, profile string) string {
+	return hashString("[" + jsString(principal) + "," + jsString(profile) + "]")
+}
+
+func (m Mount) Revision(id string) string {
+	return hashString(orderedJSON{
+		{"id", jsString(id)}, {"claimName", jsString(m.ClaimName)}, {"subPath", jsString(m.SubPath)},
+		{"mountPath", jsString(m.MountPath)}, {"access", jsString(access(m.Access))},
+	}.render())
+}
 
 // Node's revisions hash JSON.stringify output. Preserve normal object-key
 // order from the configuration while spelling JSON scalars the same way.
@@ -121,7 +135,7 @@ func (j orderedJSON) render() string {
 		right, bNumeric := index(b.key)
 		switch {
 		case aNumeric && bNumeric:
-			return int(left) - int(right)
+			return cmp.Compare(left, right)
 		case aNumeric:
 			return -1
 		case bNumeric:

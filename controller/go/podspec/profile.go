@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"net/url"
 	"path"
 	"regexp"
@@ -371,12 +372,24 @@ func DecodeProfile(id string, input json.RawMessage) (Profile, error) {
 		if err := json.Unmarshal(fields["optionalMounts"], &options); err != nil {
 			return p, err
 		}
-		for _, option := range options {
+		for name, option := range options {
 			if bytes.Equal(option, []byte("null")) {
 				return p, errors.New("optional mount cannot be null")
 			}
 			if err := strict(option, &Mount{}); err != nil {
 				return p, err
+			}
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(option, &fields); err != nil {
+				return p, err
+			}
+			if _, set := fields["access"]; set {
+				if mode := p.OptionalMounts[name].Access; mode != "ro" && mode != "rw" {
+					return p, errors.New("optional mount access must be ro or rw")
+				}
+			}
+			if sensitive, set := fields["allowSensitive"]; set && string(sensitive) != "true" && string(sensitive) != "false" {
+				return p, errors.New("optional mount allowSensitive must be a boolean")
 			}
 		}
 		if err := p.validateOptionalMounts(); err != nil {
@@ -595,7 +608,10 @@ func (p Profile) sandboxID(key string) int {
 		value = object(p.PodSpec["securityContext"])[key]
 	}
 	number, _ := value.(json.Number)
-	n, _ := number.Int64()
+	n, err := number.Float64()
+	if err != nil || n < 0 || n > 1<<53-1 || math.Trunc(n) != n {
+		return 0
+	}
 	return int(n)
 }
 
