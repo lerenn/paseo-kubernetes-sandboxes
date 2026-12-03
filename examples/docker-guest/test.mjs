@@ -745,11 +745,13 @@ if (generated) {
   const stamped = structuredClone(rolling);
   stamped.spec.containers[0].env.push({ name: "PASEO_SANDBOX_POD_REVISION", value: "a".repeat(64) });
   dryRun(stamped, { user: replicasetController });
+  // Both active policies independently deny these Pod shapes. Kubernetes can report either one first.
+  const overlappingDenial = /The Docker guest admits only|Only Paseo sandbox pods, the Paseo controller/;
   const wrongRevision = structuredClone(stamped);
   wrongRevision.spec.containers[0].env.at(-1).value = "not-a-chart-revision";
-  dryRun(wrongRevision, { user: replicasetController, denied: policyDenial });
+  dryRun(wrongRevision, { user: replicasetController, denied: overlappingDenial });
   const wrongIdentity = structuredClone(rolling);
   wrongIdentity.spec.containers[0].env.at(-1).valueFrom.fieldRef.fieldPath = "metadata.namespace";
-  dryRun(wrongIdentity, { user: replicasetController, denied: policyDenial });
+  dryRun(wrongIdentity, { user: replicasetController, denied: overlappingDenial });
 }
 console.log("Docker guest allowed and denied admission cases passed with server-side dry-run.");
