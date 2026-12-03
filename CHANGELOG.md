@@ -1,0 +1,10 @@
+# Changelog
+
+## v0.9.0
+
+- The Kubernetes runtime ships Go binaries for the Gateway, controller, MCP relay, session bootstrap, and fenced-writer recovery. The Paseo plugin still uses the daemon’s Node.js runtime.
+- The runtime uses Sandbox API level 2 and the existing Gateway route and workspace session storage layouts. Keep Service identities and sandbox UID and GID stable. Retain the session claims and move Gateway state only through the documented storage migration.
+- The Helm chart invokes the Go binaries directly. Review any externally managed admission policy for the new image digest, container commands, probes, and projected credentials. In particular, stage the target session-claim policy and binding before a Helm pre-upgrade hook that runs `/paseo-session-bootstrap`. Validate both the host and guest policies for vCluster deployments.
+- Upgrading from a Lease-unaware release such as v0.8.19 requires a one-time maintenance bootstrap. Retire the old writers before starting the new runtime or moving Gateway state from a `ReadWriteOncePod` claim to a shared claim. Preserve the old claim for reversal. Verify the new Lease holders before clearing the bootstrap flag and testing rolling handoff.
+
+[Setup](docs/setup.md) · [Bootstrap and rollback](docs/controller-lease-leadership.md) · [Go compatibility checks](docs/go-port.md)
