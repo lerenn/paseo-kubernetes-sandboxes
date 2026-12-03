@@ -13,7 +13,10 @@ const renderOnly = kubeconfig === "--render-only";
 const generated = renderOnly || mode === "--chart";
 if (!kubeconfig) throw new Error("Pass the kubeconfig for a disposable Kubernetes cluster.");
 
-const guest = generated ? "paseo-chart-guest" : "paseo-docker-guest";
+const fixturePrefix = process.env.E2E_FIXTURE_PREFIX ?? "";
+assert.match(fixturePrefix, /^(?:[a-z][a-z0-9-]{0,18}[a-z0-9]|[a-z])?$/);
+const baseGuest = generated ? "paseo-chart-guest" : "paseo-docker-guest";
+const guest = fixturePrefix ? `${fixturePrefix}-${baseGuest}` : baseGuest;
 const standard = guest + "-standard";
 const release = generated ? "guest-fixture" : "paseo-docker";
 const controller = release + "-sandbox-controller";
@@ -299,7 +302,7 @@ const bootstrapJob = (() => {
   return JSON.parse(spawnSync("yq", ["-o=json", "."], { input: rendered.stdout, encoding: "utf8" }).stdout);
 })();
 assert.equal(bootstrapJob.metadata.name, controller + "-session-bootstrap");
-const staticGuard = (text) => text;
+const staticGuard = (text) => text.replaceAll("paseo-docker-guest", guest);
 assert.deepEqual(bootstrapJob.spec.template.spec.containers[0].command, ["/paseo-session-bootstrap", "1000"]);
 const bootstrapPod = () => ({
   apiVersion: "v1", kind: "Pod",
