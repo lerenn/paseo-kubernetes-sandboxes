@@ -254,7 +254,7 @@ function exec(port, workspace, cwd, script, env = {}, { onStdout } = {}) {
     stream.write(frame(0, Buffer.from(JSON.stringify({
       command: ["sh", "-c", script], cwd, env: { HOME: home, ...env }, tty: false,
     }))));
-    stream.write(frame(3));
+    stream.end(frame(3));
     let buffer = Buffer.alloc(0);
     let status = 0;
     const output = { stdout: "", stderr: "" };
