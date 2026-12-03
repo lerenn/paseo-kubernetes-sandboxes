@@ -459,14 +459,15 @@ async function verifyManagedGatewayState() {
 async function verifyMaintenanceRollback(routeFiles, currentEdge) {
   const claims = () => (forwardFromLegacy ? ["sessions", "legacy-routes", "routes"] : ["sessions", "routes"]).map(claimIdentity);
   const existingClaims = claims();
-  if (forwardFromLegacy) for (const workspace of ["long", "new", "contended"]) await stopWorkspace(currentEdge, workspace);
+  for (const workspace of ["long", "new", "contended"]) await stopWorkspace(currentEdge, workspace);
   // Stop accepting launches, then wait for all current and draining Pods before starting any
   // Lease-unaware binaries on the same claims. This is native kind, with no translated vCluster Pods.
   await fenceDeployments();
   if (forwardFromLegacy) copyRouteState("routes", "legacy-routes", { copyBack: true });
   const { backendValues, gatewayValues } = legacyValues();
 
-  if (forwardFromLegacy) await stageSessionGuard(backendValues, rollbackChart);
+  // The target bootstrap is a pre-upgrade hook, so Helm has not updated the guard yet.
+  await stageSessionGuard(backendValues, rollbackChart);
   helm("upgrade", "standard", backendValues, rollbackChart);
   await until("the v0.8.19 controller", () => podsFor(backend).find(ready));
   helm("upgrade", "edge", gatewayValues, rollbackChart);
