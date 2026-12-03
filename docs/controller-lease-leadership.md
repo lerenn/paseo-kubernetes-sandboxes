@@ -93,11 +93,14 @@ write. The v0.8.19 binaries start serving without consulting the Lease.
    guest Deny policies for the exact v0.8.19 controller, bootstrap and sandbox
    forms. Verify already-admitted sandbox Pods can still receive retirement
    metadata updates. Keep the guards enforced throughout the change.
-4. Install the pinned v0.8.19 chart and images with the existing storage and
-   route settings, starting the backends before the Gateway. Verify the claims,
-   route mappings and session transcripts with a test workspace, then resume
-   launches. Use the maintenance bootstrap procedure again when re-enabling
-   Lease leadership.
+4. Remove the stopped backend and Gateway Deployment objects with foreground
+   deletion. Preserve their Services, claims, credentials and admission guards.
+   Recreating the Deployments from the target chart clears defaulted Pod fields
+   such as the Gateway's Lease-specific service account.
+5. Apply the pinned v0.8.19 chart and images with the existing storage and route
+   settings. Start the backends before the Gateway. Verify the claims, route
+   mappings and session transcripts with a test workspace, then resume launches.
+   Use the maintenance bootstrap procedure again when re-enabling Lease leadership.
 
 ## Storage and admission requirements
 

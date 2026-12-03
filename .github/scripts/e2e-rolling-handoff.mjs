@@ -238,6 +238,7 @@ async function verifyMaintenanceRollback(routeFiles) {
   k("scale", `deployment/${gateway}`, `deployment/${backend}`, "--replicas=0");
   await until("the rolling controller and Gateway processes to finish", () =>
     podsFor(backend).length === 0 && podsFor(gateway).length === 0);
+  k("delete", `deployment/${gateway}`, `deployment/${backend}`, "--cascade=foreground");
 
   const baselineBackend = structuredClone(initial);
   baselineBackend.image = rollbackImage;
@@ -252,6 +253,7 @@ async function verifyMaintenanceRollback(routeFiles) {
   await until("the v0.8.19 controller", () => podsFor(backend).find(ready));
   helm("upgrade", "edge", baselineGateway, rollbackChart);
   const oldVersion = await until("the v0.8.19 Gateway", () => podsFor(gateway).find(ready));
+  assert.equal(oldVersion.spec.serviceAccountName, "default");
   const rolledBack = await forward(oldVersion, tls());
   await until("the workspace to resume after maintenance rollback", async () => {
     const response = await call(rolledBack, "PUT", path("long"), settings);
