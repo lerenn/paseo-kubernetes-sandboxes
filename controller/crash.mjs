@@ -71,9 +71,10 @@ export function createCrashTracker({ windowMs = crashLoopWindowMs, retentionMs =
       });
       return looped ? "looped" : "replace";
     },
-    // A pod replaced for a reason other than a crash (its profile changed): reported like one, never
-    // counted by the crash-loop guard.
+    // A planned replacement is reported like a crash and excluded from the crash-loop guard.
+    // Retrying the finalizer handoff for the same UID must preserve its notification state.
     replacing(workspace, uid, failure) {
+      if (records.get(workspace)?.uid === uid) return;
       records.set(workspace, { uid, failure, at: now(), looped: false, told: false, notCrash: true });
     },
     // The daemon was told about the failure (the launch that found the dead pod said so).

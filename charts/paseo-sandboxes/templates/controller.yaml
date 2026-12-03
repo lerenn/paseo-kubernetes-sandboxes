@@ -198,6 +198,10 @@ spec:
           env:
             - name: CONTROLLER_CONFIG
               value: /config/config.json
+            {{- if $rolling }}
+            - name: PASEO_SANDBOX_POD_REVISION
+              value: {{ include "sandbox.podRevision" . | quote }}
+            {{- end }}
             {{- if $mountSelections }}
             - name: MOUNT_SELECTIONS_CONFIG_MAP
               value: {{ $mountsName | quote }}

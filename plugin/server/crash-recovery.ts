@@ -4,6 +4,7 @@ import type { SandboxFailure } from "./controller.js";
 export function describeFailure(failure: SandboxFailure): string {
   // Not a failure: the operator changed the profile, and the pod was replaced to apply it.
   if (failure.reason === "ProfileChanged") return "profile changed";
+  if (failure.reason === "SandboxUpdated") return "controller release updated";
   const where = failure.container ? ` in ${failure.container}` : "";
   if (failure.likelyOOM) return `Killed${where} (exit code 137, likely out of memory; limit ${failure.limit})`;
   const detail = failure.limit ? ` (limit ${failure.limit})`
@@ -13,6 +14,7 @@ export function describeFailure(failure: SandboxFailure): string {
 
 export const continueMessage = (failure: SandboxFailure) =>
   (failure.reason === "ProfileChanged" ? "The sandbox was restarted because its profile changed."
+    : failure.reason === "SandboxUpdated" ? "The sandbox was restarted after a controller update."
     : `The sandbox pod restarted (${describeFailure(failure)}).`) +
   " Running processes and Docker containers were lost. Continue where you left off.";
 
@@ -96,7 +98,8 @@ export function createCrashRecovery(options: {
     // Recorded first, so a daemon restart or a second failed turn never sends it twice.
     await control.setMetadata({ [continuedKey]: crash });
     log(`Kubernetes Sandbox: the sandbox of workspace ${agent.workspaceId} ` +
-      `${failure.reason === "ProfileChanged" ? "was replaced (profile changed)" : `failed (${describeFailure(failure)})`}; reopening agent ${agent.id}.`);
+      `${failure.reason === "ProfileChanged" ? "was replaced (profile changed)"
+        : failure.reason === "SandboxUpdated" ? "was replaced (controller updated)" : `failed (${describeFailure(failure)})`}; reopening agent ${agent.id}.`);
     let reopened = false;
     for (const delay of reloadDelays) {
       if (delay) await wait(delay);
@@ -157,7 +160,8 @@ export function createCrashRecovery(options: {
           restarts.delete(workspaceId);
           continue;
         }
-        const short = failure.reason === "ProfileChanged" ? "profile changed" : failure.likelyOOM ? "likely OOM" : failure.reason;
+        const short = failure.reason === "ProfileChanged" ? "profile changed"
+          : failure.reason === "SandboxUpdated" ? "controller updated" : failure.likelyOOM ? "likely OOM" : failure.reason;
         result[workspaceId] = { reason: describeFailure(failure), short, at: new Date(at).toISOString(), kept };
       }
       return result;

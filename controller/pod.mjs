@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { mountMappings } from "./profile-mounts.mjs";
 import { relayShape } from "./mcp-relay.mjs";
 import { addSsh, sshMounts } from "./ssh.mjs";
-import { credentialFiles, pathsOverlap, podProfileRevision, podSettingsRevision, sharedHomeVolume, volumeSubPath } from "./policy.mjs";
+import { credentialFiles, pathsOverlap, podProfileRevision, podSettingsRevision, sandboxPodRevision, sharedHomeVolume, volumeSubPath } from "./policy.mjs";
 
 const dockerShape = JSON.parse(readFileSync(new URL(
   "../charts/paseo-sandboxes/files/docker-sidecar.json", import.meta.url), "utf8"));
@@ -201,6 +201,7 @@ export function parseGitLayout(git, gitDir) {
 }
 
 export function buildPod(name, principal, profileName, profile, { root, gitDir, git, ssh }, owner, trustedMounts, optionalMounts = []) {
+  const revision = sandboxPodRevision();
   const volumes = [];
   const volumeMounts = [];
   function mount(name, volume, path) {
@@ -354,6 +355,7 @@ export function buildPod(name, principal, profileName, profile, { root, gitDir, 
         "paseo.dev/profile": profileName,
         "paseo.dev/profile-revision": podProfileRevision(profile),
         "paseo.dev/settings-revision": podSettingsRevision(profile),
+        ...(revision && { "paseo.dev/sandbox-pod-revision": revision }),
         "paseo.dev/worktree": root,
         "paseo.dev/repository": gitDir ?? "",
         "paseo.dev/git-layout": layout?.layout ?? "none",

@@ -6,6 +6,10 @@
 {{- default (printf "%s:v%s" .Values.imageRepository .Chart.AppVersion) .Values.image -}}
 {{- end -}}
 
+{{- define "sandbox.podRevision" -}}
+{{- printf "%s:%s" .Chart.AppVersion (include "sandbox.image" .) | sha256sum -}}
+{{- end -}}
+
 {{- define "sandbox.profileIDPattern" -}}
 ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$
 {{- end -}}
