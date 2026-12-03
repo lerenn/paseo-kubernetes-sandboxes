@@ -196,6 +196,11 @@ jobs:
           kind load docker-image paseo-controller:rollback-v0819 --name e2e
           E2E_ROLLBACK_CHART="$RUNNER_TEMP/rollback-v0819/charts/paseo-sandboxes" E2E_ROLLBACK_IMAGE=paseo-controller:rollback-v0819 \
             node .github/scripts/e2e-rolling-handoff.mjs "$RUNNER_TEMP/e2e.kubeconfig" e2e-control-plane paseo-controller:e2e
+      - name: Forward migration from v0.8.19 with route claim copy and rollback
+        run: |
+          E2E_FORWARD_FROM_LEGACY=1 E2E_NAMESPACE=rolling-forward \
+            E2E_ROLLBACK_CHART="$RUNNER_TEMP/rollback-v0819/charts/paseo-sandboxes" E2E_ROLLBACK_IMAGE=paseo-controller:rollback-v0819 \
+            node .github/scripts/e2e-rolling-handoff.mjs "$RUNNER_TEMP/e2e.kubeconfig" e2e-control-plane paseo-controller:e2e
   version:
     runs-on: ubuntu-latest
     steps:
