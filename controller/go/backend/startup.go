@@ -91,7 +91,7 @@ func runController(ctx context.Context, load profileLoader, logError func(error)
 		mounts:  mountSelections{client: client, name: os.Getenv("MOUNT_SELECTIONS_CONFIG_MAP")},
 	}
 	c.writers = writerManager{serviceName: service, serviceUID: owner.UID, client: client, slots: store, locks: &c.locks}
-	c.warm = &warmPool{controller: c, started: time.Now(), inventory: make(map[string]*warmInventory)}
+	c.warm = &warmPool{client: client, controller: c, started: time.Now(), inventory: make(map[string]*warmInventory)}
 	prepare := func() error {
 		if err := store.Initialize(); err != nil {
 			return err

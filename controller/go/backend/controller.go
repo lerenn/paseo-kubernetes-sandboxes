@@ -662,7 +662,19 @@ func (c *Controller) Exec(w http.ResponseWriter, r *http.Request, call Request, 
 	releaseAdmission()
 	unlock()
 	unlock = func() {}
-	defer func() { c.touch(name, -1); end() }()
+	defer func() {
+		entry := c.touch(name, -1)
+		end()
+		if entry.active == 0 && c.replacements.has(name) {
+			go func() {
+				ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+				defer cancel()
+				if _, err := c.withLeadership(ctx, c.drainReplacements); err != nil {
+					c.logError(fmt.Errorf("sandbox replacement: %w", err))
+				}
+			}()
+		}
+	}()
 	options := execstream.Options{Open: c.opener, Pod: pod.Metadata.Name, Root: pod.Metadata.Annotations[worktreeAnnotation],
 		Workspace: name, Mappings: profile.mappings, KeepEnvironment: keptEnvironment(pod, profile.docker)}
 	err = options.Serve(w, r)
