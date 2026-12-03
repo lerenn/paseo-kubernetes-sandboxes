@@ -200,13 +200,38 @@ async function install(id, port) {
 
 // A port-forward follows one controller pod; start a new one after a controller restart.
 const forwards = new Map();
-async function forward(namespace, port, podName) {
+async function forward(namespace, port, podName, remotePort = podName ? 8443 : 443) {
   forwards.get(port)?.kill();
   const child = spawn("kubectl", ["--kubeconfig", kubeconfig, "-n", namespace, "port-forward",
-    podName ? `pod/${podName}` : `service/${namespace}-sandbox-controller`, `${port}:${podName ? 8443 : 443}`], { stdio: "ignore" });
+    podName ? `pod/${podName}` : `service/${namespace}-sandbox-controller`, `${port}:${remotePort}`], { stdio: "ignore" });
   forwards.set(port, child);
   children.push(child);
   await eventually("the controller port-forward", () => call(port, "GET", "/v1/profiles").then(() => true), 120_000);
+}
+
+// Forward through a fixture Pod that stays alive during the controller rollout. A Kubernetes
+// port-forward attached directly to the terminating controller may disappear before its TCP listener.
+async function forwardDrainingController(pod, port) {
+  const fixture = pods(mcp.namespace, `app=${mcp.service}`).find(ready);
+  assert.ok(fixture && pod.status?.podIP);
+  const proxy = `const net = require("node:net");
+    const server = net.createServer((client) => {
+      const upstream = net.connect(8443, ${JSON.stringify(pod.status.podIP)});
+      upstream.on("error", () => client.destroy());
+      client.on("error", () => upstream.destroy());
+      client.pipe(upstream).pipe(client);
+    });
+    process.stdin.resume();
+    process.stdin.on("end", () => process.exit(0));
+    server.listen(${port}, "127.0.0.1");`;
+  const child = spawn("kubectl", ["--kubeconfig", kubeconfig, "-n", mcp.namespace, "exec", "-i", fixture.metadata.name,
+    "--", "node", "-e", proxy], { stdio: ["pipe", "ignore", "inherit"] });
+  children.push(child);
+  await forward(mcp.namespace, port, fixture.metadata.name, port);
+  return () => {
+    forwards.get(port)?.kill();
+    child.stdin.end();
+  };
 }
 
 function call(port, method, path, body) {
@@ -877,12 +902,14 @@ async function sandboxRevisionRoll(id, port, namespace, launch, starts, root, sa
   const controllers = () => pods(namespace, `app.kubernetes.io/name=${service}`);
   const oldController = controllers().find(ready);
   const marker = `rollout-handoff-${oldController.metadata.uid}`;
+  const activePort = port + 200;
+  const stopActiveForward = await forwardDrainingController(oldController, activePort);
   let markStarted;
   const started = new Promise((resolve) => { markStarted = resolve; });
-  const active = exec(port, "ws", root,
+  const active = exec(activePort, "ws", root,
     `echo old-controller-exec-started; while ! test -f ${marker}; do sleep 0.1; done; rm ${marker}; echo old-controller-exec-finished`, {}, {
       onStdout: (stdout) => { if (stdout.includes("old-controller-exec-started")) markStarted(); },
-    });
+    }).finally(stopActiveForward);
   await Promise.race([started, active.then(() => assert.fail("the old controller exec did not start"))]);
 
   const successorPort = port + 100;
