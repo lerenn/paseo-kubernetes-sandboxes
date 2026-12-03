@@ -44,3 +44,9 @@ active HTTP/2 streaming across both runtime switches, transcript persistence,
 and a separate chart-managed Gateway claim rehearsal. The kind storage fixture
 uses local hostPath and does not verify multi-node CSI behavior or production
 admission.
+
+For cleanup, scale the Gateway and controller Deployments to zero and wait for
+their Pods to stop before uninstalling their Helm releases. The retiring
+processes still need their service-account tokens and Lease RBAC to release
+leadership. Remove only the disposable namespace, its retained claims and
+volumes, and its own admission policy resources after shutdown.
