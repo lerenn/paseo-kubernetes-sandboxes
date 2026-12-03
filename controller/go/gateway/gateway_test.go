@@ -140,7 +140,7 @@ func TestUpstreamKeepsHTTP2DuplexStreamOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	go func() { _, _ = io.WriteString(writer, "first\n") }()
-	resp, err := doUpstream(transport, req)
+	resp, err := doUpstream(transport, req, 30*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -314,5 +314,59 @@ func TestServerKeepsLastTLSRevisionWhenReloadFails(t *testing.T) {
 	}
 	if err := s.reload(); err != nil || string(s.cert.Load().Certificate[0]) != "new" {
 		t.Fatal("valid reload did not replace the serving certificate")
+	}
+}
+
+func TestExecResponseDeadlineStartsBeforeUploadCompletes(t *testing.T) {
+	requestStarted := make(chan struct{})
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		var input [1]byte
+		if _, err := io.ReadFull(r.Body, input[:]); err != nil {
+			return
+		}
+		close(requestStarted)
+		<-r.Context().Done()
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+	transport := newUpstreamTransport(&tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12})
+	input, writeInput := io.Pipe()
+	defer writeInput.Close()
+	req, err := http.NewRequest(http.MethodPost, server.URL, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finished := make(chan error, 1)
+	go func() { _, err := doUpstream(transport, req, 300*time.Millisecond); finished <- err }()
+	go func() { _, _ = io.WriteString(writeInput, "x") }()
+	select {
+	case <-requestStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("local HTTP/2 request never started")
+	}
+	select {
+	case err := <-finished:
+		if err == nil || !strings.Contains(err.Error(), "response timed out") {
+			t.Fatalf("expected header deadline, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("response timeout did not apply while exec stdin remained open")
+	}
+}
+
+func TestOriginRetainsStoredV0820Spelling(t *testing.T) {
+	cases := map[string]string{
+		"https://example.test:0443":        "https://example.test",
+		"https://[0:0:0:0:0:0:0:1]:8443":   "https://[::1]:8443",
+		"https://[::ffff:192.0.2.1]:08443": "https://[::ffff:c000:201]:8443",
+	}
+	for input, expected := range cases {
+		got, err := canonicalHTTPSOrigin(input)
+		if err != nil || got != expected {
+			t.Errorf("%s: got %q, %v; v0.8.20 stored origin %q", input, got, err, expected)
+		}
 	}
 }
