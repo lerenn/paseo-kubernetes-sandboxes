@@ -7,10 +7,12 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"os"
 	"path/filepath"
 	"strings"
@@ -196,6 +198,9 @@ func TestGatewayPreservesWorkspaceRouteAndReleasesPermitAtExecAttach(t *testing.
 	execReader, execWriter := io.Pipe()
 	defer execWriter.Close()
 	calls := make(chan string, 20)
+	pending := make(chan struct{})
+	attach := make(chan struct{})
+	var rejectExec atomic.Bool
 	upstream := backendFunc(func(_ context.Context, route Route, method, path string, input io.Reader, contentType string) (*http.Response, error) {
 		calls <- method + " " + path
 		result := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}}
@@ -217,6 +222,11 @@ func TestGatewayPreservesWorkspaceRouteAndReleasesPermitAtExecAttach(t *testing.
 			if contentType != "application/octet-stream" || route.Principal != "agent" {
 				t.Errorf("unexpected exec route: %+v", route)
 			}
+			if rejectExec.Load() {
+				return nil, fmt.Errorf("test dial failure")
+			}
+			close(pending)
+			<-attach
 			result.Body = execReader
 			result.Header.Set("Content-Type", "application/octet-stream")
 		default:
@@ -251,12 +261,81 @@ func TestGatewayPreservesWorkspaceRouteAndReleasesPermitAtExecAttach(t *testing.
 		t.Fatalf("launch = %d, %s", resp.StatusCode, data)
 	}
 
-	execRequest := makeRequest(http.MethodPost, "/v1/sandboxes/repo%2Ffeature/exec", "")
-	execRequest.Header.Set("X-Paseo-Sandbox-Profile", "standard")
-	resp, err = client.Do(execRequest)
+	checkExecStatus := func(want int, draining bool) {
+		t.Helper()
+		request := makeRequest(http.MethodGet, "/v1/gateway/exec-status", "")
+		var reused atomic.Bool
+		request = request.WithContext(httptrace.WithClientTrace(request.Context(), &httptrace.ClientTrace{
+			GotConn: func(info httptrace.GotConnInfo) { reused.Store(info.Reused) },
+		}))
+		response, err := client.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer response.Body.Close()
+		status := struct {
+			Open     *int `json:"openExecStreams"`
+			Draining bool `json:"draining"`
+		}{}
+		err = json.NewDecoder(response.Body).Decode(&status)
+		if err != nil || response.StatusCode != http.StatusOK || response.ProtoMajor != 2 || !reused.Load() ||
+			status.Open == nil || *status.Open != want || status.Draining != draining {
+			t.Fatalf("exec status = %+v, HTTP %d, reused=%t, err=%v; want count %d draining %t",
+				status, response.StatusCode, reused.Load(), err, want, draining)
+		}
+	}
+	checkExecStatus(0, false)
+	unauthenticated := makeRequest(http.MethodGet, "/v1/exec-status", "")
+	unauthenticated.Header.Del("Authorization")
+	denied, err := client.Do(unauthenticated)
 	if err != nil {
 		t.Fatal(err)
 	}
+	denied.Body.Close()
+	if denied.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated status = %d", denied.StatusCode)
+	}
+	rejectExec.Store(true)
+	failed, err := client.Do(makeRequest(http.MethodPost, "/v1/sandboxes/repo%2Ffeature/exec", ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	failed.Body.Close()
+	if failed.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("failed exec status = %d", failed.StatusCode)
+	}
+	checkExecStatus(0, false)
+	rejectExec.Store(false)
+
+	execRequest := makeRequest(http.MethodPost, "/v1/sandboxes/repo%2Ffeature/exec", "")
+	execRequest.Header.Set("X-Paseo-Sandbox-Profile", "standard")
+	execResult := make(chan struct {
+		response *http.Response
+		err      error
+	}, 1)
+	go func() {
+		response, err := client.Do(execRequest)
+		execResult <- struct {
+			response *http.Response
+			err      error
+		}{response, err}
+	}()
+	select {
+	case <-pending:
+	case <-time.After(client.Timeout):
+		close(attach)
+		t.Fatal("exec did not reach the pending relay")
+	}
+	func() {
+		defer close(attach)
+		checkExecStatus(1, false)
+	}()
+	result := <-execResult
+	resp, err = result.response, result.err
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkExecStatus(1, false)
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("exec attach = %d", resp.StatusCode)
@@ -273,6 +352,7 @@ func TestGatewayPreservesWorkspaceRouteAndReleasesPermitAtExecAttach(t *testing.
 	}
 
 	g.BeginDrain()
+	checkExecStatus(1, true)
 	refused, err := client.Do(makeRequest(http.MethodGet, "/v1/profiles", ""))
 	if err != nil {
 		t.Fatal(err)
@@ -286,6 +366,7 @@ func TestGatewayPreservesWorkspaceRouteAndReleasesPermitAtExecAttach(t *testing.
 	if err != nil || string(data) != "stream survives" {
 		t.Fatalf("exec interrupted by drain: %q, %v", data, err)
 	}
+	checkExecStatus(0, true)
 }
 
 func TestGatewayRejectsIncompatibleVersionBeforeAccess(t *testing.T) {
