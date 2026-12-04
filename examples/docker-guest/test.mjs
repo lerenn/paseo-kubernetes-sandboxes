@@ -80,8 +80,8 @@ if (generated) {
   Object.assign(profile.docker, { socketGroup: 1000, storageDriver: "overlay2", sizeLimit: "5Gi" });
 }
 const gitPath = profile.repository.basePath + "/example/.git";
-const pod = (gitDir, spec = profile, git = gitDir ? { layout: "linked", admin: "example" } : { layout: "none" }) =>
-  buildPod("sbx-" + "0".repeat(32), "testing", profileName, spec,
+const pod = (gitDir, spec = profile, git = gitDir ? { layout: "linked", admin: "example" } : { layout: "none" }, name = profileName) =>
+  buildPod("sbx-" + "0".repeat(32), "testing", name, spec,
   { root: profile.worktree.basePath + "/example", gitDir, git },
   { apiVersion: "v1", kind: "Service", name: controller, uid: "00000000-0000-4000-a000-000000000000" });
 const controllerPod = {
@@ -677,7 +677,7 @@ function checkSessionStorage() {
     JSON.stringify([{ op: "remove", path: "/metadata/finalizers" }])]);
   kubectl(["-n", guest, "delete", "pod", writer.metadata.name, "--ignore-not-found", "--grace-period=0", "--force", "--wait=false"]);
 }
-const standardWithHome = pod(undefined, { ...optedIn, docker: undefined });
+const standardWithHome = pod(undefined, { ...optedIn, docker: undefined }, undefined, "standard");
 dryRun(standardWithHome, { namespace: standard });
 checkSessionStorage();
 if (!generated) {
@@ -699,7 +699,10 @@ if (!generated) {
   const relayed = withHome;
   dryRun(relayed());
   // A sandbox pod without the relay sidecar is denied.
-  dryRun(pod(gitPath, { ...optedIn, mcpRelay: undefined }), { denied: policyDenial });
+  const withoutRelay = relayed();
+  withoutRelay.spec.containers = withoutRelay.spec.containers.filter(({ name }) => name !== "mcp-relay");
+  withoutRelay.spec.volumes = withoutRelay.spec.volumes.filter(({ name }) => name !== "mcp-relay");
+  dryRun(withoutRelay, { denied: policyDenial });
   for (const change of [
     (p) => p.spec.containers[2].image = "registry.example.invalid/relay:latest",
     (p) => p.spec.containers[2].env[0].value = "https://other.internal/mcp/agents",
