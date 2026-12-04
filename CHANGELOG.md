@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.9.1
+
+- Organize the Go controller and Gateway as separate services in one root Go module and remove the retired Node.js controller.
+- Refine the legacy forward-migration rehearsal to wait for backend routing and confirm that migrated Gateway routes converge after handoff.
+
 ## v0.9.0
 
 - The Kubernetes runtime ships Go binaries for the Gateway, controller, MCP relay, session bootstrap, and fenced-writer recovery. The Paseo plugin still uses the daemon’s Node.js runtime.
