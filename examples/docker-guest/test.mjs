@@ -5,8 +5,7 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { buildPod } from "../../controller/pod.mjs";
-import { createPolicy } from "../../controller/policy.mjs";
+import { buildPod } from "../../.github/scripts/sandbox-fixtures.mjs";
 
 const [kubeconfig, mode] = process.argv.slice(2);
 const renderOnly = kubeconfig === "--render-only";
@@ -81,8 +80,8 @@ if (generated) {
   Object.assign(profile.docker, { socketGroup: 1000, storageDriver: "overlay2", sizeLimit: "5Gi" });
 }
 const gitPath = profile.repository.basePath + "/example/.git";
-const pod = (gitDir, spec = profile, git = gitDir ? { layout: "linked", admin: "example" } : { layout: "none" }) =>
-  buildPod("sbx-" + "0".repeat(32), "testing", profileName, spec,
+const pod = (gitDir, spec = profile, git = gitDir ? { layout: "linked", admin: "example" } : { layout: "none" }, name = profileName) =>
+  buildPod("sbx-" + "0".repeat(32), "testing", name, spec,
   { root: profile.worktree.basePath + "/example", gitDir, git },
   { apiVersion: "v1", kind: "Service", name: controller, uid: "00000000-0000-4000-a000-000000000000" });
 const controllerPod = {
@@ -290,7 +289,12 @@ if (generated) {
   }
 
   if (renderOnly) {
-    console.log("Docker guest admission Helm rendering checks passed.");
+    const linked = pod(gitPath);
+    const relay = linked.spec.containers.find((container) => container.name === "mcp-relay");
+    assert.deepEqual(relay.command, ["/paseo-mcp-relay"]);
+    assert.ok(linked.spec.containers[0].volumeMounts.some(
+      (mount) => mount.mountPath === gitPath + "/refs/replace" && mount.readOnly));
+    console.log("Docker guest admission Helm and Go Pod rendering checks passed.");
     process.exit(0);
   }
 }
@@ -542,11 +546,7 @@ for (const mount of sharedHome.mounts) {
   if (providerFiles.includes(mount.subPath)) mount.subPath = ".paseo-sandbox/credentials/" + mount.subPath;
 }
 const optedIn = { ...profile, worktree: { ...profile.worktree, pathDepth: 1 }, sharedHome };
-const policy = createPolicy({
-  profiles: { [profileName]: optedIn },
-  principals: { testing: { gatewayIdentity: "gateway.test", profiles: [profileName] } },
-});
-const withHome = () => pod(gitPath, policy.profileFor("testing", profileName));
+const withHome = () => pod(gitPath, optedIn);
 dryRun(withHome(), { denied: policyDenial });
 const exactMounts = Object.fromEntries(sharedHome.mounts.map(({ mountPath, subPath, access }) => [mountPath, [subPath, access]]));
 const admission = staticGuard(readFileSync(new URL("./admission.yaml", import.meta.url), "utf8"))
@@ -586,7 +586,7 @@ for (const change of [
   dryRun(changed, { denied: policyDenial });
 }
 // SSH keys: read-only shared-home files under ~/.ssh and the generated Git config, in main only.
-const sshSpec = { ...policy.profileFor("testing", profileName), ssh: { path: ".ssh", hosts: ["github.com"], gitConfigMap: `${controller}-sandbox-git` } };
+const sshSpec = { ...optedIn, ssh: { path: ".ssh", hosts: ["github.com"], gitConfigMap: `${controller}-sandbox-git` } };
 const sshFiles = ["config", "id_ed25519", "id_ed25519.pub", "known_hosts"];
 const withSsh = () => buildPod("sbx-" + "0".repeat(32), "testing", profileName, sshSpec,
   { root: profile.worktree.basePath + "/example", gitDir: gitPath, git: { layout: "linked", admin: "example" }, ssh: sshFiles },
@@ -677,7 +677,7 @@ function checkSessionStorage() {
     JSON.stringify([{ op: "remove", path: "/metadata/finalizers" }])]);
   kubectl(["-n", guest, "delete", "pod", writer.metadata.name, "--ignore-not-found", "--grace-period=0", "--force", "--wait=false"]);
 }
-const standardWithHome = pod(undefined, { ...optedIn, docker: undefined });
+const standardWithHome = pod(undefined, { ...optedIn, docker: undefined }, undefined, "standard");
 dryRun(standardWithHome, { namespace: standard });
 checkSessionStorage();
 if (!generated) {
@@ -699,7 +699,10 @@ if (!generated) {
   const relayed = withHome;
   dryRun(relayed());
   // A sandbox pod without the relay sidecar is denied.
-  dryRun(pod(gitPath, { ...policy.profileFor("testing", profileName), mcpRelay: undefined }), { denied: policyDenial });
+  const withoutRelay = relayed();
+  withoutRelay.spec.containers = withoutRelay.spec.containers.filter(({ name }) => name !== "mcp-relay");
+  withoutRelay.spec.volumes = withoutRelay.spec.volumes.filter(({ name }) => name !== "mcp-relay");
+  dryRun(withoutRelay, { denied: policyDenial });
   for (const change of [
     (p) => p.spec.containers[2].image = "registry.example.invalid/relay:latest",
     (p) => p.spec.containers[2].env[0].value = "https://other.internal/mcp/agents",

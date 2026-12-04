@@ -1,8 +1,12 @@
 FROM golang:1.24-bookworm AS build
 WORKDIR /src
-COPY controller/go/ ./
+COPY go.mod go.sum ./
+COPY controller/ ./controller/
+COPY gateway/ ./gateway/
+COPY internal/ ./internal/
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/ \
-  ./cmd/controller ./cmd/gateway ./cmd/mcp-relay ./cmd/session-bootstrap ./cmd/retire-fenced
+  ./controller/cmd/controller ./gateway/cmd/gateway ./controller/cmd/mcp-relay \
+  ./controller/cmd/session-bootstrap ./controller/cmd/retire-fenced
 
 FROM scratch
 COPY --from=build /out/controller /paseo-controller

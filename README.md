@@ -19,6 +19,6 @@ The controller creates a pod on first use. Agents and terminals in the same work
 
 ## Development and releases
 
-Run `make test` from the repository root. CI also compiles the plugin with the Paseo compiler, builds the controller image, and renders and packages the chart.
+Run `make test` from the repository root. CI also compiles the plugin with the Paseo compiler, builds the controller image, and renders and packages the chart. The Go module also supports `go test ./...` from the root. The controller and Gateway entry points are `controller/cmd/controller` and `gateway/cmd/gateway`.
 
 Keep the plugin, controller and chart versions aligned. Merging a version bump to `main` publishes the controller image and OCI Helm chart, then creates the GitHub release. Use the **Release** workflow on `main` to retry interrupted publication. The site is served from `website/` and can be previewed with `python3 -m http.server 8091 --directory website`.

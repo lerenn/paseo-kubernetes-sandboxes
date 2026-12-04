@@ -3,7 +3,7 @@ import { lstat, readdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-// SSH files a sandbox mounts read-only (controller/ssh.mjs), discovered in the daemon's home on the shared
+// SSH files a sandbox mounts read-only (internal/podspec), discovered in the daemon's home on the shared
 // home: private keys named id_* that have a matching .pub, those .pub files, known_hosts and config.
 // Only names and file metadata are read here, never contents: no key material is copied, logged or sent.
 // Agent sockets, authorized_keys and anything else in the directory are never offered.

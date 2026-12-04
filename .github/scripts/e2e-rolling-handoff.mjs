@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
-import { sandboxName } from "../../controller/policy.mjs";
+import { sandboxName } from "./sandbox-fixtures.mjs";
 
 const [kubeconfig, node, image] = process.argv.slice(2);
 assert.ok(kubeconfig && node && image, "Expected the kind kubeconfig, node container, and controller image.");

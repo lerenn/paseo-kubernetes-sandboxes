@@ -281,7 +281,7 @@ whose claim holds the daemon's home; otherwise NOTES and the installation helper
 {{- printf "%s-sandbox-git" (include "sandbox.controllerName" . | trunc 49 | trimSuffix "-") -}}
 {{- end -}}
 
-{{- /* The generated system Git config; controller/ssh.mjs sandboxGitConfig produces the same text. */ -}}
+{{- /* The generated system Git config; Git uses it inside SSH-enabled sandboxes. */ -}}
 {{- define "sandbox.gitConfig" -}}
 {{- range . -}}
 {{- $parts := splitList "/" . -}}
@@ -360,11 +360,11 @@ whose claim holds the daemon's home; otherwise NOTES and the installation helper
     {{- $_ := set $profile.sharedHome "mounts" $mounts -}}
     {{- $_ := unset $profile.sharedHome "providers" -}}
   {{- end -}}
-  {{- /* SSH keys from the shared home (controller/ssh.mjs), on by default. */ -}}
+  {{- /* SSH keys from the shared home (internal/podspec), on by default. */ -}}
   {{- $ssh := include "sandbox.ssh" (dict "values" $profile.ssh "sharedHome" $profile.sharedHome) | fromJson -}}
   {{- $_ := unset $profile "ssh" -}}
   {{- if $ssh.active -}}
-    {{- /* The SSH directory must not be reachable through another shared-home mount (controller/ssh.mjs). */ -}}
+    {{- /* The SSH directory must not be reachable through another shared-home mount (internal/podspec). */ -}}
     {{- $taken := list ".paseo" ".paseo-sandbox" ".claude" ".codex" -}}
     {{- range (default list $profile.sharedHome.mounts) -}}{{- $taken = append $taken .subPath -}}{{- end -}}
     {{- range $taken := $taken -}}

@@ -64,12 +64,12 @@ spec:
     # Every Git mount of main: [volume, mountPath, subPath, ro|rw]. The Git directory is read-only;
     # objects, refs, logs and the workspace's own admin directory are writable; other worktrees' admin
     # directories are hidden behind a pod-local empty directory.
-    # Submodule repositories (controller/pod.mjs parseSubmodules), as module:admin pairs.
+    # Submodule repositories (internal/podspec.ParseGitLayout), as module:admin pairs.
     - name: submodules
       expression: >-
         ('paseo.dev/git-submodules' in object.metadata.annotations) && object.metadata.annotations['paseo.dev/git-submodules'] != '' ?
           object.metadata.annotations['paseo.dev/git-submodules'].split(',') : []
-    # Each submodule mount is the one its own annotation entry names, in the annotation's order (controller/pod.mjs
+    # Each submodule mount is the one its own annotation entry names, in the annotation's order (internal/podspec
     # builds them in that order), compared as lists so the check stays linear.
     - name: subPaths
       expression: >-

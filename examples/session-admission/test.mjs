@@ -6,8 +6,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { buildPod } from "../../controller/pod.mjs";
-import { createPolicy } from "../../controller/policy.mjs";
+import { buildPod } from "../../.github/scripts/sandbox-fixtures.mjs";
 
 const [kubeconfig] = process.argv.slice(2);
 if (!kubeconfig) throw new Error("Pass the kubeconfig for a disposable Kubernetes cluster.");
@@ -42,7 +41,7 @@ const [job] = find("Job");
 const config = JSON.parse(find("ConfigMap").find((map) => map.data?.["config.json"]).data["config.json"]);
 const controller = deployment.metadata.name;
 const [profileName] = Object.keys(config.profiles);
-const profile = createPolicy(config).profileFor(Object.keys(config.principals)[0], profileName);
+const profile = config.profiles[profileName];
 const claim = profile.sessionPersistence.claimName;
 assert.ok(policy && binding && job, "Every backend renders the session-claim policy, binding and bootstrap Job.");
 

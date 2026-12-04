@@ -1,9 +1,12 @@
 **
+!go.mod
+!go.sum
 !controller/
-!controller/Dockerfile
-!controller/package.json
-!controller/package-lock.json
-!controller/*.mjs
+!controller/**
+!gateway/
+!gateway/**
+!internal/
+!internal/**
 !charts/
 !charts/paseo-sandboxes/
 !charts/paseo-sandboxes/files/
