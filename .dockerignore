@@ -1,10 +1,8 @@
 **
 !go.mod
 !go.sum
-!controller/
-!controller/**
-!gateway/
-!gateway/**
+!cmd/
+!cmd/**
 !internal/
 !internal/**
 !charts/

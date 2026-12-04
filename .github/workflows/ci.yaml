@@ -130,7 +130,7 @@ jobs:
                 assert.equal(validateProfile(profile, config.profiles[profile]).sharedHome.mounts[0].access, "ro");
               ' "$profile"
           done
-      - run: docker build -f controller/Dockerfile -t paseo-sandbox-controller:ci .
+      - run: docker build -t paseo-sandbox-controller:ci .
       - name: Verify the production image contains the Go runtime without Node
         run: |
           set -euo pipefail
@@ -180,7 +180,7 @@ jobs:
       - name: Warm claim, session persistence and replenishment on Kubernetes (Standard and Docker)
         run: |
           set -o pipefail
-          docker build -f controller/Dockerfile -t paseo-controller:e2e .
+          docker build -t paseo-controller:e2e .
           kind create cluster --name e2e --image kindest/node:v1.34.0@sha256:7416a61b42b1662ca6ca89f02028ac133a309a2a30ba309614e8ec94d976dc5a \
             --kubeconfig "$RUNNER_TEMP/e2e.kubeconfig" --wait 90s
           kind load docker-image paseo-controller:e2e --name e2e

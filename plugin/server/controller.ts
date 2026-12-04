@@ -128,7 +128,7 @@ function requestGateway<T>(c: Connection, method: string, path: string, body?: u
             return reject(new RolloutRefusal(status, String(parsed?.error ?? "Sandbox leadership is changing.")));
           }
           // A refused request was never acted on, so it is safe to resend at the level the Gateway serves.
-          // The body is the same at every level today; see gateway/internal/gateway/upstream.go before adding a level.
+          // The body is the same at every level today; see internal/gateway/upstream.go before adding a level.
           if (status === 409 && parsed?.sandboxApi && next !== undefined && next !== level && !retried) {
             return void requestGateway<T>(c, method, path, body, timeoutMs, true).then(resolve, reject);
           }
