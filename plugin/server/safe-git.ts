@@ -232,8 +232,7 @@ async function overrides(cwd: string, location: string[], allowProtocols: readon
       const name = key.slice(0, key.lastIndexOf("."));
       out.push("-c", `${name}.command=`, "-c", `${name}.event=`, "-c", `${name}.enabled=false`);
     } else if (/^credential\..*helper$/.test(lower)) {
-      // Reset the list, then put back the daemon's own helpers for this key.
-      out.push("-c", `${key}=`, ...trusted.filter((entry) => entry.lower === lower).flatMap((entry) => ["-c", `${key}=${entry.value}`]));
+      out.push("-c", `${key}=`);
     } else if (/^protocol\..+\.allow$/.test(lower)) {
       const name = lower.slice("protocol.".length, -".allow".length);
       out.push("-c", `${key}=${allowProtocols.includes(name) ? "always" : "never"}`);
@@ -254,9 +253,10 @@ async function overrides(cwd: string, location: string[], allowProtocols: readon
     const own = trusted.filter(({ lower }) => lower === "core.sshcommand").at(-1)?.value;
     out.push("-c", `core.sshCommand=${own ?? "ssh"}`);
   }
-  // Credential helpers: the repository's own list is dropped; the daemon's is kept.
-  out.push("-c", "credential.helper=", ...trusted.filter(({ lower }) => lower === "credential.helper")
-    .flatMap(({ value }) => ["-c", `credential.helper=${value}`]));
+  // The generic reset clears scoped helpers too. Replay trusted entries in Git's original order,
+  // including empty values that reset the helper list for matching URLs.
+  out.push("-c", "credential.helper=", ...trusted.filter(({ lower }) => /^credential\.(?:.+\.)?helper$/.test(lower))
+    .flatMap(({ key, value }) => ["-c", `${key}=${value}`]));
   for (const name of allowProtocols) out.push("-c", `protocol.${name}.allow=always`);
   // TLS trust from the daemon's own configuration, else the system bundle; environment beats any file.
   const caInfo = trusted.filter(({ lower }) => lower === "http.sslcainfo").at(-1)?.value ?? systemBundle;

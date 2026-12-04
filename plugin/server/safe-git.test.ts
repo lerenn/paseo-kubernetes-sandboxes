@@ -115,6 +115,42 @@ test("planted hooks, fsmonitor, credential helpers, SSH commands, filters and up
   }
 });
 
+test("trusted scoped credential helpers keep their order and resets", async () => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), "safe-git-credentials-"));
+  const system = join(root, "system.config");
+  const global = join(root, "global.config");
+  const previous = { GIT_CONFIG_SYSTEM: process.env.GIT_CONFIG_SYSTEM, GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL };
+  try {
+    process.env.GIT_CONFIG_SYSTEM = system;
+    process.env.GIT_CONFIG_GLOBAL = global;
+    await writeFile(system, "");
+    await writeFile(global, "");
+    run(root, "init", "-q");
+    const scoped = "credential.https://github.com.helper";
+    const credentials = (name: string) => `!printf '%s\\n' username=${name} password=test-only`;
+    run(root, "config", "--system", "credential.helper", credentials("system"));
+    run(root, "config", "--global", "--add", scoped, "");
+    run(root, "config", "--global", "--add", scoped, credentials("github"));
+    run(root, "config", "--local", "credential.helper", credentials("local"));
+    run(root, "config", "--local", scoped, credentials("local-scoped"));
+    run(root, "config", "--global", "credential.https://local.invalid.helper", "");
+    run(root, "config", "--local", "credential.https://local.invalid.helper", credentials("local-only"));
+
+    const fill = (host: string) => runSafeGit(root, ["credential", "fill"], {
+      input: `protocol=https\nhost=${host}\n\n`,
+    });
+    assert.match(await fill("github.com"), /^username=github$/m);
+    assert.match(await fill("example.invalid"), /^username=system$/m);
+    await assert.rejects(fill("local.invalid"), /terminal prompts disabled|unable to get password from user/);
+  } finally {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("planted proxy, TLS, transport and LFS settings are overridden", async () => {
   const root = await mkdtemp(join(await realpath(tmpdir()), "safe-git-net-"));
   try {
