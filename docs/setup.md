@@ -27,7 +27,7 @@
 
 ### Install controllers
 
-From the release checkout, install the Gateway first so the issuer exists before the backend requests its certificate. Use the controller key as the backend release name for generated routing.
+From the release checkout, use the [Helm helper](../scripts/helm-installation) to install the Gateway first so the issuer exists before the backend requests its certificate. Use the controller key as the backend release name for generated routing.
 
 ```sh
 chart=https://github.com/lerenn/paseo-kubernetes-sandboxes/releases/download/v0.9.1/paseo-sandbox-controller-0.9.1.tgz
@@ -48,7 +48,7 @@ Components from v0.8.0 to v0.8.2 send no level and are treated as level 2. Contr
 
 If a controller cannot claim a warm pod, for example because the Kubernetes API fails during the claim, it starts a cold pod for the workspace instead.
 
-Run the [launch preflight](#launch-preflight) before enabling workspace launches. For an optional Docker backend, use a dedicated release and namespace for trusted workloads. Verify the Deny binding before relaxing Pod Security, and pass preflight before granting Docker access. [Follow the Docker install order](#optional-docker-profile-for-trusted-workspaces).
+Run the [launch preflight](setup-advanced.md#launch-preflight) before enabling workspace launches. For an optional Docker backend, use a dedicated release and namespace for trusted workloads. Verify the Deny binding before relaxing Pod Security, and pass preflight before granting Docker access. [Follow the Docker install order](setup-advanced.md#optional-docker-profile-for-trusted-workspaces).
 
 ## Paseo user setup
 
