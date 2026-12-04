@@ -175,7 +175,7 @@ export const setProfileMount = defineRpc({
   output: profileMounts,
 });
 
-// The sandbox API levels this plugin speaks to the Gateway, mirrored from gateway/internal/gateway/upstream.go.
+// The sandbox API levels this plugin speaks to the Gateway, mirrored from internal/gateway/upstream.go.
 // Requests name the level they are written in; the Gateway echoes it. A missing header means a
 // Gateway from before v0.8.3, which speaks level 2.
 export const sandboxApiHeader = "x-paseo-sandbox-api";

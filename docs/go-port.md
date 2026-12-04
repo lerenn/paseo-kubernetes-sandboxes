@@ -1,6 +1,6 @@
 # Go port compatibility
 
-The reference is the published v0.8.20 source at `99b142b2b33fa2395c16de7476dbdae7339a6952`. Go entry points live in `controller/cmd` and `gateway/cmd` in one root module. Private service code lives in each service’s `internal` directory, with shared code under the root `internal`. The historical file paths below refer to the v0.8.20 tag. CI builds the pinned v0.8.19 source to exercise the forward migration and rollback against the Go image.
+The reference is the published v0.8.20 source at `99b142b2b33fa2395c16de7476dbdae7339a6952`. The root Go module keeps executable entry points under `cmd/` and private packages under `internal/`, including `internal/controller` and `internal/gateway`. The historical file paths below refer to the v0.8.20 tag. CI builds the pinned v0.8.19 source to exercise the forward migration and rollback against the Go image.
 
 | Contract | Reference | Go implementation |
 |---|---|---|
@@ -33,7 +33,7 @@ rollback Job shape.
 Build the candidate runtime image from the repository root:
 
 ```sh
-docker build -f controller/Dockerfile -t paseo-controller:go .
+docker build -t paseo-controller:go .
 ```
 
 Load the candidate, a v0.8.20 Node reference Gateway image, the workspace image,

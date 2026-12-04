@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { compatibleSandboxApi, initialSandboxApi, levelForPeer, sandboxApi, sandboxApiHeader, supportedSandboxApis } from "../shared/contracts.js";
 
 test("the plugin's sandbox API level mirrors the Gateway's and accepts pre-handshake Gateways", () => {
-  const source = readFileSync(new URL("../../gateway/internal/gateway/upstream.go", import.meta.url), "utf8");
+  const source = readFileSync(new URL("../../internal/gateway/upstream.go", import.meta.url), "utf8");
   assert.equal(/sandboxAPIHeader\s*= "([^"]+)"/.exec(source)?.[1].toLowerCase(), sandboxApiHeader);
   assert.deepEqual(supportedSandboxApis, [Number(/initialSandboxAPI\s*= "(\d+)"/.exec(source)?.[1])]);
   assert.equal(compatibleSandboxApi(undefined), true);
