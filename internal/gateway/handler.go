@@ -41,6 +41,7 @@ type Gateway struct {
 	upstream BackendTransport
 	leader   MutationLeader
 	draining atomic.Bool
+	openExec atomic.Int64
 	locks    map[string]*workspaceLock
 	lockMu   sync.Mutex
 }
@@ -77,6 +78,13 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(path, "/v1/gateway/") {
 		path = "/v1" + strings.TrimPrefix(path, "/v1/gateway")
 	}
+	if r.ProtoMajor == 2 && r.Method == http.MethodPost {
+		if match := sandboxEndpoint.FindStringSubmatch(path); match != nil && match[2] != "" {
+			// Track the ingress request through authorization, route resolution, and relay cleanup.
+			g.openExec.Add(1)
+			defer g.openExec.Add(-1)
+		}
+	}
 	w.Header().Set(sandboxAPISupportedHeader, initialSandboxAPI)
 	if r.Method == http.MethodGet && (path == "/healthz" || path == "/readyz" || r.URL.RequestURI() == "/v1/gateway/healthz") {
 		isReady := g.ready()
@@ -96,6 +104,18 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set(sandboxAPIHeader, initialSandboxAPI)
+	if r.Method == http.MethodGet && path == "/v1/exec-status" {
+		if _, ok := g.policy.Authenticate(r.Header.Get("Authorization")); !ok {
+			sendError(w, http.StatusUnauthorized, "Authentication required.")
+			return
+		}
+		draining := g.draining.Load()
+		sendJSON(w, http.StatusOK, map[string]any{
+			"openExecStreams": g.openExec.Load(),
+			"draining":        draining,
+		})
+		return
+	}
 	if !g.ready() {
 		message := "Gateway is not the active leader."
 		if g.draining.Load() {

@@ -759,6 +759,21 @@ Assigned workspace launches require the saved Gateway and its profile grant. To 
 4. Upgrade the existing plugin installation in place so it can read its existing host settings. Keep the staged direct routes available for rollback during the cutover window. Go to **Gateway → Migrate to Gateway**, enter the verified Gateway URL and token paths, then select **Migrate saved assignments**. The operation keeps every workspace ID and profile alias, and checks each assigned profile's privilege and grant before saving. Pending assignments still need a profile before launch. If the migration fails, fix the Gateway grants or aliases and retry with the settings still intact.
 5. Check **Workspaces** and **Profiles** after saving to verify that the assignments and scopes match the inventory. Once all migrated daemons use the Gateway and any remaining direct streams have drained, remove direct routes and legacy token digests, and turn off `controller.allowDirectMigration`. Verify the Gateway still returns the expected profiles. A rollback to direct connections requires restoring both the previous plugin version and backed-up host settings and infrastructure as a pair.
 
+#### Check open Gateway exec streams
+
+Send an authenticated `GET /v1/gateway/exec-status` to each Gateway Pod using
+an existing Gateway bearer credential and the configured TLS trust. A
+successful response reports `openExecStreams` and `draining` for that process.
+The count covers exec requests while the Gateway resolves their routes, waits
+for the backend, or relays output. An idle HTTP/2 connection contributes zero.
+
+Query Pods individually during a rolling handoff so every process serving or
+draining traffic is covered. Treat a missing endpoint, failed response, or
+missing count as unknown. Fence new exec requests before relying on zero for
+maintenance. The status endpoint accepts requests from a draining Gateway while its
+listener is reachable.
+
+
 For pre-0.5 clone-mode workspaces, preserve pod-local changes and move the checkout to shared storage before enabling launches. Inventory earlier pods, RBAC, SSH Secrets and per-sandbox PVCs before removal.
 
 ## Warm pods and prepared checkouts
