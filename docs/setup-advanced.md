@@ -450,7 +450,7 @@ When the Gateway bootstraps the issuer, it needs access to cert-manager's cluste
 
 The helper passes the selected `namespace.name` to Helm. A matching `-n` or `--namespace` is accepted. A conflicting namespace stops the command. Use the controller key as the Helm release name when relying on the generated Service URL.
 
-The helper derives `gateway.backends` from `controllers`. In a shared controller entry, set `url` if the release name differs from the controller key or the backend uses another HTTPS origin. Set `alias` if the public execution ID differs from the controller key.
+The helper derives `gateway.backends` from `controllers`. In a shared controller entry, set `url` if the release name differs from the controller key or the backend uses another HTTPS origin. Set `alias` if the public execution ID differs from the controller key. The helper uses `profile.id` for the controller grant and derives the route privilege from `profile.docker.enabled`. Helm can render the Gateway before its controllers are running, provided at least one controller is configured.
 
 For a source build, use `charts/paseo-sandboxes` as the chart and set the per-release root `image` to your controller build.
 
