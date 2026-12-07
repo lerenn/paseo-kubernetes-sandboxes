@@ -30,7 +30,7 @@
 From the release checkout, use the [Helm helper](../scripts/helm-installation) to install the Gateway first so the issuer exists before the backend requests its certificate. Use the controller key as the backend release name for generated routing.
 
 ```sh
-chart=https://github.com/lerenn/paseo-kubernetes-sandboxes/releases/download/v0.9.4/paseo-sandbox-controller-0.9.4.tgz
+chart=https://github.com/lerenn/paseo-kubernetes-sandboxes/releases/download/v0.9.5/paseo-sandbox-controller-0.9.5.tgz
 scripts/helm-installation values.yaml gateway upgrade --install gateway "$chart" --wait
 scripts/helm-installation values.yaml standard upgrade --install standard "$chart" --wait
 ```
@@ -52,7 +52,7 @@ Run the [launch preflight](setup-advanced.md#launch-preflight) before enabling w
 
 ## Paseo user setup
 
-1. On the daemon host running Paseo 0.18.0+ and Node.js 22+, run `paseo plugin install git:lerenn/paseo-kubernetes-sandboxes:plugin --ref v0.9.4`.
+1. On the daemon host running Paseo 0.18.0+ and Node.js 22+, run `paseo plugin install git:lerenn/paseo-kubernetes-sandboxes:plugin --ref v0.9.5`.
 2. Open **Kubernetes Sandbox → Gateway → Set up Gateway**. Enter the private HTTPS URL and the absolute token file path on the daemon. If the Gateway uses a private CA, enter its CA file path. Select **Check connection**, then **Save Gateway**.
 3. Create a test workspace and choose **Standard** under **Execution**. Start an agent or terminal, verify the checkout is accessible, and confirm the pod status under **Kubernetes Sandbox → Workspaces**.
 

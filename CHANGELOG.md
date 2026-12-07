@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.9.5
+
+- Warm eligible Git repositories with verified recursive submodule mounts, including freshly initialized modules.
+- Fall back to cold checkout when a module URL, gitlink, or mount plan fails verification.
+
 ## v0.9.4
 
 - Prepare verified submodule checkouts and their mounts before warming Anyshift workspaces.
