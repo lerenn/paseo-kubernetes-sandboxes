@@ -18,6 +18,12 @@ Ephemeral storage covers local pod storage usage such as writable layers, logs a
 
 Treat each profile's storage roots as authorization boundaries. A token holder may request worktrees and repository metadata anywhere below the roots of its permitted profiles. Use separate storage roots for mutually untrusted daemons. Tokens partition pod operations by principal. The shared checkout and common Git directory remain writable from both the daemon and pod. Use dedicated credentials inside sandbox images or administrator-managed mounts where Git or package registries require them. Forwarded command environment values and arguments are present in Kubernetes exec requests and can appear in API audit logs.
 
+### Pod-local application caches
+
+Set `localCache: true` in a backend's `profile` to give the main sandbox container a disk-backed `emptyDir` at `/var/cache/paseo`. The controller sets `XDG_CACHE_HOME` to that directory. Tools that honor XDG use the local cache automatically. The cache is available when the sandbox starts and lasts for the pod's lifetime. Its disk usage counts toward the pod's ephemeral storage.
+
+Keep worktrees and unpushed changes on persistent storage. The cache is disposable when a pod is replaced, and its mount cannot overlap worktree, repository, session, or shared home mounts. Existing profiles keep their current cache layout unless they enable this setting.
+
 ### Git metadata protection
 
 A sandbox's main container runs as the daemon's UID and shares the checkout's Git directory. The daemon, the Paseo plugin, Paseo itself and you later run Git in the same checkouts with the daemon's credentials. Any Git file that names a program would therefore let a sandbox run code as the daemon:

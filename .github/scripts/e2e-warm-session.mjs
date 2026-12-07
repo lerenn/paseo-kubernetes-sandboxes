@@ -188,6 +188,7 @@ async function install(id, port) {
       profile: {
         id,
         description: `E2E ${id} sandbox`,
+        localCache: true,
         // A limit the crash-recovery step can exceed.
         container: { resources: { limits: { memory: "256Mi" } } },
         ...(id === "docker" && {
@@ -520,6 +521,9 @@ async function steps(id, port, stops) {
   assert.deepEqual(warm.spec.containers.filter((c) => c.volumeMounts?.some((m) => m.name === "worktree")).map((c) => c.name),
     privileged ? ["main", "docker"] : ["main"]);
 
+  kubectl("-n", namespace, "exec", warm.metadata.name, "-c", "main", "--", "sh", "-ec",
+    'test "$XDG_CACHE_HOME" = /var/cache/paseo; echo warm > "$XDG_CACHE_HOME/ready-marker"');
+
   // 2. The launch claims the same Ready pod, after the plugin's claim moved its admin directory back.
   unpark(first.id);
   await eventually(`${id} launch ready`, async () => (await launch(first.root)).sandbox?.ready);
@@ -558,6 +562,8 @@ async function steps(id, port, stops) {
   const codexFile = `${home}/.codex/sessions/2026/12/01/rollout-2026-12-01T00-00-00-${codexSession}.jsonl`;
   const write = await exec(port, "ws", first.root, `set -e
     cat README
+    test "$(cat "$XDG_CACHE_HOME/ready-marker")" = warm
+    echo workspace-data > unpushed-cache-storage-test
     mkdir -p "$(dirname ${claudeFile})" "$(dirname ${codexFile})"
     echo '{"sessionId":"${claudeSession}"}' > ${claudeFile}
     echo '{"id":"${codexSession}"}' > ${codexFile}
@@ -671,6 +677,9 @@ async function steps(id, port, stops) {
 
   // 6. The same session IDs resume at the harness paths in the replacement pod.
   const resume = await exec(port, "ws", first.root, `set -e
+    test ! -e "$XDG_CACHE_HOME/ready-marker"
+    test "$(cat unpushed-cache-storage-test)" = workspace-data
+    rm unpushed-cache-storage-test
     ls ${home}/.claude/projects/-e2e
     ls ${home}/.codex/sessions/2026/12/01
     cat ${claudeFile} ${codexFile}`);

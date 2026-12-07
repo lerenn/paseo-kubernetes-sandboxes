@@ -161,6 +161,11 @@ func Build(name, principal, profileName string, profile Profile, request map[str
 		built.mounts = append(built.mounts, treeMount{sessionstorage.Volume, sessionstorage.Mount, slot}.object(false))
 	}
 
+	if profile.LocalCache {
+		built.empty(localCacheVolume)
+		built.mounts = append(built.mounts, Object{"name": localCacheVolume, "mountPath": localCachePath})
+	}
+
 	main := restricted(profile.Container)
 	main["name"], main["image"], main["workingDir"] = "main", profile.Image, root
 	main["command"] = []string{"sh", "-c", "while :; do sleep 3600 & wait $!; done"}
@@ -171,6 +176,9 @@ func Build(name, principal, profileName string, profile Profile, request map[str
 			return pod, err
 		}
 		main["env"] = env
+	}
+	if profile.LocalCache {
+		main["env"] = append(slices.Clone(objects(main["env"])), Object{"name": "XDG_CACHE_HOME", "value": localCachePath})
 	}
 	if len(sshFiles) != 0 {
 		built.ssh(profile.SSH, sshFiles, main)

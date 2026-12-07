@@ -322,8 +322,12 @@ spec:
           variables.gitLayoutValid &&
           size(variables.pod.volumes) == (variables.repositoryPath == '' ? (variables.gitLayout == 'standalone' ? 4 : 3) : 7) +
             (size(variables.sharedHomeMounts) == 0 ? 0 : 1) + 1 + 1 +
-            (variables.pod.volumes.exists(v, v.name == 'sandbox-git') ? 1 : 0) + (size(variables.submodules) > 0 ? 1 : 0) &&
+            (variables.pod.volumes.exists(v, v.name == 'sandbox-git') ? 1 : 0) + (size(variables.submodules) > 0 ? 1 : 0){{ if $profile.localCache }} + 1{{ end }} &&
           variables.pod.volumes.all(v,
+            {{- if $profile.localCache }}
+            (v.name == 'local-cache' && has(v.emptyDir) &&
+              (!has(v.emptyDir.medium) || v.emptyDir.medium == '') && !has(v.emptyDir.sizeLimit)) ||
+            {{- end }}
             (((v.name in ['git-worktrees', 'git-admin-logs'] && variables.gitLayout == 'linked') ||
               (v.name == 'git-submodule-logs' && variables.gitLayout == 'linked' && size(variables.submodules) > 0) ||
               (v.name == 'git-logs' && variables.gitLayout in ['linked', 'standalone'])) && has(v.emptyDir) &&
@@ -398,7 +402,13 @@ spec:
                 (has(variables.pod.securityContext) && has(variables.pod.securityContext.runAsGroup) ? variables.pod.securityContext.runAsGroup : 0)) == {{ int $sessions.gid }} &&
               size(c.volumeMounts) == (variables.repositoryPath == '' ? 2 : 3) + size(variables.sharedHomeMounts) + 1 +
                 c.volumeMounts.filter(m, (m.name == 'shared-home' && variables.sshPath != '' && has(m.subPath) && m.subPath.startsWith(variables.sshPath + '/')) || m.name == 'sandbox-git').size() +
-                size(variables.gitMounts) + 8 * size(variables.submodules) &&
+                size(variables.gitMounts) + 8 * size(variables.submodules){{ if $profile.localCache }} + 1{{ end }} &&
+              {{- if $profile.localCache }}
+              c.volumeMounts.exists(m, m.name == 'local-cache' && m.mountPath == '/var/cache/paseo' &&
+                !has(m.subPath) && (!has(m.readOnly) || !m.readOnly)) &&
+              has(c.env) && c.env.filter(e, e.name == 'XDG_CACHE_HOME').size() == 1 &&
+              c.env.exists(e, e.name == 'XDG_CACHE_HOME' && has(e.value) && e.value == '/var/cache/paseo' && !has(e.valueFrom)) &&
+              {{- end }}
               size(variables.submodules) <= 128 &&
           size(c.volumeMounts.filter(m, m.mountPath.startsWith((string(variables.repositoryPath) + '/modules/')))) == 8 * size(variables.submodules) &&
           variables.subBound &&

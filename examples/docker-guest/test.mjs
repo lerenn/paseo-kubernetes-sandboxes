@@ -75,6 +75,7 @@ const withSessionStorage = (spec) => ({
 const profileName = generated ? "guest" : "docker";
 Object.assign(profile, withSessionStorage(profile));
 if (generated) {
+  profile.localCache = true;
   Object.assign(profile.worktree, { claimName: "fixture-worktree", basePath: "/fixture/trees", subPath: "nested/worktrees" });
   Object.assign(profile.repository, { claimName: "fixture-repository", basePath: "/fixture/repos", subPath: "nested/repos" });
   Object.assign(profile.docker, { socketGroup: 1000, storageDriver: "overlay2", sizeLimit: "5Gi" });
@@ -165,7 +166,7 @@ function helmValues(profile, ...args) {
 // Splits a resolved profile into the shared layout: sandbox-wide settings in controller.sandbox,
 // and only what a profile may set in controller.profile.
 const profileKeys = ["label", "description", "image", "admission", "docker", "appendPrivilegedSuffix", "warmPoolCount",
-  "idleMinutes", "mcpRelayEnabled"];
+  "idleMinutes", "mcpRelayEnabled", "localCache"];
 const podSpecKeys = ["nodeSelector", "tolerations", "affinity", "priorityClassName", "imagePullSecrets"];
 function sharedLayout(spec) {
   const sandbox = { mcpRelay: relaySetting };
@@ -363,6 +364,17 @@ dryRun(pod(), { denied: /violates PodSecurity/ });
 kubectl(["label", "namespace", guest, "pod-security.kubernetes.io/enforce=privileged", "--overwrite"]);
 dryRun(pod());
 dryRun(pod(gitPath));
+if (generated) {
+  const misplaced = pod(gitPath);
+  misplaced.spec.containers[0].volumeMounts.find((mount) => mount.name === "local-cache").mountPath = "/home/paseo/.ssh";
+  dryRun(misplaced, { denied: policyDenial });
+  const persistent = pod(gitPath);
+  const cache = persistent.spec.volumes.find((volume) => volume.name === "local-cache");
+  delete cache.emptyDir;
+  cache.persistentVolumeClaim = { claimName: "unapproved-cache" };
+  dryRun(persistent, { denied: policyDenial });
+}
+
 // The source checkout holding .git is mounted read-only in main, exactly.
 const sourceMount = (p) => p.spec.containers[0].volumeMounts.find((m) => m.name === "repository" && m.readOnly);
 assert.equal(sourceMount(pod(gitPath)).mountPath, gitPath.slice(0, -5));

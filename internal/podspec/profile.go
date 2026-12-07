@@ -106,6 +106,7 @@ type Profile struct {
 	IdleMinutes            *int             `json:"idleMinutes"`
 	WarmPoolCount          int              `json:"warmPoolCount"`
 	WarmPoolSizing         *WarmPoolSizing  `json:"warmPoolSizing"`
+	LocalCache             bool             `json:"localCache"`
 	ProfileChange          string           `json:"profileChange"`
 	Worktree               Volume           `json:"worktree"`
 	Repository             *Volume          `json:"repository"`
@@ -124,6 +125,8 @@ type Profile struct {
 
 const (
 	sharedHomeVolume = "shared-home"
+	localCacheVolume = "local-cache"
+	localCachePath   = "/var/cache/paseo"
 	relayName        = "mcp-relay"
 	home             = "/home/paseo"
 )
@@ -287,7 +290,7 @@ func DecodeProfile(id string, input json.RawMessage) (Profile, error) {
 		return p, err
 	}
 	for _, key := range []string{"label", "description", "idleMinutes", "appendPrivilegedSuffix", "profileChange",
-		"warmPoolCount", "warmPoolSizing", "sharedHome", "ssh", "optionalMounts", "sessionPersistence", "mcpRelay"} {
+		"warmPoolCount", "warmPoolSizing", "localCache", "sharedHome", "ssh", "optionalMounts", "sessionPersistence", "mcpRelay"} {
 		if bytes.Equal(fields[key], []byte("null")) {
 			return p, fmt.Errorf("profile %s cannot be null", key)
 		}
@@ -339,6 +342,9 @@ func DecodeProfile(id string, input json.RawMessage) (Profile, error) {
 		if err := p.Repository.validate(); err != nil {
 			return p, err
 		}
+	}
+	if err := p.validateLocalCache(); err != nil {
+		return p, err
 	}
 	if err := p.validateContainers(); err != nil {
 		return p, err
@@ -432,6 +438,46 @@ func DecodeProfile(id string, input json.RawMessage) (Profile, error) {
 
 func (p Profile) Privileged() bool            { return p.Docker != nil && p.Docker.Enabled }
 func (p Profile) Revisions() (string, string) { return p.profileRevision, p.settingsRevision }
+
+func (p Profile) validateLocalCache() error {
+	if !p.LocalCache {
+		return nil
+	}
+	targets := []string{p.Worktree.BasePath}
+	if p.Repository != nil {
+		targets = append(targets, p.Repository.BasePath)
+	}
+	if p.SharedHome != nil {
+		for _, mount := range p.SharedHome.Mounts {
+			targets = append(targets, mount.MountPath)
+		}
+	}
+	for _, mapping := range p.SessionPersistence.Mappings() {
+		targets = append(targets, mapping.ConfigDir+"/"+mapping.Directory)
+	}
+	for _, volume := range objects(p.PodSpec["volumes"]) {
+		if volume["name"] == localCacheVolume {
+			return errors.New("the local-cache volume is controller-managed")
+		}
+	}
+	for _, container := range containerList(p) {
+		if hasVolume(container, localCacheVolume) {
+			return errors.New("the local-cache mount is controller-managed")
+		}
+	}
+	for _, mount := range objects(p.Container["volumeMounts"]) {
+		targets = append(targets, str(mount["mountPath"]))
+	}
+	if overlapsAny(localCachePath, targets) {
+		return errors.New("localCache must be separate from worktree, repository, home, session and custom mounts")
+	}
+	for _, env := range objects(p.Container["env"]) {
+		if env["name"] == "XDG_CACHE_HOME" {
+			return errors.New("localCache configures XDG_CACHE_HOME")
+		}
+	}
+	return nil
+}
 
 func (p Profile) validateContainers() error {
 	pod := p.PodSpec

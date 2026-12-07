@@ -190,6 +190,8 @@ func (p Profile) inventoryMount(container, mount, volume Object) Object {
 	switch {
 	case isHome:
 		kind, name = "home", p.inventoryFileName(target)
+	case id == localCacheVolume:
+		name = "Pod-local application cache"
 	case id == "docker-state":
 		file := path.Base(target)
 		name = strings.ToUpper(file[:1]) + file[1:] + " data"

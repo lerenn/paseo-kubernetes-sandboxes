@@ -98,7 +98,7 @@ The resolved profile is validated as before and written to the controller config
 {{- end -}}
 {{- define "sandbox.profileKeys" -}}
 {{- dict
-  "profile" (list "label" "description" "image" "admission" "docker" "appendPrivilegedSuffix" "container" "podSpec" "warmPoolCount" "warmPoolSizing" "idleMinutes" "profileChange" "optionalMounts" "sidecars" "mcpRelayEnabled")
+  "profile" (list "label" "description" "image" "admission" "docker" "appendPrivilegedSuffix" "container" "podSpec" "warmPoolCount" "warmPoolSizing" "localCache" "idleMinutes" "profileChange" "optionalMounts" "sidecars" "mcpRelayEnabled")
   "container" (list "resources")
   "podSpec" (list "nodeSelector" "tolerations" "affinity" "topologySpreadConstraints" "priorityClassName" "runtimeClassName" "imagePullSecrets" "securityContext")
   "podSecurityContext" (list "supplementalGroups") | toJson -}}
@@ -156,6 +156,9 @@ The resolved profile is validated as before and written to the controller config
   {{- if not (or (has $key $allowed.profile) (has $key (list "trustedSharedProjects" "sessionPersistence"))) -}}
     {{- fail (printf "Profile %s sets %s, which is sandbox-wide. %s" $id $key $where) -}}
   {{- end -}}
+{{- end -}}
+{{- if and (hasKey $profile "localCache") (not (kindIs "bool" $profile.localCache)) -}}
+  {{- fail (printf "Profile %s localCache must be a boolean." $id) -}}
 {{- end -}}
 {{- range $key := list "container" "podSpec" -}}
   {{- if hasKey $profile $key -}}
