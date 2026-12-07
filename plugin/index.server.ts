@@ -15,6 +15,7 @@ import type { PaseoApi } from "@getpaseo/client";
 import { listPods } from "./server/pods.js";
 import { createWarmPlanner } from "./server/warm-pool.js";
 import { prepareWorkspaceCreation, workspaceCreationExecution } from "./server/workspace-creation.js";
+import { warmSetupKey } from "./server/warm-checkout.js";
 import { createReservationStore } from "./server/prepared-worktree.js";
 import { configureSafeGit, trustFileName } from "./server/safe-git.js";
 import { checkRoutingChange } from "./server/routing.js";
@@ -44,7 +45,18 @@ export default function contribute(server: PluginServerContext) {
   // Programs a repository legitimately configures (git-crypt, LFS…) are trusted as first seen.
   configureSafeGit({ trustFile: trustFileName(paseoHome) });
   const worktreesBase = join(paseoHome, "worktrees");
-  const reservations = createReservationStore(worktreesBase);
+  const reservations = createReservationStore(worktreesBase, {
+    async warmSetup(reservation) {
+      const { repo, pool } = reservation;
+      if (!pool) return;
+      const config = await configuration();
+      const entry = await setupFor(config.worktreeSetup, { sourceCheckout: repo, profile: `${pool.connectionId}/${pool.profile}` });
+      if (!entry) return;
+      const origin = await runSafeGit(repo, ["config", "--get", "remote.origin.url"], { timeoutMs: 10_000 }).catch(() => "");
+      const key = origin && await warmSetupKey(entry, reservation, origin);
+      return key ? { key, entry } : null;
+    },
+  });
   const setupGate = createSetupGate();
   // Once setup succeeded, and before launches proceed: start the workspace's sandbox with the submodules
   // setup created, replacing a pod that doesn't mount them (nothing ran in it yet).
@@ -75,7 +87,7 @@ export default function contribute(server: PluginServerContext) {
     return entry && { worktree: repo.root, sourceCheckout, entry, before };
   }
   const planner = createWarmPlanner({
-    configuration, store: reservations, stateDirectory: join(worktreesBase, ".sandbox-reservations"),
+    configuration, store: reservations, backgroundPreparation: true, stateDirectory: join(worktreesBase, ".sandbox-reservations"),
   });
   void planner.start().catch(() => console.error("Kubernetes Sandbox could not load prepared checkouts."));
   async function gitProject(paseo: PaseoApi, projectId: string | undefined) {
@@ -375,8 +387,8 @@ export default function contribute(server: PluginServerContext) {
       const config = configuration().then((values) => withWorkspaceExecution(values, [workspace]));
       void setupGate.schedule(workspace.id, async () => setupJob(await config, workspace.id, workspace.cwd),
         () => reservations.whenMoved(workspace.cwd), startAfterSetup(paseo, workspace.id, workspace.cwd)).catch(() => undefined);
-      // With setup, the sandbox starts once it finished: a warm pod claimed now would lack its submodules.
-      // Whether setup applies is known only after the move, so don't claim early when it might.
+      // Configured setup can still change the checkout. Claim after it finishes so the controller
+      // can compare the final mounts with the warm pod.
       const route = workspaceRoute(await config, workspace.id);
       const profile = route?.workspace.profile && `${route.workspace.connectionId}/${route.workspace.profile}`;
       if (profile && (await config).worktreeSetup.some(({ profiles }) => !profiles || profiles.includes(profile))) return;

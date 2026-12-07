@@ -8,6 +8,7 @@ import { createBaseFetcher, type BaseFetcher } from "./base-fetch.js";
 import { credentialRevision } from "./provider-files.js";
 import { syncCredentialMirror } from "./credential-mirror.js";
 import { prepareGitProtection } from "./git.js";
+import { checkPreparedSubmodules } from "./warm-checkout.js";
 import { discoverSshFiles, type SshSetting } from "./ssh-files.js";
 import { qualifyBaseRef, type PoolKey, type Reservation, type ReservationStore } from "./prepared-worktree.js";
 
@@ -55,6 +56,7 @@ export function createWarmPlanner(options: {
   credentialRevision?: typeof credentialRevision;
   credentialIntervalMs?: number;
   intervalMs?: number;
+  backgroundPreparation?: boolean;
   // Background fetch of reserved bases; `false` disables it (tests).
   fetcher?: BaseFetcher | false;
   log?: (message: string) => void;
@@ -76,6 +78,8 @@ export function createWarmPlanner(options: {
   const fetcher = options.fetcher === false ? undefined
     : options.fetcher ?? createBaseFetcher({ onMoved: () => schedule(0), urlFile: join(stateDirectory, "fetch-urls.json") });
   let running: Promise<void> = Promise.resolve();
+  let preparing = false;
+  const prepareRetry = new Map<string, number>();
 
   async function loadTargets() {
     try {
@@ -150,12 +154,23 @@ export function createWarmPlanner(options: {
         }
       }
     }
+    for (const [key, until] of prepareRetry) if (until <= Date.now()) prepareRetry.delete(key);
     let prepared = false;
     let synced = false;
     const prepareOnce = async (target: { projectId: string; repo: string; ref: string }, pool: PoolKey | null) => {
-      if (prepared || stopped) return;
+      const key = JSON.stringify([target.repo, target.ref, pool]);
+      if (prepared || stopped || preparing || (prepareRetry.get(key) ?? 0) > Date.now()) return;
       prepared = true;
-      await store.prepare(target.projectId, target.repo, target.ref, pool).catch(() => undefined);
+      preparing = true;
+      const run = store.prepare(target.projectId, target.repo, target.ref, pool).catch(() => undefined)
+        .then((reservation) => {
+          if (reservation) prepareRetry.delete(key);
+          else prepareRetry.set(key, Date.now() + 30_000);
+        }).finally(() => {
+          preparing = false;
+          schedule(0);
+        });
+      if (!options.backgroundPreparation) await run;
     };
 
     for (const { pool, count, connection, ssh } of pools.values()) {
@@ -183,8 +198,11 @@ export function createWarmPlanner(options: {
         if (r.phase === "claimed") { published.push(r); continue; }
         try {
           await (options.protectGit ?? prepareGitProtection)({ root: r.path, commonDir: r.commonDir, layout: "linked", admin: r.id, parked: true });
+          if (r.submodules) await checkPreparedSubmodules(r, r.submodules, false);
           published.push(r);
         } catch (error) {
+          store.setPodReady?.(r.id, false);
+          if (r.submodules) await store.retire(r.id);
           console.error(`Kubernetes Sandbox did not offer a warm pod for ${r.path}: ${error instanceof Error ? error.message : String(error)}`);
         }
       }
@@ -197,7 +215,10 @@ export function createWarmPlanner(options: {
         const response = states.parse(await publish(connection, {
           profile: pool.profile,
           credentialRevision: await (options.credentialRevision ?? credentialRevision)(pool.connectionId, pool.profile),
-          reservations: published.map((r) => ({ id: r.id, root: r.path, gitDir: r.commonDir, claimed: r.phase === "claimed" })),
+          reservations: published.map((r) => ({
+            id: r.id, root: r.path, gitDir: r.commonDir, claimed: r.phase === "claimed",
+            ...(r.submodules?.length && { submodules: r.submodules.map(({ module, admin }) => ({ module, admin })) }),
+          })),
           // The same SSH files a launch would offer, so a warm pod matches it.
           ...(ssh && { ssh: await (options.sshFiles ?? discoverSshFiles)(ssh).catch((error) => {
             console.error(`Kubernetes Sandbox offers warm pods without SSH keys: ${error instanceof Error ? error.message : String(error)}`);
@@ -206,6 +227,8 @@ export function createWarmPlanner(options: {
         }));
         const poolName = JSON.stringify([pool.connectionId, pool.profile]);
         if (publishFailures.delete(poolName)) log(`Kubernetes Sandbox: warm pool for ${pool.profile} (${pool.connectionId}) published again.`);
+        const reported = new Map(response.reservations.map((entry) => [entry.id, entry.state]));
+        for (const { id } of published) store.setPodReady?.(id, reported.get(id) === "ready");
         for (const { id, state, replaced } of response.reservations) {
           if (replaced) {
             const path = published.find((r) => r.id === id)?.path ?? id;
@@ -215,6 +238,7 @@ export function createWarmPlanner(options: {
           if (state === "assigned") await store.retire(id);
         }
       } catch (error) {
+        for (const { id } of published) store.setPodReady?.(id, false);
         // Retry on the next pass; the controller drops reservations it no longer hears about, and
         // retires this profile's warm pods if the inventory was invalid.
         const poolName = JSON.stringify([pool.connectionId, pool.profile]);
@@ -243,7 +267,6 @@ export function createWarmPlanner(options: {
         !store.list().some((r) => sameTarget(r, draft!) && ["ready", "preparing"].includes(r.phase))) {
       await prepareOnce(draft, null);
     }
-    if (prepared) schedule(0);
   }
 
   let due = Infinity;

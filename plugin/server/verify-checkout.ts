@@ -11,7 +11,7 @@ import { runSafeGit } from "./safe-git.js";
 // those verified tree entries. Blobs are never read from the object store at all. Replace refs are
 // ignored by runSafeGit. Submodule checkouts (gitlinks) are other repositories and aren't covered.
 
-export type VerifyResult = { objects: number; files: number; bytes: number; ms: number };
+export type VerifyResult = { objects: number; files: number; bytes: number; ms: number; gitlinks: { path: string; commit: string }[] };
 type Entry = { mode: string; oid: string };
 
 const fullId = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
@@ -211,7 +211,9 @@ export async function verifyCheckout({ worktree, commit, commonDir, timeoutMs = 
   if (differs.length) {
     throw new Error(`The worktree differs from ${commit} (${differs.slice(0, 5).join(", ")}${differs.length > 5 ? ", …" : ""}); setup did not run.`);
   }
-  return { objects, files: seen.size, bytes, ms: Date.now() - started };
+  const gitlinks = [...expected].filter(([, entry]) => entry.mode === "160000")
+    .map(([path, entry]) => ({ path, commit: entry.oid }));
+  return { objects, files: seen.size, bytes, ms: Date.now() - started, gitlinks };
 }
 
 // The worktree's base must be a commit its origin publishes: refs and objects in the shared repository
