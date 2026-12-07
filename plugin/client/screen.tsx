@@ -98,23 +98,25 @@ function DefaultExecutionPicker({ config, rows, theme, disabled, onChange }: {
   const label = selected?.label ?? `${current === "local" ? "Local" : current?.profile} (unavailable)`;
 
   return (
-    <View style={{ gap: 6 }}>
-      <Text style={{ color: theme.colors.foreground, fontWeight: "600" }}>Default for new workspaces</Text>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={`Default for new workspaces, ${label}`}
-        accessibilityState={{ expanded: open, disabled }}
-        disabled={disabled}
-        onPress={() => setOpen(!open)}
-        style={{
-          alignSelf: "flex-start", flexDirection: "row", alignItems: "center", gap: 8,
-          borderWidth: 1, borderColor: theme.colors.border, borderRadius: 8, padding: 8,
-          opacity: disabled ? 0.45 : 1,
-        }}
-      >
-        <Text style={{ color: theme.colors.foreground }}>{label}</Text>
-        <Icon name="ChevronDown" size={16} color={theme.colors.foregroundMuted} />
-      </Pressable>
+    <View style={{ gap: 6, minWidth: 0 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+        <Text style={{ color: theme.colors.foreground, fontWeight: "600" }}>Default for new workspaces</Text>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`Default for new workspaces, ${label}`}
+          accessibilityState={{ expanded: open, disabled }}
+          disabled={disabled}
+          onPress={() => setOpen(!open)}
+          style={{
+            flexShrink: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 8,
+            borderWidth: 1, borderColor: theme.colors.border, borderRadius: 8, padding: 8,
+            opacity: disabled ? 0.45 : 1,
+          }}
+        >
+          <Text style={{ color: theme.colors.foreground, flexShrink: 1 }}>{label}</Text>
+          <Icon name="ChevronDown" size={16} color={theme.colors.foregroundMuted} />
+        </Pressable>
+      </View>
       {open && <View accessibilityRole="radiogroup" accessibilityLabel="Default for new workspaces">
         {choices.map(({ key, label, value }) => (
           <Choice key={key} role="radio" label={label} theme={theme} checked={key === selected?.key}
@@ -294,7 +296,7 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
         </ScrollView>
       </View>
       <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: pad }}>
-        <View style={{ width: "100%", maxWidth: tab === "connection" ? 820 : undefined, marginHorizontal: "auto", gap: 20 }}>
+        <View style={[panelFrame, tab === "connection" && { maxWidth: 820 }]}>
           {(error || settings.saveError) && <Text accessibilityRole="alert" style={{ ...text, color: theme.colors.statusDanger }}>{error ?? settings.saveError}</Text>}
           {tab === "pods" && <PodsPage hostId={host.id} theme={theme} revision={revision}
             configured={config.connections.some(isConfigured)} />}
@@ -371,21 +373,19 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
           </Card>}
 
           {tab === "profiles" && (
-            <View style={{ width: "100%", maxWidth: 1180, alignSelf: "center" }}>
-              <ProfilePage theme={theme} rows={profileRows} config={config} revision={revision}
-                disabled={profileControlsDisabled} defaultPicker={defaultPicker}
-                onRefresh={() => setDiscoveryRun((run) => run + 1)}>
-                {config.connections.length === 0 && <Text style={text}>Set up the Gateway to see available profiles.</Text>}
-                {profileSources.map(({ connection, status }) => status && (
-                  <View key={connection.id} style={[table.divider, { borderColor: theme.colors.border, paddingTop: 12, gap: 4 }]}>
-                    <Text role="heading" style={[text, table.heading, { color: theme.colors.foreground }]}>
-                      {connection.name} <Text style={text}>{connection.id}</Text>
-                    </Text>
-                    <Text style={text}>{status}</Text>
-                  </View>
-                ))}
-              </ProfilePage>
-            </View>
+            <ProfilePage theme={theme} rows={profileRows} config={config} revision={revision}
+              disabled={profileControlsDisabled} defaultPicker={defaultPicker}
+              onRefresh={() => setDiscoveryRun((run) => run + 1)}>
+              {config.connections.length === 0 && <Text style={text}>Set up the Gateway to see available profiles.</Text>}
+              {profileSources.map(({ connection, status }) => status && (
+                <View key={connection.id} style={[table.divider, { borderColor: theme.colors.border, paddingTop: 12, gap: 4 }]}>
+                  <Text role="heading" style={[text, table.heading, { color: theme.colors.foreground }]}>
+                    {connection.name} <Text style={text}>{connection.id}</Text>
+                  </Text>
+                  <Text style={text}>{status}</Text>
+                </View>
+              ))}
+            </ProfilePage>
           )}
 
           {tab === "workspaces" && <Card theme={theme} icon="FolderGit2" title="Workspaces" description="Manage workspaces assigned to a sandbox.">
@@ -414,7 +414,7 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
                   return (
                     <View key={row.id} role="row" style={[table.row, workspaceTable.row, table.divider, { borderColor: theme.colors.border }]}>
                       <Text role="rowheader" style={[text, workspaceTable.title, table.heading, { color: theme.colors.foreground }]}>{title}</Text>
-                      <Text role="cell" style={[text, workspaceTable.path]}>{row.directory}</Text>
+                      <Text role="cell" style={[text, workspaceTable.path]} selectable>{row.directory}</Text>
                       <View role="cell" style={workspaceTable.profile}>
                         {chosen ? <Badge theme={theme} label={chosen.label} tone={chosen.privileged ? "warning" : "muted"} />
                           : <Text style={text}>{row.assignedProfile ?? "Choose a profile"}</Text>}
@@ -512,6 +512,8 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
   );
 }
 
+const panelFrame = { width: "100%", maxWidth: 1180, minWidth: 0, alignSelf: "center", gap: 20 } as const;
+
 const table = StyleSheet.create({
   frame: { borderWidth: 1, borderRadius: 8 },
   divider: { borderTopWidth: 1 },
@@ -520,7 +522,7 @@ const table = StyleSheet.create({
 });
 
 const profileTable = StyleSheet.create({
-  scroll: { flexGrow: 0 },
+  scroll: { flexGrow: 0, minWidth: 0 },
   content: { flexGrow: 1 },
   frame: { flexGrow: 1, minWidth: 1060, overflow: "hidden" },
   row: { alignItems: "flex-start", paddingVertical: 8 },

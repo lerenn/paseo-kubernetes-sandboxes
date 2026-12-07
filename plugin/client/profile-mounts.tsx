@@ -5,13 +5,39 @@ import { Icon, ScrollView, SettingsSelect } from "@getpaseo/plugin/client/ui";
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { readProfileMounts, setProfileMount, type SandboxProfile } from "../shared/contracts.js";
 import type { NamedConnection } from "../shared/settings.js";
-import { Button, type Theme } from "./components.js";
+import { Badge, Button, type Theme } from "./components.js";
 
 // Daemon → sandbox paths, grouped: a group with more than one mount collapses into a summary row.
 type Item = {
   key: string; group: string; name: string; daemon: string; sandbox: string; readOnly: boolean; container: string;
-  requirement: string; locked: boolean; actions: ReactNode;
+  requirement: string; storage: Storage; locked: boolean; actions: ReactNode;
 };
+const storageTone = {
+  "NFS": "accent",
+  "Shared PVC": "accent",
+  "Session PVC": "accent",
+  "Pod-local": "success",
+  "Secret": "warning",
+  "ConfigMap": "muted",
+  "Unknown": "muted",
+} as const;
+type Storage = keyof typeof storageTone;
+
+function requiredStorage(mount: { kind?: string; source: string }): Storage {
+  // The controller formats source from the Kubernetes volume type. PVC rows
+  // do not identify their underlying driver.
+  if (mount.kind === "session" || mount.kind === "slot" || mount.source.startsWith("Session storage:")) return "Session PVC";
+  if (mount.source.startsWith("PVC ")) return "Shared PVC";
+  if (mount.source.startsWith("emptyDir ")) return "Pod-local";
+  if (mount.source.startsWith("secret ")) return "Secret";
+  if (mount.source.startsWith("configMap ")) return "ConfigMap";
+  if (mount.source.startsWith("nfs ")) return "NFS";
+  return "Unknown";
+}
+
+const columnWidths = { group: 110, name: 170, daemon: 180, sandbox: 180, storage: 126, container: 110, requirement: 120, actions: 136 };
+const columnGap = 8;
+const rowPadding = 10;
 const groupOrder = (group: string) => group === "Workspace" ? 0 : group === "Other" ? 2 : group === "Internal" ? 3 : 1;
 export function groupMounts(items: Item[], showInternal: boolean) {
   const groups = new Map<string, Item[]>();
@@ -94,6 +120,7 @@ export function MountDetails({ theme, revision, target, refreshToken }: {
       readOnly: mount.access === "ro",
       container: mount.container,
       requirement: mount.link ? "Required · Linked" : "Required",
+      storage: requiredStorage(mount),
       locked: true,
       actions: (
         <Button theme={theme} label="Locked" icon="Lock" disabled
@@ -109,6 +136,7 @@ export function MountDetails({ theme, revision, target, refreshToken }: {
       readOnly: mount.access === "ro",
       container: "main",
       requirement: mount.enabled ? "Optional · Enabled" : "Optional · Available",
+      storage: "Shared PVC" as const,
       locked: false,
       actions: mounts.editable && (
         <Button theme={theme} label={mount.enabled ? "Remove mount" : "Add mount"}
@@ -122,9 +150,10 @@ export function MountDetails({ theme, revision, target, refreshToken }: {
   const showContainer = groups.some(([, members]) => members.some(({ container }) => container !== "main"));
   // Actions only when some mount can be added or removed; locked mounts show the lock in Requirement.
   const showActions = groups.some(([, members]) => members.some(({ locked, actions }) => !locked && actions));
-  const columns = [["group", "Group"], ["name", "Mount"], ["daemon", "Daemon"], ["sandbox", "Sandbox"],
+  const columns = [["group", "Group"], ["name", "Mount"], ["daemon", "Daemon"], ["sandbox", "Sandbox"], ["storage", "Storage"],
     ...(showContainer ? [["container", "Container"] as const] : []), ["requirement", "Requirement"],
     ...(showActions ? [["actions", "Actions"] as const] : [])] as const;
+  const minWidth = columns.reduce((total, [key]) => total + columnWidths[key], 2 + 2 * rowPadding + columnGap * (columns.length - 1));
   // In a group mixing read-only and writable mounts, writable ones are tagged too.
   const mixed = new Set(groups.filter(([, members]) => members.some(({ readOnly }) => readOnly) &&
     members.some(({ readOnly }) => !readOnly)).map(([group]) => group));
@@ -136,12 +165,17 @@ export function MountDetails({ theme, revision, target, refreshToken }: {
         <Text style={[styles.tag, { color: theme.colors.foregroundMuted, borderColor: theme.colors.border }]}>{readOnly ? "read-only" : "writable"}</Text>}
     </View>
   );
+  const storageCell = (labels: Storage[]) => (
+    <View key="storage" role="cell" style={[styles.storage, styles.storageCell]}>
+      {[...new Set(labels)].map((label) => <Badge key={label} theme={theme} label={label} tone={storageTone[label]} />)}
+    </View>
+  );
   // In a group whose summary already says "Required" (locked), a member repeats only what differs.
   const row = (item: Item, label: string, underLockedGroup = false) => (
     <View key={item.key} role="row" style={[styles.row, styles.divider, border]}>
       {columns.map(([key]) => key === "actions" ? (
         <View key={key} role="cell" style={styles.actions}>{underLockedGroup && item.locked ? null : item.actions}</View>
-      ) : key === "requirement" && underLockedGroup && item.locked ? (
+      ) : key === "storage" ? storageCell([item.storage]) : key === "requirement" && underLockedGroup && item.locked ? (
         <Text key={key} role="cell" style={[text, styles[key]]}>{item.requirement.replace(/^Required( · )?/, "")}</Text>
       ) : key === "requirement" && item.locked ? (
         <View key={key} role="cell" style={[styles.requirement, styles.lock]}>
@@ -168,7 +202,7 @@ export function MountDetails({ theme, revision, target, refreshToken }: {
       {mounts && (
         <>
           <ScrollView horizontal style={styles.scroll} contentContainerStyle={styles.content}>
-            <View role="table" accessibilityLabel="Profile mounts" style={[styles.frame, border]}>
+            <View role="table" accessibilityLabel="Profile mounts" style={[styles.frame, border, { minWidth }]}>
               <View role="row" style={[styles.row, { backgroundColor: theme.colors.surface2 }]}>
                 {columns.map(([key, label]) => (
                   <Text key={key} role="columnheader" style={[text, styles.heading, styles[key]]}>{label}</Text>
@@ -189,7 +223,7 @@ export function MountDetails({ theme, revision, target, refreshToken }: {
                     style={[styles.row, styles.divider, border, { backgroundColor: theme.colors.surface1 }]}>
                     {columns.map(([key]) => key === "actions" ? (
                       <View key={key} role="cell" style={styles.actions} />
-                    ) : key === "requirement" && locked ? (
+                    ) : key === "storage" ? storageCell(members.map(({ storage }) => storage)) : key === "requirement" && locked ? (
                       <View key={key} role="cell" style={[styles.requirement, styles.lock]} accessibilityLabel={`${group} mounts are required and locked`}>
                         <Icon name="Lock" size={13} color={theme.colors.foregroundMuted} />
                         <Text style={text}>Required</Text>
@@ -227,20 +261,22 @@ const styles = StyleSheet.create({
   refresh: { alignSelf: "flex-start" },
   scroll: { flexGrow: 0, minWidth: 0 },
   content: { flexGrow: 1 },
-  frame: { flexGrow: 1, minWidth: 920, borderWidth: 1, borderRadius: 8, overflow: "hidden" },
+  frame: { flexGrow: 1, borderWidth: 1, borderRadius: 8, overflow: "hidden" },
   divider: { borderTopWidth: 1 },
   heading: { fontWeight: "600" },
-  row: { flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 10, paddingVertical: 8 },
-  group: { width: 110 },
-  name: { width: 170 },
-  daemon: { flex: 1.6, minWidth: 180 },
-  sandbox: { flex: 1.6, minWidth: 180 },
+  row: { flexDirection: "row", alignItems: "center", gap: columnGap, paddingHorizontal: rowPadding, paddingVertical: 8 },
+  group: { width: columnWidths.group },
+  name: { width: columnWidths.name },
+  daemon: { flex: 1.6, minWidth: columnWidths.daemon },
+  sandbox: { flex: 1.6, minWidth: columnWidths.sandbox },
   lock: { flexDirection: "row", alignItems: "center", gap: 5 },
   pathCell: { flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 },
   // Paths have no spaces: let them wrap anywhere instead of overflowing the next column.
   path: { flexShrink: 1, minWidth: 0 },
   tag: { fontSize: 11, borderWidth: 1, borderRadius: 4, paddingHorizontal: 4 },
-  container: { width: 110 },
-  requirement: { width: 120 },
-  actions: { width: 136 },
+  container: { width: columnWidths.container },
+  storage: { width: columnWidths.storage },
+  storageCell: { flexDirection: "row", flexWrap: "wrap", alignItems: "flex-start", gap: 4 },
+  requirement: { width: columnWidths.requirement },
+  actions: { width: columnWidths.actions },
 });

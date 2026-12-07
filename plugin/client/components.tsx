@@ -241,7 +241,7 @@ export function Badge({
 }: {
   theme: Theme;
   label: string;
-  tone?: "muted" | "success" | "warning";
+  tone?: "muted" | "success" | "warning" | "accent";
   /** Use "center" when the badge sits in an alignItems:center row. */
   alignSelf?: "flex-start" | "center";
 }) {
@@ -250,7 +250,7 @@ export function Badge({
       ? theme.colors.statusSuccess
       : tone === "warning"
         ? theme.colors.statusWarning
-        : theme.colors.foregroundMuted;
+        : tone === "accent" ? theme.colors.accent : theme.colors.foregroundMuted;
   return (
     <View
       style={{
@@ -273,6 +273,7 @@ export function Card({
   icon,
   description,
   badge,
+  headerControl,
   headerActions,
   grow = false,
   children,
@@ -282,6 +283,7 @@ export function Card({
   icon: string;
   description?: string;
   badge?: ReactNode;
+  headerControl?: ReactNode;
   headerActions?: ReactNode;
   grow?: boolean;
   children: ReactNode;
@@ -302,7 +304,7 @@ export function Card({
     >
       <View style={{ flexDirection: "row", flexWrap: headerActions ? "wrap" : undefined, alignItems: "flex-start", gap: 12 }}>
         <View style={{ flexDirection: "row", flexGrow: 1, flexBasis: headerActions ? "auto" : 0,
-          alignItems: headerActions ? "center" : "flex-start", gap: 12 }}>
+          alignItems: headerActions ? "center" : "flex-start", flexWrap: headerControl ? "wrap" : undefined, minWidth: 0, gap: 12 }}>
           <View
             style={{
               height: 38,
@@ -336,6 +338,7 @@ export function Card({
               {description}
             </Text>}
           </View>
+          {headerControl && <View style={{ minWidth: 0, maxWidth: "100%", flexShrink: 1 }}>{headerControl}</View>}
         </View>
         {badge}
         {headerActions && <View style={{ marginLeft: "auto", maxWidth: "100%", flexShrink: 1 }}>

@@ -9,6 +9,8 @@ const columns = [
   ["Pod", 320], ["Namespace", 220], ["Workspace", 220], ["Assignment", 150], ["Status", 190],
 ] as const;
 
+const tableMinWidth = columns.reduce((total, [, width]) => total + width, 2);
+
 const statusLabels = {
   starting: "Starting",
   ready: "Ready",
@@ -69,8 +71,8 @@ export function PodsPage({ hostId, theme, revision, configured }: {
         </View>
       )}
       {(pods.length > 0 || preparations.length > 0) && (
-        <ScrollView horizontal contentContainerStyle={{ minWidth: "100%" }}>
-          <View role="table" accessibilityLabel="Sandbox pods" style={{ flexGrow: 1, borderWidth: 1, borderColor, borderRadius: 8, overflow: "hidden" }}>
+        <ScrollView horizontal style={{ flexGrow: 0, minWidth: 0 }} contentContainerStyle={{ minWidth: "100%" }}>
+          <View role="table" accessibilityLabel="Sandbox pods" style={{ flexGrow: 1, minWidth: tableMinWidth, borderWidth: 1, borderColor, borderRadius: 8, overflow: "hidden" }}>
             <View role="row" style={{ flexDirection: "row", backgroundColor: theme.colors.surface2 }}>
               {columns.map(([label, width]) => (
                 <Text key={label} role="columnheader" style={[text, { width, flexGrow: 1, padding: 10, fontWeight: "600" }]}>{label}</Text>
@@ -104,10 +106,13 @@ export function PodsPage({ hostId, theme, revision, configured }: {
                     tone={pod.workspace.setup === "done" ? "success" : "warning"} />}
                 </View>
                 <Text role="cell" style={[text, { width: columns[3][1], flexGrow: 1, padding: 10 }]}>{pod.warmPool ? "Standby" : "Assigned"}</Text>
-                <View role="cell" style={{ width: columns[4][1], flexGrow: 1, padding: 10, flexDirection: "row", alignItems: "center", gap: 6 }}>
-                  <Badge theme={theme} label={statusLabels[pod.state]} alignSelf="center"
-                    tone={pod.state === "ready" ? "success" : pod.state === "starting" || pod.state === "terminating" ? "warning" : "muted"} />
-                  <Text style={[text, { flexShrink: 1 }]}>{pod.reason ? `${pod.phase} · ${pod.reason}` : pod.phase}</Text>
+                <View role="cell" style={{ width: columns[4][1], flexGrow: 1, padding: 10, gap: 6 }}>
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+                    <Badge theme={theme} label={statusLabels[pod.state]}
+                      tone={pod.state === "ready" ? "success" : pod.state === "starting" || pod.state === "terminating" ? "warning" : "muted"} />
+                    {pod.phase && <Badge theme={theme} label={pod.phase} tone="muted" />}
+                  </View>
+                  {pod.reason && <Text style={text}>{pod.reason}</Text>}
                 </View>
               </View>
             ))}

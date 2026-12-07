@@ -103,7 +103,7 @@ export function SandboxWorkspaceBadge({ host, workspaceId }: PluginWorkspaceRowB
   const known = label?.key === key ? label : undefined;
   const text = known?.value ?? profileId;
   const privilegedText = (known?.privileged ?? privileged) ? ", privileged" : "";
-  const phaseText = phase ? ` · ${phase}` : "";
+  const phaseText = phase && phase !== "Sandbox ready" ? ` · ${phase}` : "";
   const restarted = restart?.workspaceId === workspaceId ? restart : undefined;
   const state = restarted?.kept ? "crashed" : "restarted";
   const restartText = restarted ? ` · ${state} (${restarted.short})` : "";
