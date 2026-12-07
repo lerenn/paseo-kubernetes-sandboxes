@@ -1,3 +1,4 @@
+import { lifecycle } from "./lifecycle-log.js";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
@@ -28,6 +29,8 @@ export type SetupState = {
   message?: string;
   // A sandbox process has run against the worktree: its content is no longer only committed content.
   touched?: boolean;
+  // The command succeeded (or was unnecessary); only sandbox provisioning remains.
+  provisioning?: boolean;
   // How long terminals, commands and Claude wait for it in the launcher.
   timeoutSeconds?: number;
   // No setup applied after all; recorded only to release a launch that started waiting before that was known.
@@ -91,6 +94,56 @@ export function errorTail(stderr: string, lines = 20) {
 
 const running = new Map<string, Promise<SetupState>>();
 
+async function executeSetup({ file, worktree, sourceCheckout, entry, before, signal }: {
+  file: string;
+  worktree: string;
+  sourceCheckout: string;
+  entry: WorktreeSetupEntry;
+  before?: () => Promise<void>;
+  signal?: AbortSignal;
+}): Promise<SetupState> {
+  const startedAt = new Date().toISOString();
+  const timeoutSeconds = entry.timeoutSeconds;
+  await writeSetupState(file, { state: "pending", startedAt, timeoutSeconds });
+  const refused = before && await before().then(() => undefined, (error: unknown) =>
+    `${error instanceof Error ? error.message : "Workspace setup could not verify the worktree."} Retry from Kubernetes Sandbox → Workspaces.`);
+  return refused !== undefined
+    ? { state: "failed" as const, startedAt, timeoutSeconds, finishedAt: new Date().toISOString(), message: refused }
+    : await new Promise<SetupState>((resolve) => {
+    const [executable, ...args] = entry.command;
+    const child = spawn(executable!, args, {
+      cwd: worktree, detached: true, stdio: ["ignore", "ignore", "pipe"],
+      // Its Git ignores replace refs sandboxes could have written, and never fetches
+      // objects lazily from a promisor remote a repository names.
+      env: { ...process.env, PASEO_SOURCE_CHECKOUT_PATH: sourceCheckout, PASEO_WORKTREE_PATH: worktree,
+        GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1" },
+    });
+    let stderr = "";
+    child.stderr.on("data", (chunk) => { stderr = (stderr + chunk).slice(-64 * 1024); });
+    let timedOut = false;
+    const kill = () => { try { process.kill(-child.pid!, "SIGKILL"); } catch { /* already gone */ } };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      kill();
+    }, entry.timeoutSeconds * 1000);
+    signal?.addEventListener("abort", kill, { once: true });
+    if (signal?.aborted) kill();
+    const finish = (message?: string) => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", kill);
+      resolve({ state: message === undefined ? "done" : "failed", startedAt, timeoutSeconds, finishedAt: new Date().toISOString(),
+        ...(message !== undefined && { message }) });
+    };
+    child.on("error", (error) => finish(`Workspace setup could not start ${executable}: ${error.message}`));
+    child.on("close", (code, signal) => {
+      if (code === 0 && !timedOut) return finish();
+      const tail = errorTail(stderr);
+      finish(`${timedOut ? `Workspace setup timed out after ${entry.timeoutSeconds} s` : `Workspace setup failed (${signal ?? `exit ${code}`})`}` +
+        `${tail ? `:\n${tail}` : "."} Fix it, then retry from Kubernetes Sandbox → Workspaces.`);
+    });
+  });
+}
+
 // Runs the setup once for a workspace, or returns its recorded or in-flight result. A failure stays
 // failed until `retry`; a workspace any sandbox process has touched is never set up automatically.
 export function runWorktreeSetup(
@@ -117,54 +170,32 @@ export function runWorktreeSetup(
       await writeSetupState(file, state);
       return state;
     }
-    const startedAt = new Date().toISOString();
-    const timeoutSeconds = entry.timeoutSeconds;
-    await writeSetupState(file, { state: "pending", startedAt, timeoutSeconds });
-    const refused = before && await before().then(() => undefined, (error: unknown) =>
-      `${error instanceof Error ? error.message : "Workspace setup could not verify the worktree."} Retry from Kubernetes Sandbox → Workspaces.`);
-    const result = refused !== undefined
-      ? { state: "failed" as const, startedAt, timeoutSeconds, finishedAt: new Date().toISOString(), message: refused }
-      : await new Promise<SetupState>((resolve) => {
-      const [executable, ...args] = entry.command;
-      const child = spawn(executable!, args, {
-        cwd: worktree, detached: true, stdio: ["ignore", "ignore", "pipe"],
-        // Its Git ignores replace refs sandboxes could have written, and never fetches
-        // objects lazily from a promisor remote a repository names.
-        env: { ...process.env, PASEO_SOURCE_CHECKOUT_PATH: sourceCheckout, PASEO_WORKTREE_PATH: worktree,
-          GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1" },
-      });
-      let stderr = "";
-      child.stderr.on("data", (chunk) => { stderr = (stderr + chunk).slice(-64 * 1024); });
-      let timedOut = false;
-      const kill = () => { try { process.kill(-child.pid!, "SIGKILL"); } catch { /* already gone */ } };
-      const timer = setTimeout(() => {
-        timedOut = true;
-        kill();
-      }, entry.timeoutSeconds * 1000);
-      signal?.addEventListener("abort", kill, { once: true });
-      if (signal?.aborted) kill();
-      const finish = (message?: string) => {
-        clearTimeout(timer);
-        signal?.removeEventListener("abort", kill);
-        resolve({ state: message === undefined ? "done" : "failed", startedAt, timeoutSeconds, finishedAt: new Date().toISOString(),
-          ...(message !== undefined && { message }) });
-      };
-      child.on("error", (error) => finish(`Workspace setup could not start ${executable}: ${error.message}`));
-      child.on("close", (code, signal) => {
-        if (code === 0 && !timedOut) return finish();
-        const tail = errorTail(stderr);
-        finish(`${timedOut ? `Workspace setup timed out after ${entry.timeoutSeconds} s` : `Workspace setup failed (${signal ?? `exit ${code}`})`}` +
-          `${tail ? `:\n${tail}` : "."} Fix it, then retry from Kubernetes Sandbox → Workspaces.`);
-      });
-    });
+    const identity = { workspaceId };
+    const since = performance.now();
+    const result = recorded?.provisioning
+      ? { ...recorded, state: "done" as const, message: undefined }
+      : await (async () => {
+        lifecycle("setup", "start", identity);
+        try {
+          const result = await executeSetup({ file, worktree, sourceCheckout, entry, before, signal });
+          const outcome = result.state === "done" ? "ready" : result.message?.startsWith("Workspace setup timed out") ? "timeout" : "failed";
+          lifecycle("setup", outcome, identity, { since });
+          return result;
+        } catch (error) {
+          lifecycle("setup", "failed", identity, { since });
+          throw error;
+        }
+      })();
     if (signal?.aborted) return result;
     let outcome = result;
     if (result.state === "done" && after) {
+      await writeSetupState(file, { ...result, state: "pending", provisioning: true });
       try {
         await after();
-      } catch (error) {
-        outcome = { ...result, state: "failed", message: "Workspace setup finished, but the sandbox could not start: " +
-          `${error instanceof Error ? error.message : "unknown error"}. Retry from Kubernetes Sandbox → Workspaces.` };
+        outcome = { ...result, provisioning: undefined, finishedAt: new Date().toISOString() };
+      } catch {
+        outcome = { ...result, state: "failed", provisioning: true, finishedAt: new Date().toISOString(),
+          message: "Worktree setup finished, but the sandbox could not start. Retry from Kubernetes Sandbox → Workspaces." };
       }
     }
     if (signal?.aborted) return outcome;
@@ -175,7 +206,7 @@ export function runWorktreeSetup(
     return state;
   })();
   running.set(file, run);
-  void run.finally(() => running.delete(file));
+  void run.finally(() => running.delete(file)).catch(() => undefined);
   return run;
 }
 
@@ -238,9 +269,10 @@ export function createSetupGate({ home = homedir() }: { home?: string } = {}) {
         try {
           await ready();
         } catch {
-          // Launches fail on the checkout itself (it never reached its base).
-          decide("none");
-          return undefined;
+          const state = failure("The checkout could not reach its base. Retry setup after the checkout is available.");
+          if (!signal.aborted) await writeSetupState(file, state);
+          decide("failed");
+          return state;
         }
         let job: SetupJob | undefined;
         try {
@@ -258,10 +290,10 @@ export function createSetupGate({ home = homedir() }: { home?: string } = {}) {
           if (!entry.handedOut) return undefined;
           // A launch is waiting in its launcher for a sandbox this would have started after setup.
           const startedAt = new Date().toISOString();
-          await writeSetupState(file, { state: "pending", startedAt, skipped: true });
+          await writeSetupState(file, { state: "pending", startedAt, skipped: true, provisioning: true });
           let state: SetupState = { state: "done", startedAt, finishedAt: new Date().toISOString(), skipped: true };
-          try { await after?.(); } catch (error) {
-            state = { ...failure(`The sandbox could not start: ${error instanceof Error ? error.message : "unknown error"}. Launch again.`), skipped: true };
+          try { await after?.(); } catch {
+            state = { ...failure("The sandbox could not start. Launch again."), skipped: true, provisioning: true };
           }
           if (!signal.aborted) await writeSetupState(file, state);
           return state;
@@ -273,6 +305,8 @@ export function createSetupGate({ home = homedir() }: { home?: string } = {}) {
       return track(workspaceId, entry);
     },
     retry(workspaceId: string, job: SetupJob, after?: () => Promise<void>) {
+      const existing = scheduled.get(workspaceId);
+      if (existing) return existing.run;
       const controller = new AbortController();
       return track(workspaceId, { decision: "setup", decided: Promise.resolve(), handedOut: false, controller,
         run: runWorktreeSetup({ workspaceId, home, retry: true, ...job, ...(after && { after }), signal: controller.signal }) });
@@ -284,7 +318,11 @@ export function createSetupGate({ home = homedir() }: { home?: string } = {}) {
       return forgetSetup(setupStateFile(workspaceId, home));
     },
     status: async (workspaceId: string) => {
-      const state = await readSetupState(setupStateFile(workspaceId, home));
+      const file = setupStateFile(workspaceId, home);
+      const state = await readSetupState(file);
+      if (state?.state === "pending" && !scheduled.has(workspaceId) && !running.has(file)) {
+        return { ...state, state: "failed" as const };
+      }
       return state?.skipped && state.state === "done" ? undefined : state;
     },
     // Before a launch: nothing to wait for (undefined), a failure (throws), or the launcher options to
@@ -317,7 +355,9 @@ export function createSetupGate({ home = homedir() }: { home?: string } = {}) {
         }
       }
       if (!state || state.state === "pending") return wait(state);
-      if (state.state === "failed") throw new Error(state.message ?? "Workspace setup failed.");
+      if (state.state === "failed") throw new Error(state.provisioning
+        ? "Sandbox provisioning failed. Retry from Kubernetes Sandbox → Workspaces."
+        : "Workspace setup failed. Retry from Kubernetes Sandbox → Workspaces.");
       return undefined;
     },
   };

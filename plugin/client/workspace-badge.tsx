@@ -1,10 +1,11 @@
+import { useQuery } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import {
   usePaseo, useRpc, useSettings, type PluginWorkspaceRowBadgeItemProps,
 } from "@getpaseo/plugin/client";
 import { WorkspaceRowBadge } from "@getpaseo/plugin/client/ui";
-import { displayLabel, executionOptions, workspaceSetupStatus, type WorkspaceSetup } from "../shared/contracts.js";
-import { setupLabels } from "./worktree-setup.js";
+import { displayLabel, executionOptions, workspaceLaunchStatus } from "../shared/contracts.js";
+import { launchLabel } from "./worktree-setup.js";
 import { sandboxRestarts } from "../shared/contracts.js";
 import { createRestartPoller, type Restart } from "./restart-poller.js";
 import { executionChoice, executionKey } from "../shared/execution.js";
@@ -61,23 +62,15 @@ export function SandboxWorkspaceBadge({ host, workspaceId }: PluginWorkspaceRowB
   const route = saved ?? (choice.success && choice.data !== "local" ? choice.data : undefined);
   const connectionId = route?.connectionId;
   const profileId = route?.profile;
-  // The daemon-side setup's state, polled while it runs.
-  const readSetup = useRpc(workspaceSetupStatus);
-  const [setup, setSetup] = useState<{ key: string; value?: WorkspaceSetup }>();
-  const setupKey = `${host.id}/${workspaceId}`;
-  const setupState = setup?.key === setupKey ? setup.value?.state : undefined;
-  useEffect(() => {
-    if (!profileId) return;
-    let current = true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const poll = () => void readSetup({ workspaceId }).then(({ setup: value }) => {
-      if (!current) return;
-      setSetup({ key: setupKey, value });
-      if (value?.state === "pending") timer = setTimeout(poll, 5_000);
-    }, () => {});
-    poll();
-    return () => { current = false; if (timer) clearTimeout(timer); };
-  }, [profileId, readSetup, setupKey, workspaceId]);
+  const readProgress = useRpc(workspaceLaunchStatus);
+  const progress = useQuery({
+    queryKey: ["sandbox-launch", host.id, workspaceId, revision],
+    queryFn: () => readProgress({ workspaceId }),
+    enabled: Boolean(profileId),
+    refetchInterval: 5_000,
+    retry: false,
+  });
+  const phase = progress.isError ? undefined : launchLabel(progress.data);
   const [label, setLabel] = useState<{ key: string; value: string; privileged: boolean }>();
   const key = JSON.stringify([host.id, revision, connectionId, profileId, route?.privileged]);
   const privileged = route?.privileged;
@@ -110,11 +103,11 @@ export function SandboxWorkspaceBadge({ host, workspaceId }: PluginWorkspaceRowB
   const known = label?.key === key ? label : undefined;
   const text = known?.value ?? profileId;
   const privilegedText = (known?.privileged ?? privileged) ? ", privileged" : "";
-  const setupText = setupState ? ` · ${setupLabels[setupState]}` : "";
+  const phaseText = phase ? ` · ${phase}` : "";
   const restarted = restart?.workspaceId === workspaceId ? restart : undefined;
   const state = restarted?.kept ? "crashed" : "restarted";
   const restartText = restarted ? ` · ${state} (${restarted.short})` : "";
-  return <WorkspaceRowBadge icon={profileBadgeIcon} label={`${text}${setupText}${restartText}`}
-    accessibilityLabel={`Kubernetes profile: ${text}${privilegedText}${setupState ? `, workspace setup: ${setupLabels[setupState]}` : ""}` +
+  return <WorkspaceRowBadge icon={profileBadgeIcon} label={`${text}${phaseText}${restartText}`}
+    accessibilityLabel={`Kubernetes profile: ${text}${privilegedText}${phase ? `, ${phase}` : ""}` +
       `${restarted ? `; sandbox ${state}: ${restarted.reason}` : ""}`} />;
 }

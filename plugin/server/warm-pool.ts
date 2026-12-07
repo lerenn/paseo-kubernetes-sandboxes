@@ -1,3 +1,4 @@
+import { lifecycle } from "./lifecycle-log.js";
 import { createHash } from "node:crypto";
 import { mkdir, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
 import { dirname, join, posix } from "node:path";
@@ -70,8 +71,9 @@ export function createWarmPlanner(options: {
   const publish = options.publish ?? ((connection, body) => call(connection, "PUT", "/v1/warm-pool", body, 5_000));
   const targetsFile = join(stateDirectory, "targets.json");
   const log = options.log ?? ((message: string) => console.error(message));
-  // The last publish failure per pool, so a failure is logged when it starts or changes, not every pass.
-  const publishFailures = new Map<string, string>();
+  const publishFailures = new Set<string>();
+  const eligibility = new Map<string, boolean>();
+  const podStates = new Map<string, { state: string; replaced: boolean }>();
   let targets: Target[] = [];
   let draft: { repo: string; ref: string; projectId: string; pool: PoolKey | null; at: number } | undefined;
   const creating = new Map<string, { pool: PoolKey | null; at: number }>();
@@ -159,6 +161,10 @@ export function createWarmPlanner(options: {
         }
       }
     }
+    for (const key of publishFailures) if (!pools.has(key)) publishFailures.delete(key);
+    const activeIds = new Set(store.list().map(({ id }) => id));
+    for (const id of eligibility.keys()) if (!activeIds.has(id)) eligibility.delete(id);
+    for (const id of podStates.keys()) if (!activeIds.has(id)) podStates.delete(id);
     for (const [key, until] of prepareRetry) if (until <= Date.now()) prepareRetry.delete(key);
     for (const key of sizing.keys()) {
       const pool = pools.get(key);
@@ -227,14 +233,18 @@ export function createWarmPlanner(options: {
       const published: typeof candidates = [];
       for (const r of candidates) {
         if (r.phase === "claimed") { published.push(r); continue; }
+        const identity = { reservationId: r.id, connectionId: pool.connectionId, profile: pool.profile };
         try {
           await (options.protectGit ?? prepareGitProtection)({ root: r.path, commonDir: r.commonDir, layout: "linked", admin: r.id, parked: true });
           if (r.submodules) await checkPreparedSubmodules(r, r.submodules, false);
           published.push(r);
-        } catch (error) {
+          if (eligibility.get(r.id) !== true) lifecycle("reservation", "eligible", identity, { write: log });
+          eligibility.set(r.id, true);
+        } catch {
           store.setPodReady?.(r.id, false);
           if (r.submodules) await store.retire(r.id);
-          console.error(`Kubernetes Sandbox did not offer a warm pod for ${r.path}: ${error instanceof Error ? error.message : String(error)}`);
+          if (eligibility.get(r.id) !== false) lifecycle("reservation", "ineligible", identity, { reason: "checkout-mismatch", write: log });
+          eligibility.set(r.id, false);
         }
       }
       if (dynamic) {
@@ -258,12 +268,10 @@ export function createWarmPlanner(options: {
             ...(r.submodules?.length && { submodules: r.submodules.map(({ module, admin }) => ({ module, admin })) }),
           })),
           // The same SSH files a launch would offer, so a warm pod matches it.
-          ...(ssh && { ssh: await (options.sshFiles ?? discoverSshFiles)(ssh).catch((error) => {
-            console.error(`Kubernetes Sandbox offers warm pods without SSH keys: ${error instanceof Error ? error.message : String(error)}`);
-            return [];
-          }) }),
+          ...(ssh && { ssh: await (options.sshFiles ?? discoverSshFiles)(ssh).catch(() => []) }),
         }));
-        if (publishFailures.delete(poolName)) log(`Kubernetes Sandbox: warm pool for ${pool.profile} (${pool.connectionId}) published again.`);
+        const identity = { connectionId: pool.connectionId, profile: pool.profile };
+        if (publishFailures.delete(poolName)) lifecycle("pool", "ready", identity, { write: log });
         const reported = new Map(response.reservations.map((entry) => [entry.id, entry.state]));
         for (const { id } of published) store.setPodReady?.(id, reported.get(id) === "ready");
         for (const { id, state, replaced } of response.reservations) {
@@ -272,22 +280,23 @@ export function createWarmPlanner(options: {
             dynamic.estimator.ready(started, Date.now());
             dynamic.preparing.delete(id);
           }
-          if (replaced) {
-            const path = published.find((r) => r.id === id)?.path ?? id;
-            log(`Kubernetes Sandbox: the controller replaced the warm pod for ${path} (${pool.profile}): ` +
-              `${replaced.reason}${replaced.detail ? ` (${replaced.detail})` : ""}.`);
+          if (!activeIds.has(id) && !published.some((entry) => entry.id === id)) continue;
+          const reservation = { ...identity, reservationId: id };
+          const previous = podStates.get(id);
+          if (replaced && !previous?.replaced) lifecycle("pool", "retry", reservation, {
+            reason: replaced.reason === "revision-mismatch" ? "revision-mismatch" : "other", write: log,
+          });
+          if (state !== previous?.state && (state === "starting" || state === "ready" || state === "assigned")) {
+            lifecycle("pool", state, reservation, { write: log });
           }
+          podStates.set(id, { state, replaced: Boolean(replaced) });
           if (state === "assigned") await store.retire(id);
         }
-      } catch (error) {
+      } catch {
         for (const { id } of published) store.setPodReady?.(id, false);
-        // Retry on the next pass; the controller drops reservations it no longer hears about, and
-        // retires this profile's warm pods if the inventory was invalid.
-        const message = error instanceof Error ? error.message : String(error);
-        if (publishFailures.get(poolName) !== message) {
-          publishFailures.set(poolName, message);
-          log(`Kubernetes Sandbox: could not publish the warm pool for ${pool.profile} (${pool.connectionId}); ` +
-            `launches may start cold until it succeeds: ${message}`);
+        if (!publishFailures.has(poolName)) {
+          publishFailures.add(poolName);
+          lifecycle("pool", "failed", { connectionId: pool.connectionId, profile: pool.profile }, { reason: "unavailable", write: log });
         }
       }
       for (const r of store.list()) {

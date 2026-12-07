@@ -297,14 +297,17 @@ test("the daemon log says when the controller replaced a warm pod and when publi
     await planner.start();
     await planner.draft("p1", repo, "main", { connectionId: "lab", profile: "standard" });
     for (let i = 0; i < 3; i++) await planner.reconcileNow();
-    assert.deepEqual(logs, []);
     const [reserved] = store.list();
+    const events = () => logs.map((line) => JSON.parse(line));
+    assert.deepEqual(events().map(({ outcome }) => outcome), ["eligible", "ready"]);
+    assert.ok(events().every(({ reservationId }) => reservationId === reserved!.id));
 
     answer = (ids) => ({ reservations: ids.map((id) => ({ id, state: "starting",
       replaced: { reason: "revision-mismatch", detail: "credentials/provider files changed" } })) });
     await planner.reconcileNow();
-    assert.deepEqual(logs, [`Kubernetes Sandbox: the controller replaced the warm pod for ${reserved!.path} (standard): ` +
-      "revision-mismatch (credentials/provider files changed)."]);
+    await planner.reconcileNow();
+    assert.deepEqual(events().slice(2).map(({ outcome }) => outcome), ["retry", "starting"]);
+    assert.equal(events()[2].reason, "revision-mismatch");
 
     // A failure is logged when it starts or changes, not on every pass, and its recovery once.
     answer = () => { throw new Error("More unclaimed reservations than the profile's warmPoolCount."); };
@@ -313,11 +316,8 @@ test("the daemon log says when the controller replaced a warm pod and when publi
     answer = (ids) => ({ reservations: ids.map((id) => ({ id, state: "ready" })) });
     await planner.reconcileNow();
     await planner.reconcileNow();
-    assert.deepEqual(logs.slice(1), [
-      "Kubernetes Sandbox: could not publish the warm pool for standard (lab); launches may start cold until it succeeds: " +
-        "More unclaimed reservations than the profile's warmPoolCount.",
-      "Kubernetes Sandbox: warm pool for standard (lab) published again.",
-    ]);
+    assert.deepEqual(events().slice(4).map(({ outcome }) => outcome), ["failed", "ready", "ready"]);
+    assert.doesNotMatch(logs.join("\n"), /credentials\/provider|warmPoolCount|https?:|\/token/);
     planner.stop();
   } finally {
     process.env.HOME = home;

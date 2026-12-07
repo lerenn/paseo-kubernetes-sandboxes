@@ -81,7 +81,19 @@ export const podsList = defineRpc({
 
 export const sandboxState = z.enum(["running", "starting", "stopping", "stuck", "failed", "absent", "unknown"]);
 export type SandboxState = z.infer<typeof sandboxState>;
-export const workspaceRow = z.object({
+export const checkoutState = z.enum(["moving", "failed"]);
+export const workspaceProgress = z.object({
+  checkout: checkoutState.optional(),
+  sandbox: sandboxState,
+  setup: z.lazy(() => workspaceSetup).optional(),
+});
+export type WorkspaceProgress = z.infer<typeof workspaceProgress>;
+export const workspaceLaunchStatus = defineRpc({
+  name: "workspace.launch.status",
+  input: z.object({ workspaceId: z.string().min(1).max(200) }),
+  output: workspaceProgress,
+});
+export const workspaceRow = workspaceProgress.extend({
   id: z.string(),
   name: z.string(),
   title: z.string().optional(),
@@ -90,8 +102,6 @@ export const workspaceRow = z.object({
   assignedPrivilege: z.boolean().optional(),
   assignedConnection: z.string().optional(),
   createdWithProfile: z.boolean(),
-  sandbox: sandboxState,
-  setup: z.lazy(() => workspaceSetup).optional(),
 });
 export const workspacesList = defineRpc({
   name: "workspaces.list",
@@ -103,6 +113,7 @@ export const workspacesList = defineRpc({
 export const workspaceSetup = z.object({
   state: z.enum(["pending", "done", "failed"]),
   message: z.string().max(8192).optional(),
+  provisioning: z.boolean().optional(),
   startedAt: z.string().max(64),
 });
 export type WorkspaceSetup = z.infer<typeof workspaceSetup>;

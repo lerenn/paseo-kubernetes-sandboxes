@@ -144,7 +144,7 @@ test("the setup gate holds launches while setup runs, passes the rest to the lau
 
     // Not knowing whether setup applies fails closed.
     void gate.schedule("w5", async () => { throw new Error("bad pointer"); }, async () => {});
-    await assert.rejects(gate.check("w5", { budgetMs: 5_000 }), /could not tell whether this workspace needs its worktree setup: bad pointer/);
+    await assert.rejects(gate.check("w5", { budgetMs: 5_000 }), /Workspace setup failed/);
 
     // Archiving stops the command and records nothing more.
     const slow = gate.schedule("w10", async () => ({ worktree, sourceCheckout: "/src",
@@ -158,7 +158,7 @@ test("the setup gate holds launches while setup runs, passes the rest to the lau
     // Pending with nothing running (the daemon restarted): fails closed.
     const file = gate.stateFile("w6");
     writeFileSync(file, JSON.stringify({ state: "pending", startedAt: new Date().toISOString() }));
-    await assert.rejects(gate.check("w6", { budgetMs: 10 }), /interrupted/);
+    await assert.rejects(gate.check("w6", { budgetMs: 10 }), /Workspace setup failed/);
     await gate.forget("w6");
     assert.equal(await gate.check("w6", { budgetMs: 10 }), undefined);
   } finally {
@@ -173,7 +173,9 @@ test("setup is done only once the sandbox started after it, and fails with it", 
     let started = false;
     const ok = await runWorktreeSetup({ workspaceId: "w7", worktree, sourceCheckout: "/src", home: dir, entry,
       after: async () => {
-        assert.equal((await readSetupState(setupStateFile("w7", dir)))?.state, "pending", "launches still wait");
+        const state = await readSetupState(setupStateFile("w7", dir));
+        assert.equal(state?.state, "pending", "launches still wait");
+        assert.equal(state?.provisioning, true, "the setup command has already completed");
         started = true;
       } });
     assert.equal(ok.state, "done");
@@ -181,7 +183,19 @@ test("setup is done only once the sandbox started after it, and fails with it", 
     const failed = await runWorktreeSetup({ workspaceId: "w8", worktree, sourceCheckout: "/src", home: dir, entry,
       after: async () => { throw new Error("quota exceeded"); } });
     assert.equal(failed.state, "failed");
-    assert.match(failed.message!, /sandbox could not start: quota exceeded/);
+    assert.match(failed.message!, /sandbox could not start/);
+    assert.doesNotMatch(failed.message!, /quota exceeded/);
+    assert.equal(failed.provisioning, true);
+    let provisioningAttempts = 0;
+    const retried = await runWorktreeSetup({
+      workspaceId: "w8", worktree: dir, sourceCheckout: "/src", home: dir, retry: true,
+      entry: { repository: "/src", command: ["/bin/false"], timeoutSeconds: 3 },
+      before: async () => { assert.fail("provisioning retry must not run worktree setup"); },
+      after: async () => { provisioningAttempts++; },
+    });
+    assert.equal(retried.state, "done");
+    assert.equal(retried.provisioning, undefined);
+    assert.equal(provisioningAttempts, 1);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -197,6 +211,21 @@ test("setup never runs its command when verifying the worktree fails", async () 
     assert.equal(state.state, "failed");
     assert.match(state.message!, /differs from abc.*Retry from Kubernetes Sandbox/);
     assert.ok(!existsSync(ran));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a failed checkout blocks setup and later launches until explicit retry", async () => {
+  const { dir } = scratch();
+  try {
+    const gate = createSetupGate({ home: dir });
+    const run = await gate.schedule("checkout", async () => {
+      assert.fail("setup must wait for a valid checkout");
+    }, async () => { throw new Error("unsafe checkout details"); });
+    assert.equal(run?.state, "failed");
+    assert.doesNotMatch(run?.message ?? "", /unsafe checkout details/);
+    await assert.rejects(gate.check("checkout", { budgetMs: 0 }), /Workspace setup failed/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

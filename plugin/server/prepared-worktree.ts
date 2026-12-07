@@ -1,3 +1,4 @@
+import { lifecycle } from "./lifecycle-log.js";
 import { createHash, randomBytes } from "node:crypto";
 import { lstat, mkdir, readFile, readdir, realpath, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
@@ -98,6 +99,7 @@ const contains = (entry: { path: string }, paths: string[]) =>
   paths.some((path) => path === entry.path || path.startsWith(entry.path + "/"));
 
 export class WorkspaceNotReady extends Error {}
+export class CheckoutWaitTimeout extends WorkspaceNotReady {}
 
 // The real path of `path`, resolving the nearest existing ancestor when the path itself does not exist.
 async function resolvedPath(path: string): Promise<string> {
@@ -257,6 +259,7 @@ export function createReservationStore(worktreesBase: string, options: {
     // One retirement at a time, and claims skip a reservation being retired.
     if (r.phase === "retiring") return;
     r.phase = "retiring";
+    const since = performance.now();
     readyUntil.delete(r.id);
     try {
       if (!await exists(r.path)) {
@@ -264,7 +267,9 @@ export function createReservationStore(worktreesBase: string, options: {
         // Remove only this reservation's own metadata, never a repository-wide prune.
         const pointer = await readFile(join(admin(r), "gitdir"), "utf8").catch(() => "");
         if (pointer.trim() === join(r.path, ".git")) await rm(admin(r), { recursive: true, force: true });
-        return drop(r);
+        await drop(r);
+        lifecycle("cleanup", "removed", { reservationId: r.id }, { since });
+        return;
       }
       if (await owned(r) && await unpark(r) && await untouched(r)) {
         if (r.submodules?.length) {
@@ -274,11 +279,14 @@ export function createReservationStore(worktreesBase: string, options: {
         }
         await runSafeGit(r.repo, ["worktree", "remove", ...(r.submodules?.length ? ["--force"] : []), r.path],
           { timeoutMs: 10 * 60_000, noPrograms: Boolean(r.setupKey) });
-        return drop(r);
+        await drop(r);
+        lifecycle("cleanup", "removed", { reservationId: r.id }, { since });
+        return;
       }
     } catch {
       // Keep anything whose state is uncertain.
     }
+    lifecycle("cleanup", "retained", { reservationId: r.id }, { since });
     r.phase = "retained";
     await save(r).catch(() => undefined);
   }
@@ -414,6 +422,8 @@ export function createReservationStore(worktreesBase: string, options: {
   async function completeUpdate(r: Reservation) {
     const pending = r.pending;
     if (!pending || r.pendingError) return;
+    const since = performance.now();
+    lifecycle("checkout", "start", { reservationId: r.id });
     if (options.updateDelayMs) await new Promise((resolve) => setTimeout(resolve, options.updateDelayMs));
     let reason = "";
     // Transient failures (a lock held by Paseo's own Git) are retried with backoff, about 4 s in all,
@@ -450,6 +460,7 @@ export function createReservationStore(worktreesBase: string, options: {
       delete r.pending;
     }
     await save(r).catch(() => undefined);
+    lifecycle("checkout", reason ? "failed" : "ready", { reservationId: r.id }, { since });
   }
 
   // One claim attempt. Returns the adopted path, "fallback" when Paseo should check out normally
@@ -598,7 +609,7 @@ export function createReservationStore(worktreesBase: string, options: {
       try {
         // Records still loading after a restart: refuse rather than miss a pending update.
         if (await Promise.race([loading.then(() => "loaded" as const), expired]) === "timeout") {
-          throw new WorkspaceNotReady("Kubernetes Sandbox is still loading prepared workspaces. Retry in a moment.");
+          throw new CheckoutWaitTimeout("Kubernetes Sandbox is still loading prepared workspaces. Retry in a moment.");
         }
         const paths = await pathsOf(cwd);
         const r = [...reservations.values()].find((entry) => entry.phase === "claimed" && entry.pending && contains(entry, paths));
@@ -622,6 +633,7 @@ export function createReservationStore(worktreesBase: string, options: {
           if (untouched) {
             // Still exactly as claimed (the failure was transient, such as a held lock): try again.
             await locked(r.id, async () => { delete r.pendingError; });
+            lifecycle("checkout", "retry", { reservationId: r.id });
           } else {
             throw new WorkspaceNotReady(`This workspace could not be moved to its base commit (${r.pendingError}). ` +
               `Move its branch with git reset --keep ${target} (or recreate the workspace), then retry.`);
@@ -629,7 +641,7 @@ export function createReservationStore(worktreesBase: string, options: {
         }
         const run = updates.get(r.id) ?? startUpdate(r);
         if (await Promise.race([run.then(() => "done" as const), expired]) === "timeout" || Date.now() > deadline) {
-          throw new WorkspaceNotReady("Kubernetes Sandbox is still moving this workspace to its base commit. Retry in a moment.");
+          throw new CheckoutWaitTimeout("Kubernetes Sandbox is still moving this workspace to its base commit. Retry in a moment.");
         }
         if (r.pendingError) {
           throw new WorkspaceNotReady(`This workspace could not be moved to its base commit (${r.pendingError}). ` +
@@ -650,6 +662,19 @@ export function createReservationStore(worktreesBase: string, options: {
       if (!r) return;
       if (!r.pendingError) await (updates.get(r.id) ?? startUpdate(r));
       if (r.pendingError) throw new Error(`This workspace could not be moved to its base commit (${r.pendingError}).`);
+    },
+
+    async reservationFor(cwd: string) {
+      const paths = await pathsOf(cwd);
+      return [...reservations.values()].find((r) => r.phase === "claimed" && contains(r, paths))?.id;
+    },
+
+    // Observe the recorded checkout without starting a move or retry.
+    async checkoutStatus(cwd: string) {
+      await loading;
+      const paths = await pathsOf(cwd);
+      const entry = [...reservations.values()].find((r) => r.phase === "claimed" && r.pending && contains(r, paths));
+      if (entry) return entry.pendingError ? "failed" as const : "moving" as const;
     },
 
     // True while the workspace containing `cwd` is a claimed checkout still being moved to its base.
@@ -692,6 +717,8 @@ export function createReservationStore(worktreesBase: string, options: {
         id: reservationId, projectId, repo, commonDir, ref: qualified, commit, pool,
         path: join(projectDirectory, reservationId), phase: "preparing", created: Date.now(),
       };
+      const since = performance.now();
+      lifecycle("reservation", "start", { reservationId });
       reservations.set(r.id, r);
       knowRepository(r.path, commonDir);
       try {
@@ -719,9 +746,10 @@ export function createReservationStore(worktreesBase: string, options: {
         }
         r.phase = "ready";
         await save(r);
+        lifecycle("reservation", "ready", { reservationId }, { since });
         return { ...r };
-      } catch (error) {
-        if (pool) console.error(`Kubernetes Sandbox could not prepare a warm checkout for ${r.path}:`, error);
+      } catch {
+        lifecycle("reservation", "failed", { reservationId }, { since });
         await retire(r);
       }
     },
@@ -742,11 +770,19 @@ export function createReservationStore(worktreesBase: string, options: {
       const rank = (r: Reservation) => prefer === undefined ? 0 :
         JSON.stringify(r.pool) === JSON.stringify(prefer) ? 0 : r.pool === null ? 1 : 2;
       candidates.sort((a, b) => rank(a) - rank(b) || a.created - b.created);
+      const since = performance.now();
       for (const candidate of candidates) {
         const result = await locked(candidate.id, () => claimOne(candidate, request, prefer));
-        if (result === "fallback") return;
-        if (result) return result;
+        if (result === "fallback") {
+          lifecycle("checkout", "miss", { reservationId: candidate.id }, { since, reason: "incompatible" });
+          return;
+        }
+        if (result) {
+          lifecycle("checkout", "hit", { reservationId: candidate.id }, { since });
+          return result;
+        }
       }
+      lifecycle("checkout", "miss", {}, { since, reason: candidates.length ? "unavailable" : "empty" });
     },
 
     retire: async (reservationId: string) => {
