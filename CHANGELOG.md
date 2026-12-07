@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.9.14
+
+- Reduce warm checkout adoption time by verifying independent submodules with bounded concurrency.
+- Record adoption phase timings in the Sandbox plugin logs.
+
 ## v0.9.13
 
 - Show warm-pool targets, readiness, demand and warm-up times in Profiles.
