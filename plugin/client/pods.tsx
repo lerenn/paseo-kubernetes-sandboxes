@@ -1,0 +1,75 @@
+import { Text, View } from "react-native";
+import { useQuery } from "@tanstack/react-query";
+import { useRpc } from "@getpaseo/plugin/client";
+import { ScrollView } from "@getpaseo/plugin/client/ui";
+import { podsList } from "../shared/contracts.js";
+import { Badge, Button, Card, type Theme } from "./components.js";
+
+const columns = [
+  ["Pod", 320], ["Namespace", 220], ["Assignment", 120], ["Status", 170],
+] as const;
+
+const statusLabels = {
+  starting: "Starting",
+  ready: "Ready",
+  terminating: "Terminating",
+  terminated: "Terminated",
+  unknown: "Unknown",
+} as const;
+
+export function PodsPage({ hostId, theme, revision, configured }: {
+  hostId: string; theme: Theme; revision: string | null; configured: boolean;
+}) {
+  const list = useRpc(podsList);
+  const query = useQuery({
+    queryKey: ["paseo-sandboxes.pods", hostId, revision],
+    queryFn: () => list({}),
+    enabled: configured && revision !== null,
+    refetchInterval: 10_000,
+    retry: false,
+  });
+  const text = { color: theme.colors.foregroundMuted, fontSize: 14, lineHeight: 20 };
+  const borderColor = theme.colors.border;
+  const pods = query.data?.pods ?? [];
+  const unavailable = query.data?.unavailable ?? [];
+  return (
+    <Card theme={theme} icon="Box" title="Pods" description="Current sandbox pods and their Kubernetes status.">
+      <View style={{ alignSelf: "flex-start" }}>
+        <Button theme={theme} label="Refresh" icon="RefreshCw" disabled={!configured || revision === null || query.isFetching}
+          onPress={() => void query.refetch()} />
+      </View>
+      {!configured && <Text style={text}>Set up a Gateway to view sandbox pods.</Text>}
+      {configured && query.isPending && revision !== null && <Text style={text}>Loading pods…</Text>}
+      {query.isError && <Text accessibilityRole="alert" style={text}>The pod list could not be refreshed.</Text>}
+      {unavailable.length > 0 && <Text accessibilityRole="alert" style={text}>{`Pod inventory unavailable for ${unavailable.join(", ")}.`}</Text>}
+      {query.data && pods.length === 0 && unavailable.length === 0 && <Text style={text}>No sandbox pods.</Text>}
+      {pods.length > 0 && (
+        <ScrollView horizontal contentContainerStyle={{ minWidth: "100%" }}>
+          <View role="table" accessibilityLabel="Sandbox pods" style={{ flexGrow: 1, borderWidth: 1, borderColor, borderRadius: 8, overflow: "hidden" }}>
+            <View role="row" style={{ flexDirection: "row", backgroundColor: theme.colors.surface2 }}>
+              {columns.map(([label, width]) => (
+                <Text key={label} role="columnheader" style={[text, { width, flexGrow: 1, padding: 10, fontWeight: "600" }]}>{label}</Text>
+              ))}
+            </View>
+            {pods.map((pod) => (
+              <View key={JSON.stringify([pod.connectionId, pod.controller, pod.namespace, pod.name])} role="row"
+                style={{ flexDirection: "row", borderTopWidth: 1, borderColor }}>
+                <View role="rowheader" style={{ width: columns[0][1], flexGrow: 1, padding: 10 }}>
+                  <Text style={[text, { color: theme.colors.foreground, fontWeight: "600" }]} selectable>{pod.name}</Text>
+                  <Text style={text}>{`${pod.profile} · ${pod.connectionName} · ${pod.controller}`}</Text>
+                </View>
+                <Text role="cell" style={[text, { width: columns[1][1], flexGrow: 1, padding: 10 }]} selectable>{pod.namespace}</Text>
+                <Text role="cell" style={[text, { width: columns[2][1], flexGrow: 1, padding: 10 }]}>{pod.warmPool ? "Warm pool" : "In use"}</Text>
+                <View role="cell" style={{ width: columns[3][1], flexGrow: 1, padding: 10, alignItems: "flex-start", gap: 4 }}>
+                  <Badge theme={theme} label={statusLabels[pod.state]}
+                    tone={pod.state === "ready" ? "success" : pod.state === "starting" || pod.state === "terminating" ? "warning" : "muted"} />
+                  <Text style={text}>{pod.reason ? `${pod.phase} · ${pod.reason}` : pod.phase}</Text>
+                </View>
+              </View>
+            ))}
+          </View>
+        </ScrollView>
+      )}
+    </Card>
+  );
+}

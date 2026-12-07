@@ -1,0 +1,79 @@
+package controller
+
+import (
+	"context"
+
+	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
+)
+
+type podInventoryRow struct {
+	Name       string `json:"name"`
+	Namespace  string `json:"namespace"`
+	Profile    string `json:"profile"`
+	Privileged bool   `json:"privileged"`
+	WarmPool   bool   `json:"warmPool"`
+	State      string `json:"state"`
+	Phase      string `json:"phase"`
+	Reason     string `json:"reason,omitempty"`
+}
+
+func (c *Controller) Pods(ctx context.Context, call Request) (any, error) {
+	selector := managedLabel + "=" + managedBy + "," + instanceLabel + "=" + c.writers.serviceName + "," + principalLabel + "=" + call.Principal
+	pods, err := c.writers.client.ListSandboxPods(ctx, selector)
+	if err != nil {
+		return nil, err
+	}
+	rows := make([]podInventoryRow, 0, len(pods))
+	for _, pod := range pods {
+		if !c.writers.owns(&pod, call.Principal) {
+			continue
+		}
+		name := pod.Metadata.Annotations[profileAnnotation]
+		if profile, ok := c.profile(call.Principal, name); ok {
+			rows = append(rows, inventoryRow(&pod, name, profile.docker))
+		}
+	}
+	return map[string]any{"pods": rows}, nil
+}
+
+func inventoryRow(pod *leadership.SandboxPod, profile string, privileged bool) podInventoryRow {
+	status := podStatus(pod)
+	row := podInventoryRow{
+		Name: pod.Metadata.Name, Namespace: pod.Metadata.Namespace,
+		Profile: profile, Privileged: privileged,
+		WarmPool: slotWorkspace(pod) == "",
+		Phase:    status.Phase, Reason: limitMessage(inventoryReason(pod)),
+	}
+	switch {
+	case status.Deleting:
+		row.State = "terminating"
+	case status.Phase == "Failed" || status.Phase == "Succeeded":
+		row.State = "terminated"
+	case status.Ready:
+		row.State = "ready"
+	case status.Phase == "Unknown":
+		row.State = "unknown"
+	default:
+		row.State = "starting"
+	}
+	return row
+}
+
+func inventoryReason(pod *leadership.SandboxPod) string {
+	if pod.Status.Reason != "" {
+		return pod.Status.Reason
+	}
+	for _, containers := range [][]leadership.ContainerStatus{pod.Status.InitContainerStatuses, pod.Status.ContainerStatuses} {
+		for _, container := range containers {
+			if waiting := container.State.Waiting; waiting != nil && waiting.Reason != "" {
+				return waiting.Reason
+			}
+		}
+	}
+	for _, condition := range pod.Status.Conditions {
+		if condition.Type == "PodScheduled" && condition.Status == "False" {
+			return condition.Reason
+		}
+	}
+	return ""
+}

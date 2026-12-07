@@ -279,7 +279,7 @@ export function Card({
   theme: Theme;
   title: string;
   icon: string;
-  description: string;
+  description?: string;
   badge?: ReactNode;
   grow?: boolean;
   children: ReactNode;
@@ -322,7 +322,7 @@ export function Card({
           >
             {title}
           </Text>
-          <Text
+          {description && <Text
             style={{
               fontSize: 14,
               lineHeight: 21,
@@ -330,7 +330,7 @@ export function Card({
             }}
           >
             {description}
-          </Text>
+          </Text>}
         </View>
         {badge}
       </View>

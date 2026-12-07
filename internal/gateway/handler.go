@@ -144,6 +144,8 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	var err error
 	switch {
+	case path == "/v1/pods" && r.Method == http.MethodGet:
+		err = g.listPods(w, r, principal)
 	case path == "/v1/profiles" && r.Method == http.MethodGet:
 		err = g.listProfiles(w, r, principal)
 	case path == "/v1/warm-pool" && r.Method == http.MethodPut:

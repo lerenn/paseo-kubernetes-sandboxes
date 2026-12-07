@@ -39,6 +39,7 @@ type SandboxPod struct {
 		Metadata
 		Labels     map[string]string `json:"labels"`
 		Finalizers []string          `json:"finalizers"`
+		Namespace  string            `json:"namespace"`
 	} `json:"metadata"`
 	Spec struct {
 		NodeName   string `json:"nodeName"`
@@ -59,6 +60,7 @@ type SandboxPod struct {
 		Conditions []struct {
 			Type   string `json:"type"`
 			Status string `json:"status"`
+			Reason string `json:"reason"`
 		} `json:"conditions"`
 		ContainerStatuses     []ContainerStatus `json:"containerStatuses"`
 		InitContainerStatuses []ContainerStatus `json:"initContainerStatuses"`
@@ -69,6 +71,9 @@ type ContainerStatus struct {
 	Name        string `json:"name"`
 	ContainerID string `json:"containerID"`
 	State       struct {
+		Waiting *struct {
+			Reason string `json:"reason"`
+		} `json:"waiting"`
 		Terminated *struct {
 			ExitCode    int    `json:"exitCode"`
 			Reason      string `json:"reason"`
