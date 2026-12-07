@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { discoverSubmodules, prepareGitProtection, type Submodule } from "./git.js";
 import type { Reservation } from "./prepared-worktree.js";
 import { localGitConfig, runSafeGit } from "./safe-git.js";
@@ -83,7 +84,8 @@ async function moduleConfig(root: string) {
   return modules;
 }
 
-async function initializeModule(parentOrigin: string, rawUrl: string, commit: string, commonDir: string, existing: boolean, localUrls: string[]) {
+async function initializeModule(parentOrigin: string, rawUrl: string, commit: string, commonDir: string, checkout: string,
+  existing: boolean, localUrls: string[]) {
   const parent = endpoint(parentOrigin);
   const checkUrl = (url: string) => {
     if (localUrls.length > 1 || (localUrls.length && localUrls[0] !== url)) {
@@ -96,8 +98,17 @@ async function initializeModule(parentOrigin: string, rawUrl: string, commit: st
     }
   };
   const relative = /^\.\.?\/[a-z0-9_./-]+$/i.test(rawUrl);
-  if (!relative) checkUrl(rawUrl);
-  if (existing && !relative) return rawUrl;
+  async function cachedAt(url: string) {
+    if (await realpath(commonDir) !== commonDir) throw new Error("Unexpected submodule Git location.");
+    await prepareGitProtection({ root: checkout, commonDir, layout: "linked" });
+    if (await safeOrigin(tmpdir(), commonDir) !== url) throw new Error("Cached submodule origin differs from the verified URL.");
+    return git(tmpdir(), "--git-dir", commonDir, "cat-file", "-e", `${commit}^{commit}`)
+      .then(() => true, () => false);
+  }
+  if (!relative) {
+    checkUrl(rawUrl);
+    if (existing && await cachedAt(rawUrl)) return rawUrl;
+  }
   const scratch = await mkdtemp(join(dirname(commonDir), ".paseo-module-"));
   const native = (...args: string[]) => runSafeGit(scratch, args, {
     timeoutMs: 120_000, noPrograms: true, isolatedConfig: true,
@@ -111,14 +122,30 @@ async function initializeModule(parentOrigin: string, rawUrl: string, commit: st
     await native("submodule", "init", "--", "module");
     const url = await native("config", "--local", "--get", "submodule.module.url");
     checkUrl(url);
-    if (existing) return url;
+    if (existing && relative && await cachedAt(url)) return url;
+    await native("remote", "add", "paseo-warm-module", url);
+    if (await git(scratch, "remote", "get-url", "paseo-warm-module") !== url) {
+      throw new Error("Git rewrites the verified submodule URL.");
+    }
     await native("submodule", "update", "--checkout", "--no-recommend-shallow", "--", "module");
     const initialized = join(scratch, ".git", "modules", "module");
     await native("--git-dir", initialized, "config", "--local", "--unset", "core.worktree");
-    // All writers prepare in private scratch directories. An existing repository wins the race.
-    await rename(initialized, commonDir).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== "ENOTEMPTY" && error.code !== "EEXIST") throw error;
-    });
+    // Publish the cache atomically. If a cache already exists, transfer only the verified gitlink
+    // from the private repository. The network operation never uses the cached repository's config.
+    if (!existing) {
+      try {
+        await rename(initialized, commonDir);
+        return url;
+      } catch (error) {
+        const { code } = error as NodeJS.ErrnoException;
+        if (code !== "ENOTEMPTY" && code !== "EEXIST") throw error;
+      }
+    }
+    if (!await cachedAt(url)) {
+      await runSafeGit(tmpdir(), ["--git-dir", commonDir, "fetch", "--quiet", "--no-tags",
+        "--no-recurse-submodules", "--no-write-fetch-head", "--refmap=", "--upload-pack=git-upload-pack",
+        pathToFileURL(initialized).href, commit], { timeoutMs: 120_000, allowProtocols: ["file"], noPrograms: true, isolatedConfig: true });
+    }
     return url;
   } finally {
     await rm(scratch, { recursive: true, force: true });
@@ -163,10 +190,9 @@ export async function prepareSubmodules(r: Reservation, origin: string, gitlinks
       });
       if (existing && !existing.isDirectory()) throw new Error("Unexpected submodule Git directory.");
       const overrides = parentConfig.filter(({ key }) => key === `submodule.${name}.url`).map(({ value }) => value);
-      const url = await initializeModule(parentOrigin, entry.url, commit, commonDir, Boolean(existing), overrides);
+      const url = await initializeModule(parentOrigin, entry.url, commit, commonDir, checkout, Boolean(existing), overrides);
       if (await realpath(commonDir) !== commonDir) throw new Error("Unexpected submodule Git location.");
       await prepareGitProtection({ root: checkout, commonDir, layout: "linked" });
-      if (await safeOrigin(tmpdir(), commonDir) !== url) throw new Error("Cached submodule origin differs from the verified URL.");
       await git(commonDir, "--git-dir", commonDir, "worktree", "add", "--detach", "--quiet", checkout, commit);
       const pointer = (await readFile(join(checkout, ".git"), "utf8")).trim();
       const admin = pointer.slice(`gitdir: ${commonDir}/worktrees/`.length);

@@ -80,6 +80,12 @@ esac
     store.setPodReady(reservation.id, true);
     assert.equal(await store.claim(request, pool), undefined, "a changed module checkout cannot claim its ready pod");
 
+    git(child, "commit", "-qm", "new codec release", "--allow-empty");
+    const updated = git(child, "rev-parse", "HEAD");
+    await addLink(repo, "codec", "vendor/codec", updated, "../codecs");
+    const refreshed = await store.prepare("audio", repo, "main", pool);
+    assert.equal(refreshed?.submodules?.[0]?.commit, updated);
+
     git(repo, "config", "submodule.codec.url", "git@audio.example.test:audio/wrong");
     assert.equal(await store.prepare("audio", repo, "main", pool), undefined);
     git(repo, "config", "--unset", "submodule.codec.url");

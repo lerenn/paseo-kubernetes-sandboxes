@@ -58,13 +58,15 @@ function run(cwd: string, args: string[], { timeoutMs = 60_000, maxBuffer = 16 *
       child.stdin!.on("error", () => { /* Git exited early; its status says why */ });
       child.stdin!.end(input);
     }
-    let stdout = "";
+    const stdout: Buffer[] = [];
+    let received = 0;
     let stderr = "";
-    let overflow = false;
     child.stdout!.on("data", (chunk: Buffer) => {
       if (onData) onData(chunk);
-      else if (stdout.length + chunk.length <= maxBuffer) stdout += chunk;
-      else overflow = true;
+      else {
+        received += chunk.length;
+        if (received <= maxBuffer) stdout.push(chunk);
+      }
     });
     child.stderr!.on("data", (chunk) => { if (stderr.length < 64 * 1024) stderr += chunk; });
     let timedOut = false;
@@ -75,8 +77,8 @@ function run(cwd: string, args: string[], { timeoutMs = 60_000, maxBuffer = 16 *
     child.on("error", (error) => { clearTimeout(timer); reject(error); });
     child.on("close", (code) => {
       clearTimeout(timer);
-      if (overflow) return reject(new Error("Git output exceeded its buffer limit."));
-      if (code === 0) return resolve(stdout.trim());
+      if (received > maxBuffer) return reject(new Error("Git output exceeded its buffer limit."));
+      if (code === 0) return resolve(Buffer.concat(stdout).toString().trim());
       // Keep Git's own reason: its fatal or error lines, else its first line.
       const lines = stderr.split("\n").map((line) => line.trim()).filter(Boolean);
       const reason = lines.filter((line) => /^(fatal|error):/.test(line)).join(" ") || lines[0];
