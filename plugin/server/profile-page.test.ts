@@ -7,7 +7,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 test("one profile at a time: selector, default, overview, resources and its mounts", async (t) => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   t.mock.module("react-native", { namedExports: { Text: "text", View: "view", Pressable: "button", StyleSheet: { create: (styles: unknown) => styles } } });
-  t.mock.module("@getpaseo/plugin/client/ui", { namedExports: { Icon: "icon", TextInput: "input", ScrollView: "scroll", SettingsSelect: "select" } });
+  t.mock.module("@getpaseo/plugin/client/ui", { namedExports: { Icon: "icon", TextInput: "input", ScrollView: "scroll", Select: "select", SettingsSelect: "settings-select" } });
   const reads: unknown[] = [];
   t.mock.module("@getpaseo/plugin/client", { namedExports: {
     useRpc: () => async (request: unknown) => { reads.push(request); return { required: [], optional: [], editable: false, warm: false }; },
@@ -45,14 +45,14 @@ test("one profile at a time: selector, default, overview, resources and its moun
   const dropdown = () => view.root.findAllByType("select" as ElementType);
   const [select] = dropdown();
   assert.ok(select);
-  assert.equal(select.props.label, "Profile");
+  assert.equal(select.props.title, "Profile");
   assert.equal(select.props.disabled, false);
   assert.deepEqual(select.props.options, [
     { label: "Pod", value: '["lab","standard"]' },
     { label: "Pod (+ Docker)", value: '["lab","docker"]' },
   ]);
   assert.equal(select.props.value, '["lab","docker"]');
-  assert.equal(select.parent?.props.style.width, "100%");
+  assert.equal(select.parent?.props.style.flexShrink, 1);
   const title = view.root.findAllByProps({ role: "heading" }).find(({ children }) => children[0] === "Profiles");
   assert.ok(title);
   const header = title.parent!.parent!.parent!;
@@ -61,6 +61,8 @@ test("one profile at a time: selector, default, overview, resources and its moun
   assert.ok(headingGroup && typeof headingGroup !== "string");
   assert.ok(actions && typeof actions !== "string");
   assert.equal(actions.props.style.marginLeft, "auto");
+  assert.equal(headingGroup.props.style.flexWrap, "wrap");
+  assert.equal(select.parent?.parent, headingGroup);
   const [toolbar] = actions.children;
   assert.ok(toolbar && typeof toolbar !== "string");
   assert.equal(toolbar.props.style.flexWrap, "wrap");
@@ -79,7 +81,7 @@ test("one profile at a time: selector, default, overview, resources and its moun
   assert.match(display(), /"MCP relay"/);
   assert.doesNotMatch(display(), /Unset/);
   // Switching shows only that profile, and is remembered.
-  await act(async () => select.props.onValueChange('["lab","standard"]'));
+  await act(async () => select.props.onValueChange({ value: '["lab","standard"]' }));
   assert.equal(dropdown()[0]?.props.value, '["lab","standard"]');
   assert.match(display(), /"Pod".*"standard".*"Default sandbox"/);
   assert.match(display(), /"Main".*"250m \/ 2"/);

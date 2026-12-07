@@ -19,6 +19,8 @@ test("Pods shows standby, assignments and setup, lifecycle state, and partial in
       { name: "used-pod", namespace: "docker-ns", connectionId: "lab", connectionName: "Lab",
         controller: "docker", profile: "docker", warmPool: false, state: "terminated", phase: "Failed",
         workspace: { name: "Docker workspace", setup: "done" } },
+      { name: "no-phase-pod", namespace: "standard-ns", connectionId: "lab", connectionName: "Lab",
+        controller: "standard", profile: "standard", warmPool: false, state: "unknown", phase: "" },
     ],
     preparations: [{
       reservationId: "a".repeat(32), connectionId: "lab", connectionName: "Lab",
@@ -45,14 +47,24 @@ test("Pods shows standby, assignments and setup, lifecycle state, and partial in
       "test · standard", "Setup pending", "Pod inventory unavailable for Lab · alternate."]) {
       assert.ok(display.includes(label), label);
     }
-    for (const [badge, phase] of [["Ready", "Running"], ["Starting", "Pending · ContainerCreating"], ["Terminated", "Failed"]]) {
-      const cell = view.root.findAllByProps({ role: "cell" }).find((node) =>
-        node.findAllByType("text" as ElementType).some(({ children }) => children.includes(phase)));
-      assert.ok(cell, phase);
-      assert.equal(cell.props.style.flexDirection, "row");
-      assert.ok(cell.props.style.gap > 0);
-      assert.deepEqual(cell.findAllByType("text" as ElementType).map(({ children }) => children.join("")), [badge, phase]);
+    const badgeRow = (name: string) => {
+      const row = view.root.findAllByProps({ role: "row" }).find((node) =>
+        node.findAllByType("text" as ElementType).some(({ children }) => children.includes(name)));
+      assert.ok(row, name);
+      return row;
+    };
+    for (const [name, badge, phase] of [["ready-pod", "Ready", "Running"], ["warm-pod", "Starting", "Pending"],
+      ["used-pod", "Terminated", "Failed"]]) {
+      const row = badgeRow(name);
+      const readiness = row.findAllByProps({ label: badge })[0];
+      const kubernetesPhase = row.findAllByProps({ label: phase, tone: "muted" })[0];
+      assert.ok(readiness && kubernetesPhase, name);
+      assert.equal(readiness.parent, kubernetesPhase.parent);
+      assert.equal(readiness.parent?.props.style.flexDirection, "row");
     }
+    assert.equal(badgeRow("warm-pod").findAllByProps({ label: "ContainerCreating" }).length, 0);
+    assert.deepEqual(badgeRow("no-phase-pod").findAll((node) => typeof node.props.label === "string")
+      .map((node) => node.props.label), ["Unknown"]);
     const rows = view.root.findAllByProps({ role: "row" }).map((row) => JSON.stringify(
       row.findAllByType("text" as ElementType).map(({ children }) => children),
     ));

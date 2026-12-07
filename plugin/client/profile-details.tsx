@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { StyleSheet, Text, View } from "react-native";
-import { Icon, ScrollView, SettingsSelect } from "@getpaseo/plugin/client/ui";
+import { Icon, ScrollView, Select } from "@getpaseo/plugin/client/ui";
 import { displayLabel, type SandboxProfile } from "../shared/contracts.js";
 import type { Configuration, NamedConnection } from "../shared/settings.js";
 import { Badge, Button, Card, type Theme } from "./components.js";
@@ -44,51 +44,45 @@ export function ProfilePage({ theme, rows, config, revision, disabled, defaultPi
   const [selection, setSelection] = useState<string | undefined>(recall);
   const [refreshToken, setRefreshToken] = useState(0);
   const selected = rows.find((row) => keyOf(row) === selection) ?? rows.find((row) => isDefault(row, config)) ?? rows[0];
+  const optionLabel = (row: Row) =>
+    `${displayLabel(row.profile)}${config.connections.length > 1 ? ` · ${row.connection.name}` : ""}`;
+  const picker = selected && rows.length > 1 && <Select title="Profile" icon="Layers"
+    value={keyOf(selected)} disabled={disabled}
+    options={rows.map((row) => ({ value: keyOf(row), label: optionLabel(row) }))}
+    onValueChange={({ value }) => { setSelection(value); remember(value); }} />;
   const actions = <View style={styles.toolbar}>
     <View style={styles.defaultPicker}>{defaultPicker}</View>
     {selected && <Button theme={theme} label="Refresh" icon="RefreshCw" disabled={disabled}
       onPress={() => { onRefresh(); setRefreshToken((token) => token + 1); }} />}
   </View>;
   return (
-    <Card theme={theme} icon="Layers" title="Profiles" headerActions={actions}>
-      {selected && <ProfileDetails theme={theme} rows={rows} selected={selected}
-        showConnection={config.connections.length > 1} revision={revision} disabled={disabled}
-        refreshToken={refreshToken} onSelect={(value) => { setSelection(value); remember(value); }} />}
+    <Card theme={theme} icon="Layers" title="Profiles" headerControl={picker} headerActions={actions}>
+      {selected && <ProfileDetails theme={theme} selected={selected} label={optionLabel(selected)}
+        revision={revision} refreshToken={refreshToken} />}
       {children}
     </Card>
   );
 }
 
-function ProfileDetails({ theme, rows, selected, showConnection, revision, disabled, refreshToken, onSelect }: {
+function ProfileDetails({ theme, selected, label, revision, refreshToken }: {
   theme: Theme;
-  rows: Row[];
   selected: Row;
-  showConnection: boolean;
+  label: string;
   revision: string | null;
-  disabled: boolean;
   refreshToken: number;
-  onSelect(value: string): void;
 }) {
   const { connection, profile } = selected;
   const text = { color: theme.colors.foregroundMuted, fontSize: 13, lineHeight: 19 };
   const strong = { color: theme.colors.foreground, fontSize: 13, lineHeight: 19 };
   const heading = { color: theme.colors.foreground, fontSize: 15, fontWeight: "600" as const };
   const border = { borderColor: theme.colors.border };
-  const optionLabel = (row: Row) =>
-    `${displayLabel(row.profile)}${showConnection ? ` · ${row.connection.name}` : ""}`;
   const controller = profile.controller ?? connection.name;
 
   return (
     <View style={styles.page}>
-      {rows.length > 1 && <View style={styles.profilePicker}>
-        <SettingsSelect label="Profile" value={keyOf(selected)} disabled={disabled}
-          options={rows.map((row) => ({ value: keyOf(row), label: optionLabel(row) }))}
-          onValueChange={onSelect} />
-      </View>}
-
       <View style={styles.section}>
         <View style={styles.titleRow}>
-          <Text role="heading" style={[heading, { fontSize: 18 }]}>{optionLabel(selected)}</Text>
+          <Text role="heading" style={[heading, { fontSize: 18 }]}>{label}</Text>
           <Text style={text}>{profile.id}</Text>
           {profile.privileged && <Badge theme={theme} label="Privileged" tone="warning" alignSelf="center" />}
         </View>
@@ -138,7 +132,6 @@ function ProfileDetails({ theme, rows, selected, showConnection, revision, disab
 
 const styles = StyleSheet.create({
   page: { gap: 22, minWidth: 0 },
-  profilePicker: { width: "100%" },
   toolbar: {
     flexDirection: "row", alignItems: "flex-start", justifyContent: "flex-end",
     flexWrap: "wrap", gap: 12, maxWidth: "100%",

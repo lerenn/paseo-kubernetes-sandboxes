@@ -23,6 +23,8 @@ test("mounts show required paths and approved add and remove controls with recre
       container: "main", access: "rw", link: true, kind: "session", group: "Claude", sandbox: "/home/paseo/.claude/projects" },
     { label: "mcp-relay", source: "secret paseo-mcp-ca", destination: "/mcp-trust", container: "mcp-relay",
       access: "ro", kind: "internal", group: "Internal", sandbox: "/mcp-trust" },
+    { label: "Local cache", source: "emptyDir cache", destination: "/cache", container: "main",
+      access: "rw", kind: "internal", group: "Internal", sandbox: "/cache" },
   ] }, "/home/paseo").required;
   const optional = { id: "samples", claimName: "data", subPath: "fixtures", mountPath: "/home/paseo/mounts/fixtures",
     access: "ro", revision: "a".repeat(64) };
@@ -94,9 +96,13 @@ test("mounts show required paths and approved add and remove controls with recre
   assert.deepEqual(reads, [target]);
   const table = view.root.findByProps({ role: "table" });
   const headers = table.findAllByProps({ role: "columnheader" }).map(({ children }) => children[0]);
-  assert.deepEqual(headers, ["Group", "Mount", "Daemon", "Sandbox", "Requirement", "Actions"]);
+  assert.deepEqual(headers, ["Group", "Mount", "Daemon", "Sandbox", "Storage", "Requirement", "Actions"]);
   assert.match(display(), /▸ Claude.*2 mounts · 1 read-only/);
-  assert.doesNotMatch(display(), /PVC|secret|Base:|mcp-trust|\/home\/paseo\/\.claude\/projects/);
+  const claude = view.root.findAllByProps({ accessibilityLabel: "Expand Claude mounts" })[0]!;
+  assert.ok(claude.findAllByProps({ label: "Shared PVC", tone: "accent" }).length > 0);
+  assert.ok(claude.findAllByProps({ label: "Session PVC", tone: "accent" }).length > 0);
+  assert.doesNotMatch(display(), /"NFS"|"Pod-local"|"Secret"/);
+  assert.doesNotMatch(display(), /PVC home|secret paseo|Base:|mcp-trust|\/home\/paseo\/\.claude\/projects/);
   const scroll = view.root.findByType("scroll" as ElementType);
   assert.equal(scroll.props.horizontal, true);
   assert.equal(scroll.findByProps({ role: "table" }), table);
@@ -118,7 +124,10 @@ test("mounts show required paths and approved add and remove controls with recre
   // Internals only behind the toggle, with the Container column then shown.
   await press("Show internal mounts");
   await settled(/Internal/);
-  assert.match(display(), /\/mcp-trust/);
+  assert.match(display(), /"Secret".*"Pod-local"/);
+  await press("Expand Internal mounts");
+  await settled(/\/mcp-trust/);
+  assert.match(display(), /\/cache/);
   assert.match(display(), /"Container"/);
   await press("Hide internal mounts");
   assert.match(display(), /Optional · Available/);
