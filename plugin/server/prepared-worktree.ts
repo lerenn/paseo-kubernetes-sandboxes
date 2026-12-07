@@ -5,7 +5,7 @@ import { basename, dirname, join } from "node:path";
 import type { PluginWorktreeCreateInput } from "@getpaseo/plugin/server";
 import { knowRepository, runSafeGit } from "./safe-git.js";
 import { prepareGitProtection } from "./git.js";
-import { verifyBaseOnOrigin, verifyCheckout } from "./verify-checkout.js";
+import { UnsupportedCheckoutConversion, verifyBaseOnOrigin, verifyCheckout } from "./verify-checkout.js";
 import { checkPreparedSubmodules, checkWarmSubmoduleOrigins, prepareSubmodules, removePreparedSubmodules, type PreparedSubmodule, type WarmSubmodulePolicy } from "./warm-checkout.js";
 
 // Prepared checkouts for New workspace.
@@ -748,8 +748,13 @@ export function createReservationStore(worktreesBase: string, options: {
         await save(r);
         lifecycle("reservation", "ready", { reservationId }, { since });
         return { ...r };
-      } catch {
-        lifecycle("reservation", "failed", { reservationId }, { since });
+      } catch (error) {
+        const identity = { reservationId, connectionId: pool?.connectionId, profile: pool?.profile };
+        if (error instanceof UnsupportedCheckoutConversion) {
+          lifecycle("reservation", "ineligible", identity, { since, reason: "checkout-conversion" });
+        } else {
+          lifecycle("reservation", "failed", identity, { since });
+        }
         await retire(r);
       }
     },
