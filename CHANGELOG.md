@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.9.2
+
+- Group profile controls and improve the profile overview and resource tables.
+- Add a Pods tab with pod lifecycle and warm-pool status for authorized profiles. Deploy the Gateway and controllers before updating the plugin.
+
 ## v0.9.1
 
 - Organize the Go controller and Gateway as separate services in one root Go module and remove the retired Node.js controller.
