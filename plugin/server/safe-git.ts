@@ -262,7 +262,13 @@ async function overrides(cwd: string, location: string[], allowProtocols: readon
   // including empty values that reset the helper list for matching URLs.
   out.push("-c", "credential.helper=", ...trusted.filter(({ lower }) => /^credential\.(?:.+\.)?helper$/.test(lower))
     .flatMap(({ key, value }) => ["-c", `${key}=${value}`]));
-  if (isolatedConfig) out.push("-c", "http.followRedirects=false");
+  if (isolatedConfig) {
+    // Path-aware daemon helpers need the same lookup context after system/global config is hidden.
+    // Preserve trusted URL scopes and their order without importing the rest of the config.
+    out.push(...trusted.filter(({ lower }) => /^credential\.(?:.+\.)?usehttppath$/.test(lower))
+      .flatMap(({ key, value }) => ["-c", `${key}=${value}`]));
+    out.push("-c", "http.followRedirects=false");
+  }
   for (const name of allowProtocols) out.push("-c", `protocol.${name}.allow=always`);
   // TLS trust from the daemon's own configuration, else the system bundle; environment beats any file.
   const caInfo = trusted.filter(({ lower }) => lower === "http.sslcainfo").at(-1)?.value ?? systemBundle;
