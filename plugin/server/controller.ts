@@ -168,6 +168,12 @@ export const getSandboxFailure = async (c: Connection, workspaceId: string) => {
 };
 export const stopSandbox = (c: Connection, workspaceId: string) => call(c, "DELETE", sandboxPath(workspaceId));
 
+export class SandboxProvisioningPending extends Error {
+  constructor() {
+    super("The sandbox is still provisioning. When it shows ready, use the launch retry for your original message.");
+  }
+}
+
 // Creates the sandbox if needed and waits until it is ready (the Gateway answers immediately).
 export async function ensureSandbox(
   c: Connection & { profile: string; privileged?: boolean },
@@ -188,7 +194,7 @@ export async function ensureSandbox(
   };
   for (;;) {
     const remaining = deadline - Date.now();
-    if (remaining <= 0) throw new Error("The sandbox is still starting. Try again in a moment.");
+    if (remaining <= 0) throw new SandboxProvisioningPending();
     const response = await call<{ sandbox: SandboxStatus; start?: unknown }>(c, "PUT", sandboxPath(workspaceId), body, Math.min(remaining, 15_000));
     const { sandbox } = response;
     // The request that started the sandbox says whether it claimed a warm pod (newer controllers; older ones omit it).
@@ -210,7 +216,7 @@ export async function ensureSandbox(
       // With the submodules the pod mounts writable, when the controller reports them.
       return start || sandbox.gitSubmodules ? { ...start, ...(sandbox.gitSubmodules && { gitSubmodules: sandbox.gitSubmodules }) } : undefined;
     }
-    if (Date.now() + intervalMs > deadline) throw new Error("The sandbox is still starting. Try again in a moment.");
+    if (Date.now() + intervalMs > deadline) throw new SandboxProvisioningPending();
     await new Promise((r) => setTimeout(r, intervalMs));
   }
 }

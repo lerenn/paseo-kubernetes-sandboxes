@@ -83,14 +83,16 @@ if (options.setupState) {
     let record;
     try { record = JSON.parse(readFileSync(options.setupState, "utf8")); } catch { record = undefined; }
     if (record?.state === "done") break;
-    if (record?.state === "failed") fail(record.message || "workspace setup failed", 1);
+    if (record?.state === "failed") fail(record.provisioning ? "sandbox provisioning failed; retry from Kubernetes Sandbox → Workspaces"
+      : "workspace setup failed; retry from Kubernetes Sandbox → Workspaces", 1);
     const elapsed = Math.round((Date.now() - (Date.parse(record?.startedAt) || started)) / 1000);
     if (Date.now() - started >= limit) {
-      fail(`workspace setup is still running (${elapsed} s). Retry, or send your message again, when the workspace shows Ready.`, 1);
+      const phase = record?.provisioning ? "sandbox provisioning" : "workspace setup";
+      fail(`${phase} is still running (${elapsed} s). When the sandbox is ready, use the launch retry for your original message.`, 1);
     }
     if (Date.now() - said >= 15_000) {
       said = Date.now();
-      process.stderr.write(`Kubernetes Sandbox: workspace setup in progress (${elapsed} s)… this starts when it finishes.\n`);
+      process.stderr.write(`Kubernetes Sandbox: ${record?.provisioning ? "sandbox provisioning" : "workspace setup"} in progress (${elapsed} s)…\n`);
     }
     await new Promise((resolve) => setTimeout(resolve, 1000));
   }

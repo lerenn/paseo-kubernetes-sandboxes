@@ -652,6 +652,14 @@ export function createReservationStore(worktreesBase: string, options: {
       if (r.pendingError) throw new Error(`This workspace could not be moved to its base commit (${r.pendingError}).`);
     },
 
+    // Observe the recorded checkout without starting a move or retry.
+    async checkoutStatus(cwd: string) {
+      await loading;
+      const paths = await pathsOf(cwd);
+      const entry = [...reservations.values()].find((r) => r.phase === "claimed" && r.pending && contains(r, paths));
+      if (entry) return entry.pendingError ? "failed" as const : "moving" as const;
+    },
+
     // True while the workspace containing `cwd` is a claimed checkout still being moved to its base.
     async pendingFor(cwd: string) {
       const paths = await pathsOf(cwd);

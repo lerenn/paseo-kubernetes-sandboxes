@@ -1,9 +1,9 @@
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { podsList, controllerCheck, executionOptions, prepareCheckout, prepareSettingsSave, profileMounts, readProfileMounts, setProfileMount, sandboxRestarts, sandboxStop, workspaceSetupRetry, workspaceSetupStatus, workspacesList, type SandboxState, type WorkspaceSetup } from "./shared/contracts.js";
+import { podsList, controllerCheck, executionOptions, prepareCheckout, prepareSettingsSave, profileMounts, readProfileMounts, setProfileMount, sandboxRestarts, sandboxStop, workspaceSetupRetry, workspaceSetupStatus, workspaceLaunchStatus, workspacesList, type SandboxState, type WorkspaceSetup } from "./shared/contracts.js";
 import { isConfigured, workspaceRoute, sandboxSettings, type Configuration } from "./shared/settings.js";
-import { call, getSandbox, getSandboxFailure, health, profiles, stopSandbox, type SandboxStatus } from "./server/controller.js";
+import { call, getSandbox, getSandboxFailure, health, profiles, SandboxProvisioningPending, stopSandbox, type SandboxStatus } from "./server/controller.js";
 import { createCrashRecovery } from "./server/crash-recovery.js";
 import { serveEnsureSocket } from "./server/ensure-socket.js";
 import { clearEnsureSocket, setEnsureSocket } from "./server/launch.js";
@@ -154,6 +154,16 @@ export default function contribute(server: PluginServerContext) {
   // A launch the controller served ends a kept crash shown on the badge.
   const ensured = (workspaceId: string) => crashRecovery.launched(workspaceId);
 
+  const provisioning = new Map<string, number>();
+  function trackProvisioning(workspaceId: string) {
+    provisioning.set(workspaceId, (provisioning.get(workspaceId) ?? 0) + 1);
+    return () => {
+      const remaining = (provisioning.get(workspaceId) ?? 1) - 1;
+      if (remaining > 0) provisioning.set(workspaceId, remaining);
+      else provisioning.delete(workspaceId);
+    };
+  }
+
   async function launch(input: LaunchInput, paseo: PaseoApi,
     { gate = true, withSetup = true, timeoutMs = 25_000, replaceStale = false } = {}) {
     recoveryApi = paseo;
@@ -162,7 +172,13 @@ export default function contribute(server: PluginServerContext) {
     // read or remove the workspace, so they are not held back (a failed workspace can be archived).
     // The gate and the sandbox start share Paseo's 30-second hook budget.
     const started = Date.now();
-    if (gate && !input.reuseOnly && !input.allowUnassigned) await reservations.awaitReady(input.cwd, 10_000);
+    if (gate && !input.reuseOnly && !input.allowUnassigned) {
+      try {
+        await reservations.awaitReady(input.cwd, 10_000);
+      } catch {
+        throw new Error("The checkout is unavailable. Check workspace progress before retrying the launch.");
+      }
+    }
     const startTimeoutMs = () => Math.max(1_000, timeoutMs - (Date.now() - started));
     if (!input.workspaceId) return undefined;
     const workspaceId = input.workspaceId;
@@ -171,7 +187,8 @@ export default function contribute(server: PluginServerContext) {
     const setup = withSetup ? (budgetMs: number) => setupGate.check(workspaceId, {
       budgetMs, ...(input.provider !== undefined && input.provider !== "claude" && { waitSeconds: shortWaitSeconds }),
     }) : undefined;
-    const options = { startTimeoutMs: startTimeoutMs(), ...(setup && { setup }), replaceStale };
+    const options = { startTimeoutMs: startTimeoutMs(), ...(setup && { setup }), replaceStale,
+      provisioning: () => trackProvisioning(workspaceId) };
     routingOperations++;
     try {
       if (save && save.expires > Date.now() && (await settings.read()).revision === save.revision) {
@@ -260,6 +277,22 @@ export default function contribute(server: PluginServerContext) {
     const entries = await paseo.workspaces.list().then(({ entries }) => entries, () => []);
     return listPods(config, entries, setupSummary);
   });
+  async function workspaceProgress(config: Configuration, id: string, cwd: string) {
+    const route = workspaceRoute(config, id);
+    if (!route) return { sandbox: "absent" as const };
+    const [sandbox, checkout, setup] = await Promise.all([
+      isConfigured(route.connection) ? getSandbox(route.connection, id).then(state, () => "unknown" as const) : "unknown" as const,
+      reservations.checkoutStatus(cwd).catch(() => undefined),
+      setupSummary(id),
+    ]);
+    return { sandbox: sandbox === "absent" && provisioning.has(id) ? "starting" as const : sandbox, checkout, setup };
+  }
+  server.handle(workspaceLaunchStatus, async ({ workspaceId }, { paseo }) => {
+    const workspace = await paseo.workspaces.ref(workspaceId).refresh();
+    if (!workspace) return { sandbox: "unknown" as const };
+    const config = withWorkspaceExecution(await configuration(), [workspace]);
+    return workspaceProgress(config, workspaceId, workspace.workspaceDirectory ?? workspace.projectRootPath);
+  });
   server.handle(workspacesList, async (_, { paseo }) => {
     const c = await configuration();
     const list = await paseo.workspaces.list();
@@ -267,17 +300,13 @@ export default function contribute(server: PluginServerContext) {
     const rows = await Promise.all(
       list.entries.map(async (w) => {
         const route = workspaceRoute(effective, w.id);
-        const sandbox = route
-          ? isConfigured(route.connection)
-            ? await getSandbox(route.connection, w.id).then(state, () => "unknown" as const)
-            : "unknown" as const
-          : "absent" as const;
+        const directory = w.workspaceDirectory ?? w.projectRootPath;
+        const progress = await workspaceProgress(effective, w.id, directory);
         const choice = executionChoice.safeParse(w.metadata?.[executionKey]);
         return {
-          id: w.id, name: w.name, title: w.title ?? undefined, directory: w.workspaceDirectory ?? w.projectRootPath, sandbox,
+          id: w.id, name: w.name, title: w.title ?? undefined, directory, ...progress,
           assignedProfile: route?.workspace.profile, assignedPrivilege: route?.workspace.privileged,
           assignedConnection: route?.connection.id, createdWithProfile: choice.success && choice.data !== "local",
-          setup: await setupSummary(w.id),
         };
       }),
     );
@@ -285,7 +314,10 @@ export default function contribute(server: PluginServerContext) {
   });
   const setupSummary = async (workspaceId: string): Promise<WorkspaceSetup | undefined> => {
     const recorded = await setupGate.status(workspaceId);
-    return recorded && { state: recorded.state, startedAt: recorded.startedAt, ...(recorded.message && { message: recorded.message }) };
+    return recorded && { state: recorded.state, startedAt: recorded.startedAt, ...(recorded.provisioning && { provisioning: true }),
+      ...(recorded.state === "failed" && { message: recorded.provisioning
+        ? "Worktree setup finished. Retry sandbox provisioning."
+        : "Worktree setup could not finish. Check the setup configuration before retrying." }) };
   };
   server.handle(workspaceSetupStatus, async ({ workspaceId }) => ({ setup: await setupSummary(workspaceId) }));
   server.handle(workspaceSetupRetry, async ({ workspaceId }, { paseo }) => {
@@ -294,6 +326,11 @@ export default function contribute(server: PluginServerContext) {
     const workspace = await paseo.workspaces.ref(workspaceId).refresh();
     const cwd = workspace?.workspaceDirectory;
     if (!workspace || !cwd) throw new Error("Workspace is unavailable.");
+    try {
+      await reservations.awaitReady(cwd, 10_000);
+    } catch {
+      throw new Error("The checkout could not reach its base. Repair or recreate the workspace before retrying setup.");
+    }
     const job = await setupJob(withWorkspaceExecution(await configuration(), [workspace]), workspaceId, cwd);
     // No setup applies any more (or it failed only because that couldn't be told): clear the failure.
     if (!job) {
@@ -351,15 +388,21 @@ export default function contribute(server: PluginServerContext) {
     }),
     server.addHook("agent.open.before", async ({ request }, { paseo }) => {
       const notes: string[] = [];
-      const wrap = await launch({
-        workspaceId: request.workspaceId,
-        cwd: request.cwd,
-        env: request.env,
-        wrap: request.wrap,
-        allowUnassigned: request.purpose === "history",
-        provider: request.provider,
-        notes,
-      }, paseo);
+      let wrap;
+      try {
+        wrap = await launch({
+          workspaceId: request.workspaceId,
+          cwd: request.cwd,
+          env: request.env,
+          wrap: request.wrap,
+          allowUnassigned: request.purpose === "history",
+          provider: request.provider,
+          notes,
+        }, paseo);
+      } catch (error) {
+        if (error instanceof SandboxProvisioningPending) throw error;
+        throw new Error("Kubernetes Sandbox could not open the agent. Check the workspace status and Execution settings before retrying.");
+      }
       if (!wrap) return undefined;
       return { ...request, wrap, ...(notes.length && { appendSystemPrompt: [...(request.appendSystemPrompt ?? []), ...notes] }) };
     }),

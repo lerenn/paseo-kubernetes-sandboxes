@@ -1,6 +1,6 @@
 import { discoverSshFiles } from "./ssh-files.js";
 import { isConfigured, profileRequiredMessage, workspaceRoute, type Configuration } from "../shared/settings.js";
-import { ensureSandbox, getSandbox, keptFailure, profiles, stopSandbox, type SandboxFailure, type SandboxStart } from "./controller.js";
+import { ensureSandbox, getSandbox, keptFailure, SandboxProvisioningPending, profiles, stopSandbox, type SandboxFailure, type SandboxStart } from "./controller.js";
 import { credentialRevision } from "./provider-files.js";
 import { syncCredentialMirror } from "./credential-mirror.js";
 import { resolveRepo, type RepoInfo } from "./repo.js";
@@ -34,6 +34,7 @@ export type HookDeps = {
   // The controller started (or confirmed) the sandbox for this launch.
   warmLaunch?: (connectionId: string, profile: string, workspaceId: string, gitDir: string, outcome: WarmOutcome) => void;
   ensured?: (workspaceId: string) => void;
+  provisioning?: () => () => void;
 };
 
 export type LaunchInput = {
@@ -76,9 +77,10 @@ export async function wrapFor(deps: HookDeps, input: LaunchInput): Promise<Wrap 
   let repo: RepoInfo;
   try {
     repo = await (deps.repo ?? resolveRepo)(input.cwd);
-  } catch (e) {
-    throw new Error(`Kubernetes Sandbox could not read the workspace repository: ${e instanceof Error ? e.message : "unknown error"}`);
+  } catch {
+    throw new Error("Kubernetes Sandbox could not read the workspace repository.");
   }
+  let finishProvisioning: (() => void) | undefined;
   try {
     let allowed;
     const verifyPrivilege = workspace.privileged !== undefined || config.requireSandboxProfile;
@@ -138,6 +140,7 @@ export async function wrapFor(deps: HookDeps, input: LaunchInput): Promise<Wrap 
         const mounted = sandbox ? sandbox.gitSubmodules : undefined;
         return mounted && repo.git.layout === "linked" ? (repo.git.submodules ?? []).filter(({ module }) => !mounted.includes(module)) : [];
       };
+      finishProvisioning = deps.provisioning?.();
       let missing = missingFrom(logCold(await ensure()));
       deps.ensured?.(input.workspaceId);
       if (missing.length && deps.replaceStale) {
@@ -153,8 +156,11 @@ export async function wrapFor(deps: HookDeps, input: LaunchInput): Promise<Wrap 
   } catch (e) {
     const kept = keptFailure(e);
     if (kept && input.workspaceId) deps.crashKept?.(input.workspaceId, kept);
+    if (e instanceof SandboxProvisioningPending) throw e;
     // Fail the launch: running unwrapped would silently leave the sandbox.
     throw new Error(`Kubernetes Sandbox could not start the sandbox: ${e instanceof Error ? e.message : "unknown error"}`);
+  } finally {
+    finishProvisioning?.();
   }
   return buildWrap(connection, input.workspaceId, {
     ...(setup && { setup }),

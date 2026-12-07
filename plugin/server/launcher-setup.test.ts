@@ -25,17 +25,18 @@ test("the launcher waits for workspace setup, stops with its failure or a timeou
   try {
     const state = join(dir, "state.json");
     const startedAt = new Date().toISOString();
-    writeFileSync(state, JSON.stringify({ state: "failed", startedAt, message: "Workspace setup failed (exit 3)." }));
+    writeFileSync(state, JSON.stringify({ state: "failed", startedAt, message: "Workspace setup failed: arbitrary-credential" }));
     const failed = await run(dir, state, 30);
     assert.equal(failed.code, 1);
-    assert.match(failed.stderr, /Workspace setup failed \(exit 3\)/);
+    assert.match(failed.stderr, /workspace setup failed/);
+    assert.doesNotMatch(failed.stderr, /arbitrary-credential/);
     assert.equal(JSON.parse(readFileSync(state, "utf8")).touched, undefined, "nothing ran");
 
     writeFileSync(state, JSON.stringify({ state: "pending", startedAt }));
     const slow = await run(dir, state, 1);
     assert.equal(slow.code, 1);
     assert.match(slow.stderr, /setup in progress/);
-    assert.match(slow.stderr, /still running \(\d+ s\)\. Retry, or send your message again, when the workspace shows Ready/);
+    assert.match(slow.stderr, /still running \(\d+ s\)\. When the sandbox is ready, use the launch retry for your original message/);
     assert.equal(JSON.parse(readFileSync(state, "utf8")).touched, undefined, "nothing ran");
 
     const waiting = run(dir, state, 30);

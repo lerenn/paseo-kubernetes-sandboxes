@@ -4,7 +4,7 @@ import { Pressable, StyleSheet, Text, View } from "react-native";
 import { ExternalLink, Icon, Loading, ScrollView, SettingsSwitch } from "@getpaseo/plugin/client/ui";
 import { useRpc, useSettings, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { controllerCheck, prepareSettingsSave, sandboxStop, workspaceSetupRetry, workspacesList, type SandboxProfile } from "../shared/contracts.js";
-import { WorktreeSetupCard, setupLabels } from "./worktree-setup.js";
+import { WorktreeSetupCard, launchLabel } from "./worktree-setup.js";
 import {
   isConfigured, needsGatewayMigration, namedConnectionSchema, sandboxSettings, settingsSchema, standardConnectionId,
   type Configuration, type NamedConnection,
@@ -186,6 +186,25 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
     }
     return () => { current = false; };
   }, [revision, discoveryRun]);
+
+  useEffect(() => {
+    if (tab !== "workspaces" || !revision || busy) return;
+    let current = true;
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = () => {
+      timer = setTimeout(() => {
+        void list({}).then(({ workspaces }) => {
+          if (current) setRows(workspaces);
+        }, () => {
+          if (current) setRows((previous) => previous?.map((row) => ({
+            ...row, sandbox: "unknown", setup: undefined, checkout: undefined,
+          })) ?? null);
+        }).finally(() => { if (current) poll(); });
+      }, 5_000);
+    };
+    poll();
+    return () => { current = false; clearTimeout(timer); };
+  }, [tab, revision, busy, discoveryRun]);
 
   async function action(fn: () => Promise<void>, workspaceId?: string) {
     setBusy(true);
@@ -392,6 +411,7 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
                   const title = row.title?.trim() || row.name.trim() || row.directory;
                   const rowActionLabel = (label: string) => `${label} for ${title}`;
                   const hasSandbox = row.sandbox !== "absent";
+                  const phase = launchLabel(row);
                   const choices = choosing ? checks?.get(choosing.connectionId)?.profiles ?? [] : [];
                   const selected = choices.find(({ id }) => id === choosing?.profile);
                   return (
@@ -403,19 +423,16 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
                           : <Text style={text}>{row.assignedProfile ?? "Choose a profile"}</Text>}
                       </View>
                       <View role="cell" style={workspaceTable.status}>
-                        <Badge theme={theme} label={statusLabels[row.sandbox]}
-                          tone={row.sandbox === "running" ? "success" : "muted"} />
-                        {row.setup && <View style={{ gap: 6, marginTop: 6 }}>
-                          <Badge theme={theme} label={setupLabels[row.setup.state]}
-                            tone={row.setup.state === "done" ? "success" : row.setup.state === "failed" ? "warning" : "muted"} />
-                          {row.setup.state === "failed" && <>
-                            {row.setup.message && <Text selectable style={[text, { fontFamily: "monospace", fontSize: 12 }]}>{row.setup.message}</Text>}
-                            <Button theme={theme} label="Retry setup" accessibilityLabel={rowActionLabel("Retry setup")} disabled={busy}
+                        <Badge theme={theme} label={row.sandbox === "stuck" ? statusLabels.stuck : phase ?? statusLabels[row.sandbox]}
+                          tone={phase === "Sandbox ready" ? "success" : "muted"} />
+                        {row.setup?.state === "failed" && <View style={{ gap: 6, marginTop: 6 }}>
+                          {row.setup.message && <Text style={text}>{row.setup.message}</Text>}
+                          <Button theme={theme} label={row.setup.provisioning ? "Retry provisioning" : "Retry setup"}
+                              accessibilityLabel={rowActionLabel(row.setup.provisioning ? "Retry provisioning" : "Retry setup")} disabled={busy}
                               onPress={() => void action(async () => {
                                 await retrySetup({ workspaceId: row.id });
                                 setRows((await list({})).workspaces);
                               }, row.id)} />
-                          </>}
                         </View>}
                       </View>
                       <View role="cell" style={workspaceTable.actions}>

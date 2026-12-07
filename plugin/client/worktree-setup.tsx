@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Text, View } from "react-native";
-import type { WorkspaceSetup } from "../shared/contracts.js";
+import type { WorkspaceProgress, WorkspaceSetup } from "../shared/contracts.js";
 import { worktreeSetupEntry, type Configuration } from "../shared/settings.js";
 import { Badge, Button, Card, Field, type Theme } from "./components.js";
 
@@ -9,9 +9,23 @@ const entrySchema = worktreeSetupEntry;
 
 export const setupLabels: Record<WorkspaceSetup["state"], string> = {
   pending: "Setting up…",
-  done: "Ready",
+  done: "Worktree setup complete",
   failed: "Setup failed",
 };
+
+export function launchLabel(progress?: WorkspaceProgress): string | undefined {
+  if (!progress) return undefined;
+  if (progress.checkout === "failed") return "Checkout failed";
+  if (progress.checkout === "moving") return "Updating checkout…";
+  if (progress.setup?.state === "failed") return progress.setup.provisioning ? "Sandbox provisioning failed" : setupLabels.failed;
+  if (progress.setup?.state === "pending") return progress.setup.provisioning ? "Provisioning sandbox…" : setupLabels.pending;
+  if (progress.sandbox === "starting") return "Provisioning sandbox…";
+  if (progress.sandbox === "failed") return "Sandbox failed";
+  if (progress.sandbox === "running") return "Sandbox ready";
+  if (progress.sandbox === "unknown") return "Sandbox status unavailable";
+  if (progress.sandbox === "stopping") return "Sandbox stopping";
+  if (progress.sandbox === "stuck") return "Sandbox stuck stopping";
+}
 
 // The argv exactly as it runs: one quoted word per argument, no shell.
 export const argvText = (command: readonly string[]) => command.map((word) => JSON.stringify(word)).join(" ");
