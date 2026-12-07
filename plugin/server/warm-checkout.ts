@@ -157,6 +157,26 @@ async function initializeModule(parentOrigin: string, rawUrl: string, commit: st
   }
 }
 
+// A linked module can contain thousands of tiny blobs. On shared storage the time is
+// dominated by file creation, so a single checkout can time out even with cached objects.
+// Populate the initial index once and bound each write to a batch of verified paths.
+async function materializeSubmodule(checkout: string, module: string, commit: string, paths: Iterable<string>) {
+  await git(checkout, "read-tree", commit);
+  const files = [...paths].sort();
+  const batchSize = 256;
+  for (let offset = 0; offset < files.length; offset += batchSize) {
+    const input = files.slice(offset, offset + batchSize).join("\0") + "\0";
+    try {
+      await runSafeGit(checkout, ["-c", "checkout.workers=4", "-c", "checkout.thresholdForParallelism=64",
+        "checkout-index", "--index", "-z", "--stdin"], {
+        timeoutMs: 30_000, noPrograms: true, input,
+      });
+    } catch (error) {
+      throw new Error(`checkout-index failed for submodule ${module} after ${offset}/${files.length} paths.`, { cause: error });
+    }
+  }
+}
+
 export async function prepareSubmodules(r: Reservation, origin: string, gitlinks: VerifyResult["gitlinks"], prepared: PreparedSubmodule[]) {
   async function populate(root: string, parent: string | undefined, parentOrigin: string, expected: VerifyResult["gitlinks"], depth: number) {
     if (!expected.length) return;
@@ -196,15 +216,18 @@ export async function prepareSubmodules(r: Reservation, origin: string, gitlinks
       const url = await initializeModule(parentOrigin, entry.url, commit, commonDir, checkout, Boolean(existing), overrides);
       if (await realpath(commonDir) !== commonDir) throw new Error("Unexpected submodule Git location.");
       await prepareGitProtection({ root: checkout, commonDir, layout: "linked" });
-      await git(commonDir, "--git-dir", commonDir, "worktree", "add", "--detach", "--quiet", checkout, commit);
+      await git(commonDir, "--git-dir", commonDir, "worktree", "add", "--detach", "--quiet", "--no-checkout", checkout, commit);
       const pointer = (await readFile(join(checkout, ".git"), "utf8")).trim();
       const admin = pointer.slice(`gitdir: ${commonDir}/worktrees/`.length);
       if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(admin) || pointer !== `gitdir: ${commonDir}/worktrees/${admin}`) {
         throw new Error("Unexpected submodule worktree metadata.");
       }
-      prepared.push({ module, admin, checkout, commit, origin: { url, name, parent } });
       await prepareGitProtection({ root: checkout, commonDir, layout: "linked", admin });
-      const verified = await verifyCheckout({ worktree: checkout, commit, noPrograms: true });
+      const verified = await verifyCheckout({
+        worktree: checkout, commit, noPrograms: true,
+        materialize: (paths) => materializeSubmodule(checkout, module, commit, paths),
+      });
+      prepared.push({ module, admin, checkout, commit, origin: { url, name, parent } });
       await populate(checkout, module, url, verified.gitlinks, depth + 1);
     }
   }

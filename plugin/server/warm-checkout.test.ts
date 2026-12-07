@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -100,6 +100,108 @@ esac
   } finally {
     if (previous === undefined) delete process.env.GIT_SSH_COMMAND;
     else process.env.GIT_SSH_COMMAND = previous;
+    await rm(root, { force: true, recursive: true });
+  }
+});
+
+test("a many-file cached submodule is checked out in bounded batches and a failed batch never becomes claimable", async () => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), "warm-many-files-"));
+  const path = process.env.PATH;
+  const pool = { connectionId: "test", profile: "standard" };
+  const repo = join(root, "repo");
+  const source = join(root, "source");
+  const cache = join(repo, ".git", "modules", "samples");
+  const bin = join(root, "bin");
+  const counts = join(root, "counts");
+  const trace = join(root, "trace.jsonl");
+  const interrupt = join(root, "interrupt");
+  const store = createReservationStore(join(root, "worktrees"), {
+    warmSetup: (r) => warmSubmodulePolicy(undefined, r),
+    verifyOrigin: async () => "main",
+  });
+  const fileCount = 4574;
+  const sample = "cached sample".repeat(215);
+  try {
+    await mkdir(repo);
+    await mkdir(source);
+    await mkdir(bin);
+    git(repo, "init", "-qb", "main");
+    git(source, "init", "-qb", "main");
+    git(repo, "remote", "add", "origin", "git@local.example.test:audio/repo");
+    for (let offset = 0; offset < fileCount - 1; offset += 128) {
+      await Promise.all(Array.from({ length: Math.min(128, fileCount - 1 - offset) }, (_, index) =>
+        writeFile(join(source, `sample-${String(offset + index).padStart(4, "0")}`), sample)));
+    }
+    await writeFile(join(source, " leading and trailing "), "keep the Git path unchanged");
+    git(source, "add", ".");
+    git(source, "commit", "-qm", "cached module");
+    const commit = git(source, "rev-parse", "HEAD");
+    await mkdir(join(repo, ".git", "modules"));
+    git(root, "clone", "-q", "--bare", "--no-hardlinks", source, cache);
+    git(cache, "remote", "set-url", "origin", "git@local.example.test:audio/samples");
+    await writeFile(join(repo, ".gitmodules"),
+      '[submodule "samples"]\npath = samples\nurl = git@local.example.test:audio/samples\n');
+    git(repo, "add", ".gitmodules");
+    git(repo, "update-index", "--add", "--cacheinfo", `160000,${commit},samples`);
+    git(repo, "commit", "-qm", "superproject");
+
+    // Model the Lab checkout stalling if Git has to write the whole module in one invocation.
+    // The real Git binary still materializes and verifies every file for each bounded batch.
+    const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+    await writeFile(join(bin, "git"), `#!${process.execPath}
+const fs = require("node:fs");
+const { spawnSync } = require("node:child_process");
+const args = process.argv.slice(2);
+const worktree = args.indexOf("worktree");
+const cachedModule = args.includes(${JSON.stringify(cache)});
+if (cachedModule && worktree >= 0 && args[worktree + 1] === "add" && !args.includes("--no-checkout")) {
+  console.error("fatal: fixture checkout exceeded the storage write budget");
+  process.exit(124);
+}
+let input, env = process.env, stdio = "inherit";
+if (args.includes("checkout-index")) {
+  input = fs.readFileSync(0);
+  const paths = input.toString("utf8").split("\\0").filter(Boolean);
+  if (!paths.length || paths.length > 256) process.exit(124);
+  const log = ${JSON.stringify(counts)};
+  if (fs.existsSync(${JSON.stringify(interrupt)}) && fs.readFileSync(log, "utf8") !== "") {
+    console.error("fatal: fixture interrupted a later checkout batch");
+    process.exit(124);
+  }
+  fs.appendFileSync(log, paths.length + "\\n");
+  env = { ...env, GIT_TRACE2_EVENT: ${JSON.stringify(trace)} };
+  stdio = ["pipe", "inherit", "inherit"];
+}
+const result = spawnSync(${JSON.stringify(realGit)}, args, { input, stdio, env });
+process.exit(result.status ?? 1);
+`, { mode: 0o700 });
+    process.env.PATH = `${bin}:${path}`;
+    await writeFile(counts, "");
+
+    const reservation = await store.prepare("audio", repo, "main", pool);
+    assert.ok(reservation?.submodules);
+    assert.equal(reservation.phase, "ready");
+    assert.equal(reservation.submodules[0]?.commit, commit);
+    assert.equal(await readFile(join(reservation.path, "samples", " leading and trailing "), "utf8"), "keep the Git path unchanged");
+    const batches = (await readFile(counts, "utf8")).trim().split("\n").map(Number);
+    assert.ok(batches.length > 1);
+    assert.equal(batches.reduce((total, count) => total + count, 0), fileCount);
+    const events = (await readFile(trace, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+    assert.ok(events.some(({ event, argv }) => event === "child_start" && argv.includes("checkout--worker")));
+    await store.retire(reservation.id);
+
+    await writeFile(counts, "");
+    await writeFile(interrupt, "");
+    assert.equal(await store.prepare("audio", repo, "main", pool), undefined);
+    assert.ok(store.list().every((r) => r.phase !== "ready"));
+    assert.deepEqual((await readFile(counts, "utf8")).trim().split("\n").map(Number), [256]);
+    assert.equal(await store.claim({
+      kind: "branch-off", repoRoot: repo, sourceCheckout: repo, baseRef: "refs/heads/main",
+      branch: "feature", slug: "feature", path: join(root, "feature"), untrusted: false,
+    }, pool), undefined);
+  } finally {
+    if (path === undefined) delete process.env.PATH;
+    else process.env.PATH = path;
     await rm(root, { force: true, recursive: true });
   }
 });

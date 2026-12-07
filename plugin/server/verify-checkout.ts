@@ -121,8 +121,10 @@ export async function hasVerifiedGitlinks(repo: string, commit: string) {
   return [...expected.values()].some(({ mode }) => mode === "160000");
 }
 
-export async function verifyCheckout({ worktree, commit, commonDir, noPrograms, timeoutMs = 10 * 60_000 }:
-  { worktree: string; commit: string; commonDir?: string; noPrograms?: boolean; timeoutMs?: number }): Promise<VerifyResult> {
+export async function verifyCheckout({ worktree, commit, commonDir, noPrograms, materialize, timeoutMs = 10 * 60_000 }:
+  { worktree: string; commit: string; commonDir?: string; noPrograms?: boolean; timeoutMs?: number;
+    // A reserved worktree can populate files from the verified tree before we check them on disk.
+    materialize?: (paths: Iterable<string>) => Promise<void> }): Promise<VerifyResult> {
   const started = Date.now();
   if (!fullId.test(commit)) throw new Error(`${commit} is not a full commit ID.`);
   const git = (args: string[], options: Parameters<typeof runSafeGit>[2] = {}) =>
@@ -130,6 +132,7 @@ export async function verifyCheckout({ worktree, commit, commonDir, noPrograms, 
   const head = await git(["rev-parse", "--verify", "HEAD^{commit}"]);
   if (head !== commit) throw new Error(`The worktree is at ${head}, not at the verified base ${commit}; setup did not run.`);
   const { expected, format, objects } = await verifiedTree(commit, git);
+  await materialize?.(expected.keys());
   // The worktree, read directly: every file and link must be an entry with the same content and mode.
   const hashBlob = (body: Buffer) => createHash(format).update(`blob ${body.length}\0`, "latin1").update(body).digest("hex");
   const differs: string[] = [];

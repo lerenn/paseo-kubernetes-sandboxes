@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.9.7
+
+- Materialize verified warm submodule worktrees in bounded batches to handle file creation on shared storage.
+
 ## v0.9.6
 
 - Use Paseo’s adaptive dropdown to select a profile and keep its full name visible.
