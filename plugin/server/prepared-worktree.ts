@@ -225,9 +225,26 @@ export function createReservationStore(worktreesBase: string, options: {
 
   // Keeps a reserved checkout on the current commit of its base without touching its warm pod.
   // The checkout stays parked throughout, so Paseo never sees it as an existing worktree.
-  async function refresh(r: Reservation) {
+  async function refresh(r: Reservation, surge: boolean) {
     if (r.phase !== "ready") return;
-    if (!await currentWarmSetup(r).catch(() => false)) return retire(r);
+    if (surge && !await (async () => await parkedOwned(r) && await untouched(r, true))().catch(() => false)) {
+      return retire(r);
+    }
+    if (!await currentWarmSetup(r).catch(() => false)) {
+      // A moved verified base needs a new checkout. Hold the old one only
+      // while both commits still have the same trusted setup policy.
+      const warmSetup = options.warmSetup;
+      const canReplace = surge && r.setupKey && warmSetup && await (async () => {
+        const commit = await resolveCommit(r.repo, r.ref);
+        return commit !== r.commit && (await warmSetup({ ...r, commit }))?.key === r.setupKey &&
+          (await warmSetup(r))?.key === r.setupKey;
+      })().catch(() => false);
+      if (canReplace) {
+        readyUntil.delete(r.id);
+        return "replacement-needed" as const;
+      }
+      return retire(r);
+    }
     const target = await resolveCommit(r.repo, r.ref).catch(() => "");
     if (!target || target === r.commit || target === r.failedTarget) return;
     let healthy = false;
@@ -541,9 +558,9 @@ export function createReservationStore(worktreesBase: string, options: {
       else readyUntil.delete(id);
     },
 
-    refresh: (reservationId: string) => {
+    refresh: (reservationId: string, surge = false) => {
       const r = reservations.get(reservationId);
-      return r ? locked(r.id, () => refresh(r)) : Promise.resolve();
+      return r ? locked(r.id, () => refresh(r, surge)) : Promise.resolve();
     },
 
     sweepLegacy: (repo: string, workspaceDirectories: readonly string[], stateRoots: readonly string[]) =>

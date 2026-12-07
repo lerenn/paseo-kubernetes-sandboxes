@@ -725,6 +725,7 @@ func (p Profile) Info(id string) Object {
 	}
 	if warmCount > 0 {
 		result["warmPoolCount"] = warmCount
+		result["warmPoolSurge"] = true
 	}
 	return result
 }

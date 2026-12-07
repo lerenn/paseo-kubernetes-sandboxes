@@ -81,7 +81,16 @@ spec:
 {{- end }}
 {{- end }}
 {{- end }}
-{{- $config := dict "profiles" (required "Configure at least one sandbox profile." $workspaceProfiles) "principals" (required "Configure at least one controller principal." $principals) "allowDirect" (default false $controller.allowDirectMigration) | toJson }}
+{{- $warmCompatibility := $rollout.warmCompatibility }}
+{{- if $warmCompatibility }}
+  {{- if or (not $rolling) (not (kindIs "map" $warmCompatibility)) }}
+    {{- fail "controller.rollingUpdate.warmCompatibility requires rolling updates and from/to revision hashes." }}
+  {{- end }}
+  {{- if or (not (regexMatch "^[a-f0-9]{64}$" (toString $warmCompatibility.from))) (not (regexMatch "^[a-f0-9]{64}$" (toString $warmCompatibility.to))) (eq $warmCompatibility.from $warmCompatibility.to) }}
+    {{- fail "controller.rollingUpdate.warmCompatibility requires two distinct runtime revision hashes." }}
+  {{- end }}
+{{- end }}
+{{- $config := dict "warmCompatibility" $warmCompatibility "profiles" (required "Configure at least one sandbox profile." $workspaceProfiles) "principals" (required "Configure at least one controller principal." $principals) "allowDirect" (default false $controller.allowDirectMigration) | toJson }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:

@@ -19,6 +19,13 @@ type notices struct {
 }
 
 var discardReasons = map[string]string{
+	"base-changed":               "its checkout is being replaced for a newer verified base",
+	"readiness-timeout":          "the standby did not become ready before the deadline",
+	"pod-create-failed":          "the standby could not be created",
+	"reservation-assigned":       "its checkout already has an assigned pod",
+	"checkout-replaced":          "a replacement checkout and standby are ready",
+	"revision-replaced":          "a standby on the current runtime revision is ready",
+	"duplicate-standby":          "another standby already serves this reservation",
 	"reservation-gone":           "its checkout is no longer reserved on the Paseo daemon",
 	"inventory-expired":          "the Paseo daemon has not refreshed its warm pool recently",
 	"inventory-invalid":          "the Paseo daemon published an invalid warm pool",

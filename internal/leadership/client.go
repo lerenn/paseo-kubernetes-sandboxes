@@ -32,6 +32,7 @@ type Metadata struct {
 	Annotations       map[string]string `json:"annotations,omitempty"`
 	Labels            map[string]string `json:"labels,omitempty"`
 	Owners            []Owner           `json:"ownerReferences,omitempty"`
+	CreationTimestamp *time.Time        `json:"creationTimestamp,omitempty"`
 	DeletionTimestamp *time.Time        `json:"deletionTimestamp,omitempty"`
 }
 

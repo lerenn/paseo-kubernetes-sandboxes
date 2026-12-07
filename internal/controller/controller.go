@@ -69,23 +69,24 @@ type sandboxControllerClient interface {
 }
 
 type Controller struct {
-	client              sandboxControllerClient
-	store               *sessionstorage.Store
-	leader              streamLeader
-	writers             writerManager
-	opener              execstream.Opener
-	principals          map[string]Principal
-	profiles            map[string]controllerProfile
-	mounts              mountSelections
-	locks, profileLocks workspaceLocks
-	crashes             *crashTracker
-	replacements        *replacementQueue
-	notices             notices
-	releaseRevision     string
-	activityMu          sync.Mutex
-	activity            map[string]activityEntry
-	warm                *warmPool
-	logError            func(error)
+	client               sandboxControllerClient
+	store                *sessionstorage.Store
+	leader               streamLeader
+	writers              writerManager
+	opener               execstream.Opener
+	principals           map[string]Principal
+	profiles             map[string]controllerProfile
+	mounts               mountSelections
+	locks, profileLocks  workspaceLocks
+	crashes              *crashTracker
+	replacements         *replacementQueue
+	notices              notices
+	releaseRevision      string
+	warmPreviousRevision string
+	activityMu           sync.Mutex
+	activity             map[string]activityEntry
+	warm                 *warmPool
+	logError             func(error)
 }
 
 func (c *Controller) profile(principal, name string) (controllerProfile, bool) {

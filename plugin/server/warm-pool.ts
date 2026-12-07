@@ -28,7 +28,7 @@ const unboundTtlMs = 10 * 60_000;
 const claimedGraceMs = 10 * 60_000;
 const profileCacheMs = 60_000;
 
-type PoolSettings = { count: number; ssh?: SshSetting; bounds?: WarmBounds };
+type PoolSettings = { count: number; surge?: boolean; ssh?: SshSetting; bounds?: WarmBounds };
 type PoolSizing = { estimator: ReturnType<typeof createWarmSizing>; preparing: Map<string, number>; target?: number };
 
 type Target = { projectId: string; repo: string; ref: string; pool: PoolKey | null; lastUsed: number };
@@ -39,6 +39,7 @@ const targetSchema = z.object({
 const states = z.object({ reservations: z.array(z.object({
   id: z.string(), state: z.string(),
   // Why the controller replaced this reservation's warm pod (newer controllers; older ones omit it).
+  preparing: z.object({ reason: z.string(), detail: z.string().optional() }).optional(),
   replaced: z.object({ reason: z.string(), detail: z.string().optional() }).optional(),
 })) });
 const sameKey = (a: PoolKey | null, b: PoolKey | null) =>
@@ -121,7 +122,7 @@ export function createWarmPlanner(options: {
     if (cached && cached.at > Date.now() - profileCacheMs) return cached.counts;
     const counts = new Map<string, PoolSettings>((await discover(connection, 5_000))
       .filter((profile) => profile.warmPoolSizing || (profile.warmPoolCount ?? 0) > 0)
-      .map((profile) => [profile.id, { count: profile.warmPoolCount ?? 0, ssh: profile.ssh, bounds: profile.warmPoolSizing }]));
+      .map((profile) => [profile.id, { count: profile.warmPoolCount ?? 0, ssh: profile.ssh, surge: profile.warmPoolSurge, bounds: profile.warmPoolSizing }]));
     profileCache.set(connection.id, { at: Date.now(), counts });
     return counts;
   }
@@ -146,9 +147,6 @@ export function createWarmPlanner(options: {
       .filter((r) => (r.phase === "ready" || r.phase === "refreshing") && r.ref.startsWith("refs/remotes/"))
       .map((r) => [JSON.stringify([r.repo, r.ref]), { repo: r.repo, ref: r.ref }]));
     void fetcher?.tick([...fetchTargets.values()]).catch(() => undefined);
-    // Follow moved bases in place first; the warm pods mount the same paths and stay.
-    for (const r of store.list()) if (r.phase === "ready") await store.refresh(r.id).catch(() => undefined);
-    const reservations = store.list();
     const pools = new Map<string, PoolSettings & { pool: PoolKey; connection: NamedConnection }>();
     for (const connection of config.connections.filter(isConfigured)) {
       try {
@@ -157,11 +155,20 @@ export function createWarmPlanner(options: {
         }
       } catch {
         // An unreachable controller keeps its reservations until it answers again.
-        for (const r of reservations) if (r.pool?.connectionId === connection.id) {
-          pools.set(JSON.stringify([connection.id, r.pool.profile]), { pool: r.pool, count: -1, connection });
+        for (const r of store.list()) if (r.pool?.connectionId === connection.id) {
+          pools.set(JSON.stringify([connection.id, r.pool.profile]), { pool: r.pool, count: -1, ...profileCache.get(connection.id)?.counts.get(r.pool.profile), connection });
         }
       }
     }
+    // A verified base that cannot move in place is replaced alongside its old checkout.
+    const needsReplacement = new Set<string>();
+    for (const r of store.list()) if (r.phase === "ready") {
+      const pool = r.pool && pools.get(JSON.stringify([r.pool.connectionId, r.pool.profile]));
+      if (await store.refresh(r.id, pool ? pool.surge : false).catch(() => undefined) === "replacement-needed") {
+        needsReplacement.add(r.id);
+      }
+    }
+    const reservations = store.list();
     for (const key of publishFailures) if (!pools.has(key)) publishFailures.delete(key);
     const activeIds = new Set(store.list().map(({ id }) => id));
     for (const id of eligibility.keys()) if (!activeIds.has(id)) eligibility.delete(id);
@@ -193,7 +200,7 @@ export function createWarmPlanner(options: {
       if (!options.backgroundPreparation) await preparation;
     };
 
-    for (const [poolName, { pool, count, connection, ssh, bounds }] of pools) {
+    for (const [poolName, { pool, count, connection, ssh, bounds, surge }] of pools) {
       let dynamic = sizing.get(poolName);
       let targetCount = count;
       if (bounds) {
@@ -210,30 +217,47 @@ export function createWarmPlanner(options: {
         targetCount = target;
       }
       const mine = reservations.filter((r) => sameKey(r.pool, pool));
+      let wanted = 0;
+      const extra: Reservation[] = [];
       if (targetCount >= 0) {
+        let preferred = 0;
         const slots = desired(pool, targetCount);
-        // Retained checkouts are kept for inspection but no longer hold a slot.
-        const open = mine.filter((r) => r.phase === "ready" || r.phase === "preparing" || r.phase === "refreshing");
+        wanted = [...slots.values()].reduce((sum, slot) => sum + slot.count, 0);
+        const open = mine.filter((r) => ["ready", "preparing", "refreshing"].includes(r.phase));
         for (const r of open) {
           const slot = slots.get(JSON.stringify([r.repo, r.ref]));
-          if (slot && slot.count > 0) slot.count--;
-          else if (r.phase === "ready") {
-            await store.retire(r.id);
-            dynamic?.preparing.delete(r.id);
+          if (slot && slot.count > 0 && !needsReplacement.has(r.id)) {
+            slot.count--;
+            preferred++;
+          } else {
+            extra.push(r);
           }
         }
-        for (const { target, count: missing } of slots.values()) {
-          if (missing > 0) await prepareOnce(target, pool);
+        // Keep obsolete but verified standbys in the desired budget until
+        // their replacements arrive. An actual pool shrink releases excess.
+        extra.sort((a, b) => Number(podStates.get(b.id)?.state === "ready" && !needsReplacement.has(b.id)) -
+          Number(podStates.get(a.id)?.state === "ready" && !needsReplacement.has(a.id)));
+        const keep = surge ? Math.max(0, wanted - preferred) +
+          Math.min(preferred, Math.max(0, open.length - wanted)) : 0;
+        for (const r of extra.splice(keep)) {
+          if (r.phase !== "ready") continue;
+          await store.retire(r.id);
+          dynamic?.preparing.delete(r.id);
+        }
+        if (!surge || (wanted > 0 && preferred + extra.length < 2 * wanted)) {
+          for (const { target, count: missing } of slots.values()) {
+            if (missing > 0) await prepareOnce(target, pool);
+          }
         }
       }
       // Publish ready and recently claimed checkouts; the controller keeps one pod per unclaimed checkout.
       const candidates = store.list().filter((r) => sameKey(r.pool, pool) &&
-        (r.phase === "ready" || r.phase === "refreshing" || (r.phase === "claimed" && !r.released && (r.claimedAt ?? 0) > Date.now() - claimedGraceMs)));
+        (r.phase === "ready" || r.phase === "refreshing" || r.phase === "claiming" || (r.phase === "claimed" && !r.released && (r.claimedAt ?? 0) > Date.now() - claimedGraceMs)));
       // A warm pod mounts its checkout's Git metadata before any launch, so it gets the launch's checks
       // first. An unclaimed reservation's admin directory is parked.
       const published: typeof candidates = [];
       for (const r of candidates) {
-        if (r.phase === "claimed") { published.push(r); continue; }
+        if (r.phase === "claimed" || r.phase === "claiming") { published.push(r); continue; }
         const identity = { reservationId: r.id, connectionId: pool.connectionId, profile: pool.profile };
         try {
           await (options.protectGit ?? prepareGitProtection)({ root: r.path, commonDir: r.commonDir, layout: "linked", admin: r.id, parked: true });
@@ -261,11 +285,30 @@ export function createWarmPlanner(options: {
           synced = true;
           await (options.syncCredentials ?? syncCredentialMirror)().catch(() => undefined);
         }
+        // A claim may have started while checkout verification or credential sync
+        // awaited I/O. Preserve its reservation without offering another pod.
+        const latest = new Map(store.list().map((r) => [r.id, r]));
+        const verified = published.flatMap((r) => {
+          const current = latest.get(r.id);
+          return current && ["ready", "refreshing", "claiming", "claimed"].includes(current.phase) ? [current] : [];
+        });
+        const unclaimed = verified.filter((r) => r.phase === "ready" || r.phase === "refreshing");
+        const extraIds = new Set(extra.map(({ id }) => id));
+        const obsolete = extra.filter((r) => unclaimed.some(({ id }) => id === r.id));
+        const incoming = unclaimed.filter((r) => !extraIds.has(r.id)).reverse();
+        const handoffs = new Map<string, string>();
+        if (surge) {
+          const count = Math.min(obsolete.length, incoming.length, unclaimed.length - wanted);
+          for (let i = 0; i < count; i++) handoffs.set(obsolete[i]!.id, incoming[i]!.id);
+        }
         const response = states.parse(await publish(connection, {
           profile: pool.profile,
+          ...(surge && { standbyTarget: wanted }),
           credentialRevision: await (options.credentialRevision ?? credentialRevision)(pool.connectionId, pool.profile),
-          reservations: published.map((r) => ({
-            id: r.id, root: r.path, gitDir: r.commonDir, claimed: r.phase === "claimed",
+          reservations: verified.map((r) => ({
+            id: r.id, root: r.path, gitDir: r.commonDir, claimed: r.phase === "claimed" || r.phase === "claiming",
+            ...(handoffs.has(r.id) && { retireFor: handoffs.get(r.id) }),
+            ...(surge && needsReplacement.has(r.id) && { baseStale: true }),
             ...(r.submodules?.length && { submodules: r.submodules.map(({ module, admin }) => ({ module, admin })) }),
           })),
           // The same SSH files a launch would offer, so a warm pod matches it.
@@ -274,8 +317,8 @@ export function createWarmPlanner(options: {
         const identity = { connectionId: pool.connectionId, profile: pool.profile };
         if (publishFailures.delete(poolName)) lifecycle("pool", "ready", identity, { write: log });
         const reported = new Map(response.reservations.map((entry) => [entry.id, entry.state]));
-        for (const { id } of published) store.setPodReady?.(id, reported.get(id) === "ready");
-        for (const { id, state, replaced } of response.reservations) {
+        for (const { id } of published) store.setPodReady?.(id, reported.get(id) === "ready" && !needsReplacement.has(id));
+        for (const { id, state, replaced, preparing } of response.reservations) {
           const started = dynamic?.preparing.get(id);
           if (dynamic && state === "ready" && started !== undefined && published.some((r) => r.id === id && r.phase !== "claimed")) {
             dynamic.estimator.ready(started, Date.now());
@@ -284,14 +327,14 @@ export function createWarmPlanner(options: {
           if (!activeIds.has(id) && !published.some((entry) => entry.id === id)) continue;
           const reservation = { ...identity, reservationId: id };
           const previous = podStates.get(id);
-          if (replaced && !previous?.replaced) lifecycle("pool", "retry", reservation, {
-            reason: replaced.reason === "revision-mismatch" ? "revision-mismatch" : "other", write: log,
+          if ((replaced || (preparing && preparing.reason !== "pod-starting")) && !previous?.replaced) lifecycle("pool", "retry", reservation, {
+            reason: (replaced ?? preparing)?.reason === "revision-mismatch" ? "revision-mismatch" : "other", write: log,
           });
           if (state !== previous?.state && (state === "starting" || state === "ready" || state === "assigned")) {
             lifecycle("pool", state, reservation, { write: log });
           }
-          podStates.set(id, { state, replaced: Boolean(replaced) });
-          if (state === "assigned") await store.retire(id);
+          podStates.set(id, { state, replaced: Boolean(replaced || (preparing && preparing.reason !== "pod-starting")) });
+          if (state === "assigned" || (state === "retired" && handoffs.has(id))) await store.retire(id);
         }
       } catch {
         for (const { id } of published) store.setPodReady?.(id, false);

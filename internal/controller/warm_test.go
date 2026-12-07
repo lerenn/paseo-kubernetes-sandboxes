@@ -72,7 +72,7 @@ func TestWarmStandbyLookupFailureRechecksAssignment(t *testing.T) {
 			}
 			if len(lookup.selectors) != 3 ||
 				!strings.Contains(lookup.selectors[0], assignmentLabel+"="+workspace) ||
-				!strings.Contains(lookup.selectors[1], poolLabel+"="+profile+",!"+assignmentLabel) ||
+				!strings.Contains(lookup.selectors[1], poolLabel+"="+profile) ||
 				lookup.selectors[2] != lookup.selectors[0] {
 				t.Fatalf("assignment was not rechecked after standby lookup failed: %v", lookup.selectors)
 			}
@@ -87,7 +87,7 @@ type standbyLookup struct {
 }
 
 func (l *standbyLookup) ListSandboxPods(_ context.Context, selector string) ([]leadership.SandboxPod, error) {
-	if strings.Contains(selector, "!"+assignmentLabel) {
+	if strings.Contains(selector, poolLabel+"=") {
 		return []leadership.SandboxPod{l.pod}, nil
 	}
 	return nil, nil
@@ -217,5 +217,295 @@ func TestWarmMissSeparatesCapacityAndMountCompatibility(t *testing.T) {
 				t.Fatalf("outcome = %q, err = %v; want %q", outcome, err, tc.outcome)
 			}
 		})
+	}
+}
+
+type rotationClient struct {
+	pods      map[string]leadership.SandboxPod
+	created   int
+	deleted   []string
+	createErr error
+}
+
+func (f *rotationClient) ListSandboxPods(_ context.Context, selector string) ([]leadership.SandboxPod, error) {
+	var pods []leadership.SandboxPod
+	for _, pod := range f.pods {
+		if _, workspace, assignmentLookup := strings.Cut(selector, assignmentLabel+"="); assignmentLookup &&
+			pod.Metadata.Labels[assignmentLabel] != workspace {
+			continue
+		}
+		pods = append(pods, pod)
+	}
+	return pods, nil
+}
+
+func (f *rotationClient) ClaimSandbox(_ context.Context, pod *leadership.SandboxPod, labels, _ map[string]string) (*leadership.SandboxPod, error) {
+	current := f.pods[pod.Metadata.Name]
+	if current.Metadata.DeletionTimestamp != nil || current.Metadata.Labels[assignmentLabel] != "" {
+		return nil, leadership.ErrConflict
+	}
+	current.Metadata.Labels[assignmentLabel] = labels[assignmentLabel]
+	f.pods[current.Metadata.Name] = current
+	return &current, nil
+}
+
+func (f *rotationClient) DeleteSandbox(_ context.Context, pod *leadership.SandboxPod, compareVersion bool) error {
+	current := f.pods[pod.Metadata.Name]
+	if !compareVersion || current.Metadata.Labels[assignmentLabel] != "" {
+		return leadership.ErrConflict
+	}
+	now := time.Now()
+	current.Metadata.DeletionTimestamp = &now
+	f.pods[current.Metadata.Name] = current
+	f.deleted = append(f.deleted, current.Metadata.Name)
+	return nil
+}
+
+func rotationManifest(name, _ string, request map[string]json.RawMessage, _ []mountMapping) (podManifest, error) {
+	return podManifest{name: name, labels: map[string]string{}, annotations: map[string]string{
+		worktreeAnnotation: string(request["root"]), repositoryAnnotation: "", gitLayoutAnnotation: "none", sshAnnotation: "", submodulesAnnotation: "",
+	}}, nil
+}
+
+func rotationPod(manifest podManifest, id string, ready bool) leadership.SandboxPod {
+	var pod leadership.SandboxPod
+	pod.Metadata.Name = manifest.name
+	pod.Metadata.Owners = []leadership.Owner{{UID: "owner"}}
+	pod.Metadata.Annotations = manifest.annotations
+	pod.Metadata.Labels = map[string]string{
+		managedLabel: managedBy, instanceLabel: "service", principalLabel: "person", poolLabel: "standard", reservationLabel: id,
+	}
+	pod.Status.Phase = "Running"
+	if ready {
+		if err := json.Unmarshal([]byte(`{"conditions":[{"type":"Ready","status":"True"}]}`), &pod.Status); err != nil {
+			panic(err)
+		}
+	}
+	return pod
+}
+
+func rotationFixture(t *testing.T, target int, entries ...string) (*warmPool, *warmInventory, *rotationClient) {
+	t.Helper()
+	c := &Controller{
+		writers:              writerManager{serviceName: "service", serviceUID: "owner"},
+		releaseRevision:      strings.Repeat("b", 64),
+		warmPreviousRevision: strings.Repeat("a", 64),
+	}
+	f := &rotationClient{pods: map[string]leadership.SandboxPod{}}
+	w := &warmPool{client: f, controller: c, inventory: map[string]*warmInventory{},
+		report: func(*leadership.SandboxPod, string, string) {},
+		create: func(_ context.Context, manifest podManifest) (*leadership.SandboxPod, error) {
+			if f.createErr != nil {
+				return nil, f.createErr
+			}
+			pod := rotationPod(manifest, manifest.labels[reservationLabel], false)
+			f.pods[pod.Metadata.Name] = pod
+			f.created++
+			return &pod, nil
+		},
+	}
+	current := &warmInventory{
+		principal: "person", name: "standard", target: target, until: time.Now().Add(time.Minute),
+		profile:   controllerProfile{build: rotationManifest, warmCount: 8},
+		discarded: map[string]warmProblem{}, replaced: map[string]warmProblem{}, retries: map[string]warmRetry{},
+	}
+	for _, id := range entries {
+		request := map[string]json.RawMessage{"root": wireJSON("/checkouts/" + id)}
+		staged, err := rotationManifest(id, current.principal, request, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		current.reservations = append(current.reservations, reservation{id: id, request: request, staged: staged})
+	}
+	w.set(current)
+	return w, current, f
+}
+
+func rotationSeed(w *warmPool, current *warmInventory, f *rotationClient, entry reservation, old bool, ready bool) {
+	manifest, _ := rotationManifest(entry.id, current.principal, entry.request, nil)
+	version := w.controller.releaseRevision
+	if old {
+		w.controller.releaseRevision = w.controller.warmPreviousRevision
+		manifest.name += "-old"
+	}
+	revision, components, _ := w.revision(current, "")
+	w.controller.releaseRevision = version
+	manifest.annotations[poolRevision] = revision
+	for key, value := range components {
+		manifest.annotations[key] = value
+	}
+	f.pods[manifest.name] = rotationPod(manifest, entry.id, ready)
+}
+
+func rotationReconcile(t *testing.T, w *warmPool, current *warmInventory) map[string]string {
+	t.Helper()
+	states, err := w.reconcile(context.Background(), current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return states
+}
+
+func TestWarmRevisionSurgeBackoffAndClaimTakesPriority(t *testing.T) {
+	w, current, f := rotationFixture(t, 2, "one", "two")
+	for _, entry := range current.reservations {
+		rotationSeed(w, current, f, entry, true, true)
+	}
+	f.createErr = errors.New("temporary scheduler failure")
+	states := rotationReconcile(t, w, current)
+	if states["one"] != "ready" || len(f.deleted) != 0 || current.discarded["one"].Reason != "pod-create-failed" {
+		t.Fatalf("failed create: states %v, discarded %v, deletions %v", states, current.discarded, f.deleted)
+	}
+	f.createErr = nil
+	rotationReconcile(t, w, current)
+	if f.created != 0 {
+		t.Fatal("retried before backoff elapsed")
+	}
+	clear(current.retries)
+	rotationReconcile(t, w, current)
+	rotationReconcile(t, w, current)
+	if f.created != 2 || len(f.pods) != 4 || len(f.deleted) != 0 {
+		t.Fatalf("target 2: created %d with %d pods and deletions %v", f.created, len(f.pods), f.deleted)
+	}
+
+	// A stale, non-Ready replacement survives a controller restart as a
+	// Kubernetes pod, where its creation time still drives timeout handling.
+	for name, pod := range f.pods {
+		if pod.Metadata.Labels[reservationLabel] == "one" && name != "one-old" {
+			then := time.Now().Add(-warmReadyTimeout - time.Minute)
+			pod.Metadata.CreationTimestamp = &then
+			f.pods[name] = pod
+		}
+	}
+	states = rotationReconcile(t, w, current)
+	if states["one"] != "ready" || len(f.deleted) != 1 || f.deleted[0] == "one-old" || current.discarded["one"].Reason != "readiness-timeout" {
+		t.Fatalf("timeout: states %v, deletions %v, reasons %v", states, f.deleted, current.discarded)
+	}
+
+	// Two launches racing for the same checkout can consume only one of
+	// its standbys, even when both runtime versions are Ready.
+	for name, pod := range f.pods {
+		if pod.Metadata.Labels[reservationLabel] == "two" && name != "two-old" {
+			pod.Status = f.pods["two-old"].Status
+			f.pods[name] = pod
+		}
+	}
+	type result struct {
+		pod *leadership.SandboxPod
+		err error
+	}
+	results := make(chan result, 2)
+	for _, workspace := range []string{"a", "b"} {
+		go func() {
+			pod, _, _, err := w.claim(context.Background(), Request{Principal: "person", Profile: "standard"}, current.profile, workspace, current.reservations[1].staged, "")
+			results <- result{pod, err}
+		}()
+	}
+	claims := 0
+	for range 2 {
+		res := <-results
+		if res.err != nil {
+			t.Fatal(res.err)
+		}
+		if res.pod != nil {
+			claims++
+		}
+	}
+	if claims != 1 {
+		t.Fatalf("wanted one assignment, got %d", claims)
+	}
+}
+
+func TestWarmCheckoutHandoffWaitsForReadyAndAbsence(t *testing.T) {
+	w, current, f := rotationFixture(t, 1, "old", "new")
+	current.reservations[0].retireFor = "new"
+	rotationSeed(w, current, f, current.reservations[0], false, true)
+	states := rotationReconcile(t, w, current)
+	if states["old"] != "ready" || states["new"] != "starting" || len(f.pods) != 2 || len(f.deleted) != 0 {
+		t.Fatalf("unexpected preparation: states %v, deletions %v, pods %d", states, f.deleted, len(f.pods))
+	}
+	for name := range f.pods {
+		if name != "old" {
+			delete(f.pods, name)
+		}
+	}
+	rotationSeed(w, current, f, current.reservations[1], false, true)
+	for range 2 {
+		states = rotationReconcile(t, w, current)
+		if states["old"] != "retiring" || states["new"] != "ready" || len(f.deleted) != 1 {
+			t.Fatalf("expected old pod to remain in retiring state: states %v, deletions %v", states, f.deleted)
+		}
+	}
+	delete(f.pods, "old")
+	states = rotationReconcile(t, w, current)
+	if states["old"] != "retired" || len(f.pods) != 1 {
+		t.Fatalf("wanted retirement ACK at target: states %v, pods %d", states, len(f.pods))
+	}
+	current.target = 0
+	current.reservations = nil
+	rotationReconcile(t, w, current)
+	if f.created != 1 || len(f.deleted) != 2 {
+		t.Fatalf("zero target did not drain without creating: created %d, deleted %v", f.created, f.deleted)
+	}
+}
+
+func TestWarmUnsafeStandbyCannotBridgeRollout(t *testing.T) {
+	for _, tc := range []struct {
+		name, annotation, reason string
+		missing                  bool
+	}{
+		{name: "unapproved revision", annotation: "paseo.dev/rev-shape", reason: "revision-mismatch"},
+		{name: "revoked credentials", annotation: "paseo.dev/rev-credentials", reason: "revision-mismatch"},
+		{name: "changed profile policy", annotation: "paseo.dev/rev-profile", reason: "revision-mismatch"},
+		{name: "changed optional mount", annotation: "paseo.dev/rev-mounts", reason: "revision-mismatch"},
+		{name: "changed checkout mount", annotation: submodulesAnnotation, reason: "checkout-mismatch"},
+		{name: "missing reservation", missing: true, reason: "reservation-gone"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, current, f := rotationFixture(t, 1, "one")
+			entry := current.reservations[0]
+			rotationSeed(w, current, f, entry, true, true)
+			if tc.missing {
+				current.reservations = nil
+			} else {
+				f.pods["one-old"].Metadata.Annotations[tc.annotation] = "changed"
+			}
+			pod, _, _, err := w.claim(context.Background(), Request{Principal: "person", Profile: "standard"}, current.profile, "a", entry.staged, "")
+			if err != nil || pod != nil {
+				t.Fatalf("unsafe claim = %v, %v", pod, err)
+			}
+			var reason string
+			w.report = func(_ *leadership.SandboxPod, got, _ string) { reason = got }
+			rotationReconcile(t, w, current)
+			if reason != tc.reason || len(f.deleted) != 1 {
+				t.Fatalf("deletions %v for %q, want %q", f.deleted, reason, tc.reason)
+			}
+		})
+	}
+}
+
+func TestWarmClaimCanTakeLastCompatibleStandbyDuringRotation(t *testing.T) {
+	w, current, f := rotationFixture(t, 1, "one")
+	entry := current.reservations[0]
+	rotationSeed(w, current, f, entry, true, true)
+	rotationReconcile(t, w, current)
+	call := Request{Principal: "person", Profile: "standard"}
+	claimed, _, _, err := w.claim(context.Background(), call, current.profile, "first", entry.staged, "")
+	if err != nil || claimed == nil || claimed.Metadata.Name != "one-old" {
+		t.Fatalf("last Ready standby did not serve claim: %v, %v", claimed, err)
+	}
+	for name, pod := range f.pods {
+		if name != "one-old" {
+			pod.Status = claimed.Status
+			f.pods[name] = pod
+		}
+	}
+	duplicate, _, _, err := w.claim(context.Background(), call, current.profile, "second", entry.staged, "")
+	if err != nil || duplicate != nil {
+		t.Fatalf("replacement must not reuse the assigned checkout: %v, %v", duplicate, err)
+	}
+	states := rotationReconcile(t, w, current)
+	if states["one"] != "assigned" || len(f.deleted) != 1 || f.deleted[0] == "one-old" {
+		t.Fatalf("wrong post-claim reconciliation: states %v, deletions %v", states, f.deleted)
 	}
 }
