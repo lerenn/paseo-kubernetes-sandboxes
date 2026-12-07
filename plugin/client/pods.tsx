@@ -6,7 +6,7 @@ import { podsList } from "../shared/contracts.js";
 import { Badge, Button, Card, type Theme } from "./components.js";
 
 const columns = [
-  ["Pod", 320], ["Namespace", 220], ["Workspace", 220], ["Assignment", 150], ["Status", 170],
+  ["Pod", 320], ["Namespace", 220], ["Workspace", 220], ["Assignment", 150], ["Status", 190],
 ] as const;
 
 const statusLabels = {
@@ -104,10 +104,10 @@ export function PodsPage({ hostId, theme, revision, configured }: {
                     tone={pod.workspace.setup === "done" ? "success" : "warning"} />}
                 </View>
                 <Text role="cell" style={[text, { width: columns[3][1], flexGrow: 1, padding: 10 }]}>{pod.warmPool ? "Standby" : "Assigned"}</Text>
-                <View role="cell" style={{ width: columns[4][1], flexGrow: 1, padding: 10, alignItems: "flex-start", gap: 4 }}>
-                  <Badge theme={theme} label={statusLabels[pod.state]}
+                <View role="cell" style={{ width: columns[4][1], flexGrow: 1, padding: 10, flexDirection: "row", alignItems: "center", gap: 6 }}>
+                  <Badge theme={theme} label={statusLabels[pod.state]} alignSelf="center"
                     tone={pod.state === "ready" ? "success" : pod.state === "starting" || pod.state === "terminating" ? "warning" : "muted"} />
-                  <Text style={text}>{pod.reason ? `${pod.phase} · ${pod.reason}` : pod.phase}</Text>
+                  <Text style={[text, { flexShrink: 1 }]}>{pod.reason ? `${pod.phase} · ${pod.reason}` : pod.phase}</Text>
                 </View>
               </View>
             ))}

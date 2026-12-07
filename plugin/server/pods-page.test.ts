@@ -14,6 +14,8 @@ test("Pods shows standby, assignments and setup, lifecycle state, and partial in
     pods: [
       { name: "warm-pod", namespace: "standard-ns", connectionId: "lab", connectionName: "Lab",
         controller: "standard", profile: "standard", warmPool: true, state: "starting", phase: "Pending", reason: "ContainerCreating" },
+      { name: "ready-pod", namespace: "standard-ns", connectionId: "lab", connectionName: "Lab",
+        controller: "standard", profile: "standard", warmPool: true, state: "ready", phase: "Running" },
       { name: "used-pod", namespace: "docker-ns", connectionId: "lab", connectionName: "Lab",
         controller: "docker", profile: "docker", warmPool: false, state: "terminated", phase: "Failed",
         workspace: { name: "Docker workspace", setup: "done" } },
@@ -42,6 +44,14 @@ test("Pods shows standby, assignments and setup, lifecycle state, and partial in
       "used-pod", "docker-ns", "Assigned", "Terminated", "Workspace", "Docker workspace", "Setup complete", "Workspace setup · no linked pod",
       "test · standard", "Setup pending", "Pod inventory unavailable for Lab · alternate."]) {
       assert.ok(display.includes(label), label);
+    }
+    for (const [badge, phase] of [["Ready", "Running"], ["Starting", "Pending · ContainerCreating"], ["Terminated", "Failed"]]) {
+      const cell = view.root.findAllByProps({ role: "cell" }).find((node) =>
+        node.findAllByType("text" as ElementType).some(({ children }) => children.includes(phase)));
+      assert.ok(cell, phase);
+      assert.equal(cell.props.style.flexDirection, "row");
+      assert.ok(cell.props.style.gap > 0);
+      assert.deepEqual(cell.findAllByType("text" as ElementType).map(({ children }) => children.join("")), [badge, phase]);
     }
     const rows = view.root.findAllByProps({ role: "row" }).map((row) => JSON.stringify(
       row.findAllByType("text" as ElementType).map(({ children }) => children),
