@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { lifecycle, type Identity } from "./server/lifecycle-log.js";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
@@ -16,7 +18,7 @@ import { listPods } from "./server/pods.js";
 import { createWarmPlanner } from "./server/warm-pool.js";
 import { prepareWorkspaceCreation, workspaceCreationExecution } from "./server/workspace-creation.js";
 import { warmSubmodulePolicy } from "./server/warm-checkout.js";
-import { createReservationStore } from "./server/prepared-worktree.js";
+import { CheckoutWaitTimeout, createReservationStore } from "./server/prepared-worktree.js";
 import { configureSafeGit, trustFileName } from "./server/safe-git.js";
 import { checkRoutingChange } from "./server/routing.js";
 import { withDaemonPaths } from "./server/mount-view.js";
@@ -72,15 +74,11 @@ export default function contribute(server: PluginServerContext) {
     // on a worktree whose files are exactly that commit's (sandboxes can write refs and objects).
     const before = async () => {
       const commit = await runSafeGit(repo.root, ["rev-parse", "--verify", "HEAD^{commit}"], { timeoutMs: 10_000 });
-      const branch = await verifyBaseOnOrigin({ sourceCheckout, commit, ...(entry?.baseBranches && { branches: entry.baseBranches }) });
+      await verifyBaseOnOrigin({ sourceCheckout, commit, ...(entry?.baseBranches && { branches: entry.baseBranches }) });
       // A sandbox started before refs/replace was read-only could still plant replace refs; refuse them here too.
       await prepareGitProtection({ root: repo.root, commonDir: repo.gitDir ?? join(repo.root, ".git"), layout: repo.git.layout,
         ...(repo.git.layout === "linked" && { admin: repo.git.admin }) });
-      const { objects, ms } = await verifyCheckout({ worktree: repo.root, commit, commonDir: repo.gitDir ?? join(repo.root, ".git") });
-      // Which guarantee applied: in a protected branch's history (level 2), or only served by origin (level 1, "*").
-      const level = typeof branch === "string" ? `level 2, in the history of origin's ${branch}` : "level 1, fetchable from origin (baseBranches \"*\")";
-      console.log(`Kubernetes Sandbox: workspace ${workspaceId} setup base ${commit} verified (${level}); ` +
-        `${objects} objects re-hashed and the checkout matched in ${ms} ms.`);
+      await verifyCheckout({ worktree: repo.root, commit, commonDir: repo.gitDir ?? join(repo.root, ".git") });
     };
     return entry && { worktree: repo.root, sourceCheckout, entry, before };
   }
@@ -117,8 +115,7 @@ export default function contribute(server: PluginServerContext) {
     const { removed, kept } = await reservations.sweepLegacy(repo, directories,
       [paseoHome, ...(legacyConfig ? [dirname(legacyConfig)] : [])]);
     if (removed.length || kept.length) {
-      console.log(`Kubernetes Sandbox removed ${removed.length} unused v0.6 prepared checkouts and kept ${kept.length}:`,
-        kept.map(({ path, reason }) => `${path} (${reason})`).join("; "));
+      console.log(`Kubernetes Sandbox removed ${removed.length} unused legacy prepared checkouts and kept ${kept.length}.`);
     }
   }
   server.handle(prepareCheckout, async ({ projectId, ref, execution }, { paseo }) => {
@@ -172,37 +169,55 @@ export default function contribute(server: PluginServerContext) {
     // read or remove the workspace, so they are not held back (a failed workspace can be archived).
     // The gate and the sandbox start share Paseo's 30-second hook budget.
     const started = Date.now();
+    const since = performance.now();
+    const identity: Identity = { workspaceId: input.workspaceId ?? undefined, launchId: randomUUID() };
     if (gate && !input.reuseOnly && !input.allowUnassigned) {
+      const checkoutSince = performance.now();
       try {
         await reservations.awaitReady(input.cwd, 10_000);
-      } catch {
+      } catch (error) {
+        if (input.workspaceId) {
+          identity.reservationId = await reservations.reservationFor(input.cwd).catch(() => undefined);
+          lifecycle("checkout", error instanceof CheckoutWaitTimeout ? "timeout" : "failed", identity, { since: checkoutSince });
+        }
         throw new Error("The checkout is unavailable. Check workspace progress before retrying the launch.");
       }
     }
-    const startTimeoutMs = () => Math.max(1_000, timeoutMs - (Date.now() - started));
     if (!input.workspaceId) return undefined;
     const workspaceId = input.workspaceId;
-    // Claude waits for a harness that is slow to start; other providers give up after about 30 s, so
-    // their launcher stops earlier with a message saying why.
-    const setup = withSetup ? (budgetMs: number) => setupGate.check(workspaceId, {
-      budgetMs, ...(input.provider !== undefined && input.provider !== "claude" && { waitSeconds: shortWaitSeconds }),
-    }) : undefined;
-    const options = { startTimeoutMs: startTimeoutMs(), ...(setup && { setup }), replaceStale,
-      provisioning: () => trackProvisioning(workspaceId) };
+    identity.reservationId = await reservations.reservationFor(input.cwd).catch(() => undefined);
     routingOperations++;
     try {
       if (save && save.expires > Date.now() && (await settings.read()).revision === save.revision) {
         throw new Error("Kubernetes Sandbox routing is being saved. Retry the launch.");
       }
       const config = await configuration();
-      const id = input.workspaceId;
-      if (config.workspaces.some((workspace) => workspace.id === id) || config.localWorkspaces.includes(id)) {
-        return await wrapFor({ configuration: async () => config, ...options, restarted, crashKept, ensured, warmLaunch: planner.launch }, input);
+      const saved = config.workspaces.some(({ id }) => id === workspaceId) || config.localWorkspaces.includes(workspaceId);
+      const workspace = saved ? undefined : await paseo.workspaces.ref(workspaceId).refresh();
+      if (!saved && !workspace) throw new Error("Kubernetes Sandbox could not read the workspace execution route.");
+      const effective = withWorkspaceExecution(config, workspace ? [workspace] : []);
+      const tracked = Boolean(workspaceRoute(effective, workspaceId) && !input.reuseOnly && !input.allowUnassigned);
+      if (tracked) lifecycle("launch", "start", identity);
+      try {
+        const startTimeoutMs = () => Math.max(1_000, timeoutMs - (Date.now() - started));
+        // Claude waits for a harness that is slow to start; other providers give up after about 30 s, so
+        // their launcher stops earlier with a message saying why.
+        const setup = withSetup ? async (budgetMs: number) => {
+          const result = await setupGate.check(workspaceId, {
+            budgetMs, ...(input.provider !== undefined && input.provider !== "claude" && { waitSeconds: shortWaitSeconds }),
+          });
+          if (tracked && result) lifecycle("launch", "deferred", identity, { since });
+          return result;
+        } : undefined;
+        const options = { startTimeoutMs: startTimeoutMs(), ...(setup && { setup }), replaceStale,
+          identity, provisioning: () => trackProvisioning(workspaceId) };
+        const wrap = await wrapFor({ configuration: async () => effective, ...options, restarted, crashKept, ensured, warmLaunch: planner.launch }, input);
+        if (tracked && wrap) lifecycle("launch", "wrapped", identity, { since });
+        return wrap;
+      } catch (error) {
+        if (tracked) lifecycle("launch", error instanceof SandboxProvisioningPending ? "timeout" : "failed", identity, { since });
+        throw error;
       }
-      const workspace = await paseo.workspaces.ref(id).refresh();
-      if (!workspace) throw new Error("Kubernetes Sandbox could not read the workspace execution route.");
-      const effective = withWorkspaceExecution(config, [workspace]);
-      return await wrapFor({ configuration: async () => effective, ...options, restarted, crashKept, ensured, warmLaunch: planner.launch }, input);
     } finally {
       routingOperations--;
     }
@@ -338,6 +353,7 @@ export default function contribute(server: PluginServerContext) {
       return { setup: { state: "done" as const, startedAt: recorded.startedAt, message: "No worktree setup applies to this workspace." } };
     }
     // Holds launches while it runs again, like the first run. Answer once it started (or was refused).
+    lifecycle("setup", "retry", { workspaceId });
     const run = setupGate.retry(workspaceId, job, startAfterSetup(paseo, workspaceId, cwd));
     await Promise.race([run.catch(() => undefined), new Promise((resolve) => setTimeout(resolve, 2_000))]);
     const setup = await setupSummary(workspaceId);
@@ -346,6 +362,19 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(sandboxRestarts, async () => ({ restarts: crashRecovery.recentRestarts() }));
+
+  async function stopWithLog(connection: Parameters<typeof stopSandbox>[0], workspaceId: string, archive = false) {
+    const since = performance.now();
+    const reason = archive ? "archive" as const : undefined;
+    lifecycle("stop", "start", { workspaceId }, { reason });
+    try {
+      await stopSandbox(connection, workspaceId);
+      lifecycle("stop", "requested", { workspaceId }, { since, reason });
+    } catch (error) {
+      lifecycle("stop", "failed", { workspaceId }, { since, reason });
+      throw error;
+    }
+  }
 
   server.handle(sandboxStop, async ({ workspaceId, revision }, { paseo }) => {
     routingOperations++;
@@ -359,7 +388,7 @@ export default function contribute(server: PluginServerContext) {
       if (!workspace) throw new Error("Workspace is unavailable.");
       const route = workspaceRoute(withWorkspaceExecution(current.values, [workspace]), workspaceId);
       if (!route || !isConfigured(route.connection)) throw new Error("This workspace has no configured Gateway connection.");
-      await stopSandbox(route.connection, workspaceId);
+      await stopWithLog(route.connection, workspaceId);
       crashRecovery.forget(workspaceId);
       return {};
     } finally {
@@ -426,6 +455,9 @@ export default function contribute(server: PluginServerContext) {
       // Start the configured setup without holding the hook: once the checkout reached its base, before
       // anything ran in it. Launches wait for it. Registered synchronously (see createSetupGate).
       const config = configuration().then((values) => withWorkspaceExecution(values, [workspace]));
+      void reservations.reservationFor(workspace.cwd).then((reservationId) => {
+        if (reservationId) lifecycle("checkout", "assigned", { workspaceId: workspace.id, reservationId });
+      }).catch(() => undefined);
       void setupGate.schedule(workspace.id, async () => setupJob(await config, workspace.id, workspace.cwd),
         () => reservations.whenMoved(workspace.cwd), startAfterSetup(paseo, workspace.id, workspace.cwd)).catch(() => undefined);
       // Configured setup can still change the checkout. Claim after it finishes so the controller
@@ -450,7 +482,7 @@ export default function contribute(server: PluginServerContext) {
       crashRecovery.forget(workspace.id);
       const route = workspaceRoute(withWorkspaceExecution(await configuration(), [workspace]), workspace.id);
       if (!route || !isConfigured(route.connection)) return;
-      await stopSandbox(route.connection, workspace.id).catch(() => {
+      await stopWithLog(route.connection, workspace.id, true).catch(() => {
         console.error("Kubernetes Sandbox could not delete the sandbox of an archived workspace; the idle timeout will remove it.");
       });
     }),
@@ -459,7 +491,7 @@ export default function contribute(server: PluginServerContext) {
   // asks over this socket, and the same launch runs as in the hook, with all its checks.
   const ensureSocket = serveEnsureSocket(join(paseoHome, ".kubernetes-sandbox"), async ({ workspaceId, cwd }) => {
     if (!recoveryApi) throw new Error("Kubernetes Sandbox has not launched anything since the daemon started; reopen the agent.");
-    console.error(`Kubernetes Sandbox: a respawned process in workspace ${workspaceId} found no sandbox; starting it again.`);
+    lifecycle("launch", "retry", { workspaceId }, { reason: "restart" });
     await launch({ workspaceId, cwd, env: {} }, recoveryApi, { timeoutMs: 90_000 });
   }).then((socket) => {
     if (socket) setEnsureSocket(socket.path, socket.owner);

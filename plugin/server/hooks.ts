@@ -1,3 +1,4 @@
+import { lifecycle, warmMissReason, type Identity } from "./lifecycle-log.js";
 import { discoverSshFiles } from "./ssh-files.js";
 import { isConfigured, profileRequiredMessage, workspaceRoute, type Configuration } from "../shared/settings.js";
 import { ensureSandbox, getSandbox, keptFailure, SandboxProvisioningPending, profiles, stopSandbox, type SandboxFailure, type SandboxStart } from "./controller.js";
@@ -18,7 +19,8 @@ export type HookDeps = {
   sshFiles?: typeof discoverSshFiles;
   // Paseo gives hooks 30 seconds; stop waiting for a starting sandbox before that.
   startTimeoutMs?: number;
-  // The daemon log (cold starts and their reason).
+  // Lifecycle correlation and optional test sink.
+  identity?: Identity;
   log?: (message: string) => void;
   // Waits up to `budgetMs` for the workspace's daemon-side setup: nothing left to wait for, or the
   // launcher options to wait for the rest. Throws when setup failed.
@@ -111,29 +113,51 @@ export async function wrapFor(deps: HookDeps, input: LaunchInput): Promise<Wrap 
       const profile = allowed ?? await listed.catch(() => undefined);
       const ssh = profile?.ssh ? await (deps.sshFiles ?? discoverSshFiles)(profile.ssh) : undefined;
       if (repo.git.layout === "standalone") {
-        console.error(`Kubernetes Sandbox: ${repo.root} is a standalone checkout, so Git in its sandbox is read-mostly: ` +
+        console.error("Kubernetes Sandbox: the workspace has a standalone checkout, so Git in its sandbox is read-mostly: " +
           "status, log, diff and branches work, but commits and fetches fail. Use a Paseo worktree to commit from a sandbox.");
         input.notes?.push("This sandbox runs on a standalone checkout, so its Git metadata is read-mostly: status, log, " +
           "diff and switching branches work, but commits and fetches fail. Ask the user to use a Paseo worktree to commit.");
       }
-      const ensure = () => (deps.ensure ?? ensureSandbox)(
+      const ensure = (onStart: (start: SandboxStart) => void) => (deps.ensure ?? ensureSandbox)(
         privileged === undefined ? target : { ...target, privileged },
         input.workspaceId!, { root: repo.root, gitDir: repo.gitDir, git: repo.git, ...(ssh && { ssh }) },
         {
           timeoutMs: deadline - Date.now(), ...(revision ? { credentialRevision: revision } : {}),
-          ...(repo.gitDir && deps.warmLaunch && {
-            onStart: ({ warmOutcome }: SandboxStart) => {
-              if (warmOutcome) deps.warmLaunch?.(connection.id, workspace.profile!, input.workspaceId!, repo.gitDir!, warmOutcome);
-            },
-          }),
+          onStart: (start) => {
+            if (start.warmOutcome && repo.gitDir) {
+              deps.warmLaunch?.(connection.id, workspace.profile!, input.workspaceId!, repo.gitDir, start.warmOutcome);
+            }
+            onStart(start);
+          },
         },
       );
-      const logCold = (start: Awaited<ReturnType<typeof ensure>>) => {
-        if (start?.replaced) deps.restarted?.(input.workspaceId!, start.replaced);
-        if (start?.cold !== undefined) {
-          (deps.log ?? console.error)(`Kubernetes Sandbox: workspace ${input.workspaceId} (${workspace.profile}) started cold: ${start.cold}.`);
+      const ensureLogged = async () => {
+        const identity = { workspaceId: input.workspaceId!, ...deps.identity };
+        const since = performance.now();
+        lifecycle("provision", "start", identity, { write: deps.log });
+        let observed = false;
+        const reportStart = (start: SandboxStart) => {
+          observed = true;
+          if (start.replaced) {
+            deps.restarted?.(input.workspaceId!, start.replaced);
+            lifecycle("provision", "retry", { ...identity, podUid: start.replaced.podUid }, { since, reason: "restart", write: deps.log });
+          }
+          if (start.warm || start.cold !== undefined || start.warmOutcome) {
+            lifecycle("warm-claim", start.warm ? "hit" : "miss", identity, {
+              since, write: deps.log, ...(start.warm ? {} : { reason: warmMissReason(start.cold, start.warmOutcome) }),
+            });
+          }
+        };
+        try {
+          const start = await ensure(reportStart);
+          if (!observed && start) reportStart(start);
+          lifecycle("provision", "ready", identity, { since, write: deps.log });
+          return start;
+        } catch (error) {
+          lifecycle("provision", error instanceof SandboxProvisioningPending ? "timeout" : "failed", identity,
+            { since, write: deps.log });
+          throw error;
         }
-        return start;
       };
       // A submodule initialized after the sandbox started has read-only Git metadata in it.
       const missingFrom = (sandbox: Awaited<ReturnType<typeof ensure>>) => {
@@ -141,11 +165,11 @@ export async function wrapFor(deps: HookDeps, input: LaunchInput): Promise<Wrap 
         return mounted && repo.git.layout === "linked" ? (repo.git.submodules ?? []).filter(({ module }) => !mounted.includes(module)) : [];
       };
       finishProvisioning = deps.provisioning?.();
-      let missing = missingFrom(logCold(await ensure()));
+      let missing = missingFrom(await ensureLogged());
       deps.ensured?.(input.workspaceId);
       if (missing.length && deps.replaceStale) {
         await (deps.stop ?? stopSandbox)(connection, input.workspaceId);
-        missing = missingFrom(logCold(await ensure()));
+        missing = missingFrom(await ensureLogged());
       }
       if (missing.length) {
         input.notes?.push(`Git in submodule${missing.length > 1 ? "s" : ""} ${missing.slice(0, 5).map(({ module }) => module).join(", ")}` +

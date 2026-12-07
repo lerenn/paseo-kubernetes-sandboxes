@@ -1,3 +1,4 @@
+import { lifecycle } from "./lifecycle-log.js";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
@@ -169,9 +170,22 @@ export function runWorktreeSetup(
       await writeSetupState(file, state);
       return state;
     }
+    const identity = { workspaceId };
+    const since = performance.now();
     const result = recorded?.provisioning
       ? { ...recorded, state: "done" as const, message: undefined }
-      : await executeSetup({ file, worktree, sourceCheckout, entry, before, signal });
+      : await (async () => {
+        lifecycle("setup", "start", identity);
+        try {
+          const result = await executeSetup({ file, worktree, sourceCheckout, entry, before, signal });
+          const outcome = result.state === "done" ? "ready" : result.message?.startsWith("Workspace setup timed out") ? "timeout" : "failed";
+          lifecycle("setup", outcome, identity, { since });
+          return result;
+        } catch (error) {
+          lifecycle("setup", "failed", identity, { since });
+          throw error;
+        }
+      })();
     if (signal?.aborted) return result;
     let outcome = result;
     if (result.state === "done" && after) {
@@ -192,7 +206,7 @@ export function runWorktreeSetup(
     return state;
   })();
   running.set(file, run);
-  void run.finally(() => running.delete(file));
+  void run.finally(() => running.delete(file)).catch(() => undefined);
   return run;
 }
 

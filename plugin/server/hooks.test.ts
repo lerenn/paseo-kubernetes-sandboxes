@@ -210,13 +210,28 @@ test("a launch sends the current provider revision so the controller never claim
   assert.deepEqual(seen, ["c".repeat(64), undefined]);
 });
 
-test("a cold start is logged with the controller's reason; a warm claim is not", async () => {
+test("launch logs correlate warm hits and misses and omit controller text", async () => {
   const logs: string[] = [];
-  await wrapFor({ ...deps, log: (message) => logs.push(message),
-    ensure: async () => ({ cold: "the warm pod was built before its credentials/provider files changed" }) }, launch);
-  await wrapFor({ ...deps, log: (message) => logs.push(message), ensure: async () => ({ warm: true as const }) }, launch);
-  assert.equal(logs.length, 1);
-  assert.match(logs[0]!, /started cold: the warm pod was built before its credentials\/provider files changed\.$/);
+  const identity = { launchId: "launch-example", reservationId: "reservation-example" };
+  const tracked = { ...deps, identity, log: (message: string) => logs.push(message) };
+  await wrapFor({ ...tracked,
+    ensure: async (_connection, _workspace, _paths, options) => {
+      const start = { cold: "the warm claim failed (https://user:token@private.example)\nSECRET=canary" };
+      options?.onStart?.(start);
+      return start;
+    } }, launch);
+  await wrapFor({ ...tracked, identity: { ...identity, launchId: "second-launch" },
+    ensure: async () => ({ warm: true as const }) }, launch);
+  const events = logs.map((line) => JSON.parse(line));
+  assert.deepEqual(events.map(({ phase, outcome }) => [phase, outcome]),
+    [["provision", "start"], ["warm-claim", "miss"], ["provision", "ready"],
+      ["provision", "start"], ["warm-claim", "hit"], ["provision", "ready"]]);
+  assert.ok(events.every(({ workspaceId, reservationId }) => workspaceId === launch.workspaceId && reservationId === identity.reservationId));
+  assert.ok(events.slice(0, 3).every(({ launchId }) => launchId === identity.launchId));
+  assert.ok(events.slice(3).every(({ launchId }) => launchId === "second-launch"));
+  assert.equal(events[1].reason, "other");
+  assert.ok(events[2].elapsedMs >= 0);
+  assert.doesNotMatch(logs.join("\n"), /private\.example|canary|SECRET|user:token/);
 });
 
 test("a launch waits for workspace setup in its launcher, fails with it, and teardown never waits", async () => {
