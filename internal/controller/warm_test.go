@@ -509,3 +509,51 @@ func TestWarmClaimCanTakeLastCompatibleStandbyDuringRotation(t *testing.T) {
 		t.Fatalf("wrong post-claim reconciliation: states %v, deletions %v", states, f.deleted)
 	}
 }
+
+func TestWarmReconcilePreservesReadyPodDuringClaim(t *testing.T) {
+	w, current, f := rotationFixture(t, 1, "one")
+	entry := current.reservations[0]
+	rotationSeed(w, current, f, entry, false, true)
+	standby := f.pods["one"]
+	standby.Metadata.UID = "ready-pod-uid"
+	f.pods["one"] = standby
+	if states := rotationReconcile(t, w, current); states["one"] != "ready" {
+		t.Fatalf("standby was not Ready: %v", states)
+	}
+
+	// The plugin has started verifying the checkout, but assignment has not
+	// happened yet. Its next inventory must still name this reservation.
+	current.reservations[0].claimed = true
+	if states := rotationReconcile(t, w, current); states["one"] != "ready" || len(f.deleted) != 0 || f.created != 0 {
+		t.Fatalf("in-flight claim disturbed standby: states %v, deleted %v, created %d", states, f.deleted, f.created)
+	}
+	call := Request{Principal: "person", Profile: "standard"}
+	claimed, _, _, err := w.claim(context.Background(), call, current.profile, "workspace", entry.staged, "")
+	if err != nil || claimed == nil || claimed.Metadata.UID != standby.Metadata.UID {
+		t.Fatalf("claim did not reuse Ready pod %q: %v, %v", standby.Metadata.UID, claimed, err)
+	}
+
+	current.reservations = nil
+	rotationReconcile(t, w, current)
+	if len(f.deleted) != 0 {
+		t.Fatalf("omitting completed claim deleted its assigned pod: %v", f.deleted)
+	}
+}
+
+func TestWarmReconcileRemovesUnassignedPodWhenClaimHoldEnds(t *testing.T) {
+	w, current, f := rotationFixture(t, 1, "one")
+	current.reservations[0].claimed = true
+	rotationSeed(w, current, f, current.reservations[0], false, true)
+	rotationReconcile(t, w, current)
+	if len(f.deleted) != 0 {
+		t.Fatalf("in-flight standbys were discarded: %v", f.deleted)
+	}
+
+	var reason string
+	w.report = func(_ *leadership.SandboxPod, got, _ string) { reason = got }
+	current.reservations = nil
+	rotationReconcile(t, w, current)
+	if len(f.deleted) != 1 || f.deleted[0] != "one" || reason != "reservation-gone" {
+		t.Fatalf("abandoned standby cleanup: deleted %v, reason %q", f.deleted, reason)
+	}
+}

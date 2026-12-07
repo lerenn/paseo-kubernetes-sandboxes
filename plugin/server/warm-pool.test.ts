@@ -35,6 +35,58 @@ function fakeStore() {
   return { store: store as unknown as ReservationStore, reservations };
 }
 
+test("publication keeps an acknowledged claim even when it starts during reconciliation", async (t) => {
+  const { store, reservations } = fakeStore();
+  const pool = { connectionId: "lab", profile: "standard" };
+  // A claim can unpark the admin directory after the planner snapshots a Ready reservation.
+  const root = await mkdtemp(join(await realpath(tmpdir()), "claim-publication-"));
+  const repo = join(root, "repo");
+  execFileSync("git", ["init", "-qb", "main", repo]);
+  execFileSync("git", ["-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.test",
+    "commit", "-qm", "base", "--allow-empty"]);
+  const entry = (await store.prepare("project", repo, "main", pool))!;
+  const reservation = reservations.get(entry.id)!;
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  let onProtection = () => {};
+  const publications: { id: string; claimed: boolean }[][] = [];
+  const planner = createWarmPlanner({
+    store, fetcher: false, stateDirectory: join(root, "state"), intervalMs: 3_600_000,
+    configuration: async () => ({
+      connections: [{ id: "lab", name: "Lab", controllerUrl: "https://gateway.test", tokenFile: "/token", gateway: true }],
+    }) as Configuration,
+    discover: async () => [{ id: "standard", label: "Standard", privileged: false, warmPoolCount: 1 }],
+    protectGit: async () => { onProtection(); }, syncCredentials: async () => {},
+    credentialRevision: async () => "0".repeat(64),
+    publish: async (_connection, body) => {
+      const { reservations } = body as { reservations: (typeof publications)[number] };
+      publications.push(reservations.map(({ id, claimed }) => ({ id, claimed })));
+      return { reservations: reservations.map(({ id }) => ({ id, state: "ready" })) };
+    },
+  });
+  try {
+    await planner.draft("project", repo, "main", pool);
+    await planner.reconcileNow();
+    assert.ok(publications.at(-1)?.some(({ id, claimed }) => id === entry.id && !claimed));
+    onProtection = () => {
+      reservation.phase = "claiming";
+      reservation.claimHoldUntil = now + 1000;
+      onProtection = () => {};
+      throw new Error("The claim already unparked this checkout.");
+    };
+    await planner.reconcileNow();
+    assert.ok(publications.at(-1)?.some(({ id, claimed }) => id === entry.id && claimed));
+    await planner.reconcileNow();
+    assert.ok(publications.at(-1)?.some(({ id, claimed }) => id === entry.id && claimed));
+    now += 1000;
+    await planner.reconcileNow();
+    assert.ok(!publications.at(-1)?.some(({ id }) => id === entry.id), "an abandoned claim cannot keep its standby");
+  } finally {
+    await planner.stop();
+    await rm(root, { force: true, recursive: true });
+  }
+});
+
 test("each controller profile keeps warmPoolCount checkouts for its most recent targets and publishes them", async () => {
   const root = await mkdtemp(join(await realpath(tmpdir()), "planner-"));
   // Track no real provider files from the developer's home.
