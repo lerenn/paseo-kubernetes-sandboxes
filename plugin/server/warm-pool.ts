@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdir, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
 import { dirname, join, posix } from "node:path";
 import { z } from "zod";
+import type { WarmPreparation } from "../shared/contracts.js";
 import { isConfigured, type Configuration, type NamedConnection } from "../shared/settings.js";
 import { createWarmSizing, type WarmBounds, type WarmOutcome } from "./warm-sizing.js";
 import { call, profiles } from "./controller.js";
@@ -367,6 +368,16 @@ export function createWarmPlanner(options: {
     },
     // New workspace draft: project, base branch and the selected Execution.
     draft: (projectId: string, repo: string, ref: string, execution: Execution) => use(projectId, repo, ref, execution, true),
+    preparations(): WarmPreparation[] {
+      if (stopped) return [];
+      return store.list().flatMap((reservation): WarmPreparation[] => {
+        const { id, pool, phase, submodules } = reservation;
+        if (!pool) return [];
+        const status = phase === "preparing" ? (submodules ? "submodules" : "checkout")
+          : phase === "ready" && eligibility.get(id) === true && !podStates.has(id) ? "waiting" : undefined;
+        return status ? [{ reservationId: id, ...pool, status }] : [];
+      });
+    },
     // A created workspace keeps its target warm for its profile.
     created: (projectId: string, repo: string, ref: string, execution: Execution) => use(projectId, repo, ref, execution, false),
     launch(connectionId: string, profile: string, workspaceId: string, gitDir: string, outcome: WarmOutcome) {

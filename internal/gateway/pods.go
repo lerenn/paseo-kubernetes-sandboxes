@@ -3,12 +3,15 @@ package gateway
 import (
 	"encoding/json"
 	"net/http"
+	"regexp"
 	"slices"
 	"strings"
 	"unicode/utf16"
 
 	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/podspec"
 )
+
+var inventoryReservationID = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
 func (g *Gateway) listPods(w http.ResponseWriter, r *http.Request, principal Principal) error {
 	// Resolve only caller-supplied workspace IDs under this credential's saved routes.
@@ -97,6 +100,9 @@ func (g *Gateway) listPods(w http.ResponseWriter, r *http.Request, principal Pri
 				continue
 			}
 			row := keep(pod, "name", "namespace", "warmPool", "state", "phase", "reason")
+			if id, _ := stringField(pod, "reservationId"); inventoryReservationID.MatchString(id) {
+				row["reservationId"] = quoted(id)
+			}
 			row["profile"] = quoted(allowed[index].Alias)
 			row["controller"] = quoted(result.backend)
 			slot, _ := stringField(pod, "workspaceSlot")

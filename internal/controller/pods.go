@@ -11,6 +11,7 @@ type podInventoryRow struct {
 	Namespace     string `json:"namespace"`
 	Profile       string `json:"profile"`
 	Privileged    bool   `json:"privileged"`
+	ReservationID string `json:"reservationId,omitempty"`
 	WorkspaceSlot string `json:"workspaceSlot,omitempty"`
 	WarmPool      bool   `json:"warmPool"`
 	State         string `json:"state"`
@@ -46,6 +47,9 @@ func inventoryRow(pod *leadership.SandboxPod, profile string, privileged bool) p
 		WorkspaceSlot: slot,
 		WarmPool:      slot == "",
 		Phase:         status.Phase, Reason: limitMessage(inventoryReason(pod)),
+	}
+	if id := pod.Metadata.Labels[reservationLabel]; reservationID.MatchString(id) {
+		row.ReservationID = id
 	}
 	switch {
 	case status.Deleting:

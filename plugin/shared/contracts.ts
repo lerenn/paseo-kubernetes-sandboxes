@@ -51,6 +51,7 @@ const sandboxPod = z.object({
   namespace: z.string().min(1),
   profile: z.string(),
   controller: z.string(),
+  reservationId: z.string().regex(/^[a-f0-9]{32}$/).optional().catch(undefined),
   warmPool: z.boolean(),
   state: z.enum(["starting", "ready", "terminating", "terminated", "unknown"]),
   phase: z.string(),
@@ -65,6 +66,14 @@ export const podInventory = z.object({
   pods: z.array(sandboxPod.extend({ workspaceId: z.string().optional() })),
   unavailable: z.array(z.string()),
 });
+export const warmPreparation = z.object({
+  reservationId: z.string().regex(/^[a-f0-9]{32}$/),
+  connectionId: z.string(),
+  profile: z.string(),
+  status: z.enum(["checkout", "submodules", "waiting"]),
+});
+export type WarmPreparation = z.infer<typeof warmPreparation>;
+
 export const podsList = defineRpc({
   name: "pods.list",
   input: z.object({}),
@@ -72,6 +81,7 @@ export const podsList = defineRpc({
     pods: z.array(sandboxPod.extend({
       connectionId: z.string(), connectionName: z.string(), workspace: podWorkspace.optional(),
     })),
+    preparations: z.array(warmPreparation.extend({ connectionName: z.string() })).optional(),
     waiting: z.array(podWorkspace.extend({
       id: z.string(), profile: z.string().optional(), setup: z.enum(["pending", "failed"]),
     })),

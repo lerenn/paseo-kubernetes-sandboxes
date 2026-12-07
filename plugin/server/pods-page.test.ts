@@ -18,6 +18,10 @@ test("Pods shows standby, assignments and setup, lifecycle state, and partial in
         controller: "docker", profile: "docker", warmPool: false, state: "terminated", phase: "Failed",
         workspace: { name: "Docker workspace", setup: "done" } },
     ],
+    preparations: [{
+      reservationId: "a".repeat(32), connectionId: "lab", connectionName: "Lab",
+      profile: "standard", status: "submodules",
+    }],
     waiting: [{ id: "test-id", name: "test", profile: "standard", setup: "pending" }],
     unavailable: ["Lab · alternate"],
   };
@@ -34,7 +38,7 @@ test("Pods shows standby, assignments and setup, lifecycle state, and partial in
   });
   try {
     const display = JSON.stringify(view.toJSON());
-    for (const label of ["warm-pod", "standard-ns", "Standby", "Starting", "ContainerCreating",
+    for (const label of ["Preparing submodules", "Unassigned warm slot", "warm-pod", "standard-ns", "Standby", "Starting", "ContainerCreating",
       "used-pod", "docker-ns", "Assigned", "Terminated", "Workspace", "Docker workspace", "Setup complete", "Workspace setup · no linked pod",
       "test · standard", "Setup pending", "Pod inventory unavailable for Lab · alternate."]) {
       assert.ok(display.includes(label), label);
@@ -45,6 +49,10 @@ test("Pods shows standby, assignments and setup, lifecycle state, and partial in
     const standby = rows.find((row) => row.includes("warm-pod"));
     assert.ok(standby);
     assert.doesNotMatch(standby, /Assigned|Docker workspace|Setup pending/);
+    const preparing = rows.find((row) => row.includes("Unassigned warm slot"));
+    assert.ok(preparing);
+    assert.doesNotMatch(preparing, /warm-pod|standard-ns|Docker workspace/);
+    assert.doesNotMatch(display, /a{32}/);
   } finally {
     await act(async () => { view.unmount(); });
     client.clear();

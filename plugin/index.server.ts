@@ -290,7 +290,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(podsList, async (_, { paseo }) => {
     const config = await configuration();
     const entries = await paseo.workspaces.list().then(({ entries }) => entries, () => []);
-    return listPods(config, entries, setupSummary);
+    return listPods(config, entries, setupSummary, planner.preparations());
   });
   async function workspaceProgress(config: Configuration, id: string, cwd: string) {
     const route = workspaceRoute(config, id);

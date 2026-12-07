@@ -1,5 +1,5 @@
-import type { z } from "zod";
-import { podInventory, type WorkspaceSetup } from "../shared/contracts.js";
+import { z } from "zod";
+import { podInventory, sandboxProfile, type WarmPreparation, type WorkspaceSetup } from "../shared/contracts.js";
 import { withWorkspaceExecution } from "../shared/execution.js";
 import { isConfigured, type Configuration, type NamedConnection } from "../shared/settings.js";
 import { call, ControllerError } from "./controller.js";
@@ -27,6 +27,7 @@ export async function listPods(
   config: Configuration,
   entries: readonly WorkspaceEntry[],
   setupSummary: (id: string) => Promise<WorkspaceSetup | undefined>,
+  preparations: readonly WarmPreparation[] = [],
   request = call,
 ) {
   const effective = withWorkspaceExecution(config, entries);
@@ -42,6 +43,11 @@ export async function listPods(
       }] as const)];
     })));
     const waiting = new Map(workspaces);
+    const pending = preparations.filter((entry) => entry.connectionId === connection.id);
+    const authorized = pending.length
+      ? request(connection, "GET", "/v1/profiles").then((value) =>
+        z.object({ profiles: z.array(sandboxProfile) }).parse(value).profiles).catch(() => [])
+      : [];
     let response: z.infer<typeof podInventory>;
     try {
       response = await inventory(connection, [...workspaces.keys()], request);
@@ -58,8 +64,16 @@ export async function listPods(
         workspace: workspace && { name: workspace.name, setup: workspace.setup },
       };
     });
+    const unavailableBackends = new Set(response.unavailable);
+    const availableProfiles = new Set((await authorized).filter((profile) =>
+      (profile.warmPoolCount || profile.warmPoolSizing) && !unavailableBackends.has("") &&
+      (!unavailableBackends.size || (profile.controller && !unavailableBackends.has(profile.controller))),
+    ).map(({ id }) => id));
+    const withPod = new Set(pods.map(({ reservationId }) => reservationId));
     return {
       pods,
+      preparations: pending.filter((entry) => availableProfiles.has(entry.profile) && !withPod.has(entry.reservationId))
+        .map((entry) => ({ ...entry, connectionName: connection.name })),
       waiting: [...waiting].flatMap(([id, workspace]) => {
         const { setup } = workspace;
         return setup === "pending" || setup === "failed" ? [{ ...workspace, id, setup }] : [];
@@ -70,6 +84,7 @@ export async function listPods(
   return {
     pods: results.flatMap(({ pods }) => pods).sort((a, b) =>
       a.namespace.localeCompare(b.namespace) || a.name.localeCompare(b.name) || a.controller.localeCompare(b.controller)),
+    preparations: results.flatMap((result) => result.preparations),
     waiting: results.flatMap(({ waiting }) => waiting),
     unavailable: results.flatMap(({ unavailable }) => unavailable),
   };
