@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.9.8
+
+- Preserve the daemon’s path-scoped HTTPS credential lookup when verifying warm submodule origins in isolation.
+
 ## v0.9.7
 
 - Materialize verified warm submodule worktrees in bounded batches to handle file creation on shared storage.
