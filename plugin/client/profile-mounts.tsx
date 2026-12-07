@@ -12,16 +12,17 @@ type Item = {
   key: string; group: string; name: string; daemon: string; sandbox: string; readOnly: boolean; container: string;
   requirement: string; storage: Storage; locked: boolean; actions: ReactNode;
 };
-const storageTone = {
-  "NFS": "accent",
-  "Shared PVC": "accent",
-  "Session PVC": "accent",
-  "Pod-local": "success",
-  "Secret": "warning",
-  "ConfigMap": "muted",
-  "Unknown": "muted",
+// Self-contained color pairs preserve text contrast across host themes.
+const storagePalette = {
+  "NFS": { foreground: "#134e4a", background: "#99f6e4" },
+  "Shared PVC": { foreground: "#1e3a8a", background: "#bfdbfe" },
+  "Session PVC": { foreground: "#581c87", background: "#e9d5ff" },
+  "Pod-local": { foreground: "#14532d", background: "#bbf7d0" },
+  "Secret": { foreground: "#78350f", background: "#fde68a" },
+  "ConfigMap": { foreground: "#831843", background: "#fbcfe8" },
+  "Unknown": { foreground: "#334155", background: "#e2e8f0" },
 } as const;
-type Storage = keyof typeof storageTone;
+type Storage = keyof typeof storagePalette;
 
 function requiredStorage(mount: { kind?: string; source: string }): Storage {
   // The controller formats source from the Kubernetes volume type. PVC rows
@@ -167,7 +168,7 @@ export function MountDetails({ theme, revision, target, refreshToken }: {
   );
   const storageCell = (labels: Storage[]) => (
     <View key="storage" role="cell" style={[styles.storage, styles.storageCell]}>
-      {[...new Set(labels)].map((label) => <Badge key={label} theme={theme} label={label} tone={storageTone[label]} />)}
+      {[...new Set(labels)].map((label) => <Badge key={label} theme={theme} label={label} palette={storagePalette[label]} />)}
     </View>
   );
   // In a group whose summary already says "Required" (locked), a member repeats only what differs.

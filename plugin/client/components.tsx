@@ -237,27 +237,29 @@ export function Badge({
   theme,
   label,
   tone = "muted",
+  palette,
   alignSelf = "flex-start",
 }: {
   theme: Theme;
   label: string;
   tone?: "muted" | "success" | "warning" | "accent";
+  palette?: { foreground: string; background: string };
   /** Use "center" when the badge sits in an alignItems:center row. */
   alignSelf?: "flex-start" | "center";
 }) {
-  const color =
+  const color = palette?.foreground ?? (
     tone === "success"
       ? theme.colors.statusSuccess
       : tone === "warning"
         ? theme.colors.statusWarning
-        : tone === "accent" ? theme.colors.accent : theme.colors.foregroundMuted;
+        : tone === "accent" ? theme.colors.accent : theme.colors.foregroundMuted);
   return (
     <View
       style={{
         paddingHorizontal: 9,
         paddingVertical: 5,
         borderRadius: 6,
-        backgroundColor: theme.colors.surface2,
+        backgroundColor: palette?.background ?? theme.colors.surface2,
         alignSelf,
       }}
     >

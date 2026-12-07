@@ -25,6 +25,12 @@ test("mounts show required paths and approved add and remove controls with recre
       access: "ro", kind: "internal", group: "Internal", sandbox: "/mcp-trust" },
     { label: "Local cache", source: "emptyDir cache", destination: "/cache", container: "main",
       access: "rw", kind: "internal", group: "Internal", sandbox: "/cache" },
+    { label: "NFS storage", source: "nfs test:/export", destination: "/nfs", container: "main",
+      access: "ro", kind: "internal", group: "Internal", sandbox: "/nfs" },
+    { label: "Configuration", source: "configMap definition", destination: "/definitions", container: "main",
+      access: "ro", kind: "internal", group: "Internal", sandbox: "/definitions" },
+    { label: "Unknown source", source: "other", destination: "/other", container: "main",
+      access: "ro", kind: "internal", group: "Internal", sandbox: "/other" },
   ] }, "/home/paseo").required;
   const optional = { id: "samples", claimName: "data", subPath: "fixtures", mountPath: "/home/paseo/mounts/fixtures",
     access: "ro", revision: "a".repeat(64) };
@@ -66,10 +72,10 @@ test("mounts show required paths and approved add and remove controls with recre
   } });
   const { ProfileMounts } = await import("../client/profile-mounts.js");
   const client = new QueryClient({ defaultOptions: { queries: { gcTime: 0 } } });
-  const theme = { colors: new Proxy({}, { get: () => "#eeeeee" }) };
+  const themeOf = (surface: string) => ({ colors: new Proxy({}, { get: () => surface }) });
   let view!: ReactTestRenderer;
-  const render = (revision: string) => createElement(QueryClientProvider, { client },
-    createElement(ProfileMounts as ElementType, { key: revision, rows, theme, revision }));
+  const render = (revision: string, surface = "#eeeeee") => createElement(QueryClientProvider, { client },
+    createElement(ProfileMounts as ElementType, { key: revision, rows, theme: themeOf(surface), revision }));
   const press = async (label: string) => {
     const buttons = view.root.findAllByType("button" as ElementType);
     const textOf = (node: { children: unknown[] }) => { try { return JSON.stringify(node.children.map((child) =>
@@ -99,8 +105,24 @@ test("mounts show required paths and approved add and remove controls with recre
   assert.deepEqual(headers, ["Group", "Mount", "Daemon", "Sandbox", "Storage", "Requirement", "Actions"]);
   assert.match(display(), /▸ Claude.*2 mounts · 1 read-only/);
   const claude = view.root.findAllByProps({ accessibilityLabel: "Expand Claude mounts" })[0]!;
-  assert.ok(claude.findAllByProps({ label: "Shared PVC", tone: "accent" }).length > 0);
-  assert.ok(claude.findAllByProps({ label: "Session PVC", tone: "accent" }).length > 0);
+  const backingColors = {
+    "Shared PVC": ["#1e3a8a", "#bfdbfe"],
+    "Session PVC": ["#581c87", "#e9d5ff"],
+    "NFS": ["#134e4a", "#99f6e4"],
+    "Pod-local": ["#14532d", "#bbf7d0"],
+    "Secret": ["#78350f", "#fde68a"],
+    "ConfigMap": ["#831843", "#fbcfe8"],
+    "Unknown": ["#334155", "#e2e8f0"],
+  } as const;
+  const renderedColors = (label: keyof typeof backingColors, scope = view.root) => {
+    const matches = scope.findAllByType("text" as ElementType).filter(({ children }) => children.join("") === label);
+    assert.ok(matches.length, label);
+    for (const badge of matches) {
+      assert.deepEqual([badge.props.style.color, badge.parent?.props.style.backgroundColor], [...backingColors[label]]);
+    }
+  };
+  renderedColors("Shared PVC", claude);
+  renderedColors("Session PVC", claude);
   assert.doesNotMatch(display(), /"NFS"|"Pod-local"|"Secret"/);
   assert.doesNotMatch(display(), /PVC home|secret paseo|Base:|mcp-trust|\/home\/paseo\/\.claude\/projects/);
   const scroll = view.root.findByType("scroll" as ElementType);
@@ -125,6 +147,22 @@ test("mounts show required paths and approved add and remove controls with recre
   await press("Show internal mounts");
   await settled(/Internal/);
   assert.match(display(), /"Secret".*"Pod-local"/);
+  const allBacking = Object.keys(backingColors) as (keyof typeof backingColors)[];
+  const luminance = (hex: string) => {
+    const values = [1, 3, 5].map((offset) => {
+      const component = parseInt(hex.slice(offset, offset + 2), 16) / 255;
+      return component <= 0.04045 ? component / 12.92 : ((component + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * values[0]! + 0.7152 * values[1]! + 0.0722 * values[2]!;
+  };
+  for (const label of allBacking) {
+    renderedColors(label);
+    const [foreground, background] = backingColors[label];
+    assert.ok((luminance(background) + 0.05) / (luminance(foreground) + 0.05) >= 4.5, label);
+  }
+  await act(async () => view.update(render("initial", "#141414")));
+  for (const label of allBacking) renderedColors(label);
+  await act(async () => view.update(render("initial")));
   await press("Expand Internal mounts");
   await settled(/\/mcp-trust/);
   assert.match(display(), /\/cache/);
