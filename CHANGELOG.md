@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.9.3
+
+- Give the sandbox Profile selector the full row width.
+- Limit Workspaces to sandbox workspaces and show correlated workspace names and setup status on Pods.
+
 ## v0.9.2
 
 - Group profile controls and improve the profile overview and resource tables.
