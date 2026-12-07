@@ -62,6 +62,10 @@ controller:
   rollingUpdate:
     enabled: true
     bootstrap: false
+    # Explicitly approve one audited runtime transition for overlapping warm standbys.
+    # Use {from: "<previous revision>", to: "<target revision>"} with the
+    # PASEO_SANDBOX_POD_REVISION hashes rendered for the two releases.
+    warmCompatibility: null
   drainGraceMs: null
 
 # Use a dedicated private issuer restricted to this installation. Set issuerName on all releases

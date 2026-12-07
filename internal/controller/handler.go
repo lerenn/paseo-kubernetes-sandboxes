@@ -287,7 +287,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPut {
 		controller := http.NewResponseController(w)
 		_ = controller.SetReadDeadline(time.Now().Add(30 * time.Second))
-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 32768))
+		var limit int64 = 32768
+		if path == "/v1/warm-pool" {
+			// A surge publish can carry up to 128 complete checkout mount plans.
+			limit = 5 * 1024 * 1024
+		}
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 		_ = controller.SetReadDeadline(time.Time{})
 		if err != nil || json.Unmarshal(body, &request.Body) != nil || request.Body == nil {
 			message := "Invalid shared-worktree request. Check the profile's volume paths."

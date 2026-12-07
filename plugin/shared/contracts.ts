@@ -27,6 +27,7 @@ export const sandboxProfile = z.object({
   privileged: z.boolean(),
   warmPoolSizing: z.object({ min: z.number().int().min(1), max: z.number().int().max(64) })
     .refine(({ min, max }) => min <= max).optional(),
+  warmPoolSurge: z.boolean().optional(),
   warmPoolCount: z.number().int().positive().optional(),
   resources: z.array(z.object({
     kind: z.enum(["main", "sidecar", "init"]),

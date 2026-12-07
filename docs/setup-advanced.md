@@ -854,6 +854,21 @@ Kubernetes Sandbox: workspace <id> (standard) started cold: the warm pod was bui
 
 Each warm pod the launch skipped is a `"warm pod skipped"` line with its reason. The cold start itself is a `"cold start: <summary>"` line and a `ColdStart` Event on the controller's Deployment. Each warm pod the controller deletes is a `"warm pod discarded"` line and a `WarmPodDiscarded` Event on that pod. Workspace pods the controller stops log `"sandbox deleted"` and record a `SandboxDeleted` Event. The daemon log also says when the controller replaced a reservation's warm pod, and when publishing the pool fails or recovers.
 
+Compatible standbys stay available while the daemon prepares replacement checkouts
+and the controller waits for their pods to become Ready. During rotation, each
+profile can have up to twice its current standby target, including starting and
+terminating pods. Scaling to zero drains the pool without creating replacements.
+A checkout that fails verification is removed from the claimable inventory, and
+a stalled replacement retries with backoff.
+
+Runtime rollouts require explicit approval for standby overlap. Set
+`controller.rollingUpdate.warmCompatibility` to `{from: "<previous hash>", to: "<target hash>"}`
+using the `PASEO_SANDBOX_POD_REVISION` values rendered for the two releases.
+Approve only a transition whose standby runtimes are compatible for the profile.
+The controller still requires matching profile, credential, checkout and mount
+data. Missing or incompatible reservations fall back to preparing a verified
+checkout.
+
 | Reason | Meaning | What to do |
 |---|---|---|
 | `reservation-gone` | The daemon no longer reserves the pod's checkout: it was claimed, its target aged out, or the pool shrank. | Nothing; a replacement is prepared for recent targets. |

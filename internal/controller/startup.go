@@ -15,6 +15,10 @@ import (
 )
 
 type controllerConfig struct {
+	WarmCompatibility *struct {
+		From string `json:"from"`
+		To   string `json:"to"`
+	} `json:"warmCompatibility"`
 	AllowDirect bool                       `json:"allowDirect"`
 	Principals  map[string]Principal       `json:"principals"`
 	Profiles    map[string]json.RawMessage `json:"profiles"`
@@ -48,6 +52,15 @@ func runController(ctx context.Context, load profileLoader, logError func(error)
 		return err
 	}
 	releaseRevision := os.Getenv("PASEO_SANDBOX_POD_REVISION")
+	var warmPreviousRevision string
+	if approved := config.WarmCompatibility; approved != nil {
+		if !tokenHash.MatchString(approved.From) || !tokenHash.MatchString(approved.To) || approved.From == approved.To {
+			return errors.New("warmCompatibility requires two distinct runtime revision hashes")
+		}
+		if approved.To == releaseRevision {
+			warmPreviousRevision = approved.From
+		}
+	}
 	hasLeadership := os.Getenv("CONTROLLER_LEADERSHIP_ENABLED") == "true"
 	if releaseRevision != "" && !hasLeadership {
 		return errors.New("sandbox release replacement requires controller leadership")
@@ -85,12 +98,12 @@ func runController(ctx context.Context, load profileLoader, logError func(error)
 	}
 	c := &Controller{
 		client: client, store: store, opener: opener, principals: config.Principals, profiles: profiles,
-		logError: logError, releaseRevision: releaseRevision, activity: make(map[string]activityEntry),
+		logError: logError, releaseRevision: releaseRevision, warmPreviousRevision: warmPreviousRevision, activity: make(map[string]activityEntry),
 		crashes: newCrashTracker(time.Now), replacements: newReplacementQueue(store),
 		mounts: mountSelections{client: client, name: os.Getenv("MOUNT_SELECTIONS_CONFIG_MAP")},
 	}
 	c.writers = writerManager{serviceName: service, serviceUID: owner.UID, client: client, slots: store, locks: &c.locks, transition: c.transition}
-	c.warm = &warmPool{client: client, controller: c, started: time.Now(), inventory: make(map[string]*warmInventory)}
+	c.warm = &warmPool{client: client, create: c.createWithSlot, report: c.reportPod, controller: c, started: time.Now(), inventory: make(map[string]*warmInventory)}
 	prepare := func() error {
 		if err := store.Initialize(); err != nil {
 			return err

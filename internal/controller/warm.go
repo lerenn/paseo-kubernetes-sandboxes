@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/lifecycle"
 	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/podspec"
 
 	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
@@ -22,18 +23,23 @@ const (
 	reservationLabel = "paseo.dev/reservation"
 	poolRevision     = "paseo.dev/pool-revision"
 	inventoryTTL     = 30 * time.Second
+	warmReadyTimeout = 5 * time.Minute
 )
 
 var reservationID = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
 type reservation struct {
 	id, root, gitDir string
+	retireFor        string
+	baseStale        bool
 	claimed          bool
 	request          map[string]json.RawMessage
 	staged           podManifest
 }
 
 type reservationInput struct {
+	BaseStale  bool            `json:"baseStale,omitempty"`
+	RetireFor  string          `json:"retireFor,omitempty"`
 	ID         string          `json:"id"`
 	Root       string          `json:"root"`
 	GitDir     *string         `json:"gitDir"`
@@ -46,6 +52,11 @@ type warmProblem struct {
 	Detail string `json:"detail,omitempty"`
 }
 
+type warmRetry struct {
+	at       time.Time
+	failures int
+}
+
 type warmInventory struct {
 	principal, name, credential string
 	profile                     controllerProfile
@@ -53,6 +64,8 @@ type warmInventory struct {
 	until                       time.Time
 	replaced, discarded         map[string]warmProblem
 	invalid                     string
+	target                      int
+	retries                     map[string]warmRetry
 }
 
 type warmClient interface {
@@ -63,6 +76,8 @@ type warmClient interface {
 
 type warmPool struct {
 	client     warmClient
+	create     func(context.Context, podManifest) (*leadership.SandboxPod, error)
+	report     func(*leadership.SandboxPod, string, string)
 	controller *Controller
 	started    time.Time
 	mu         sync.Mutex
@@ -105,24 +120,32 @@ func pathsOverlap(a, b string) bool {
 	return a == b || strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
 }
 
-func decodeReservations(call Request, profile controllerProfile) ([]reservation, error) {
+func decodeReservations(call Request, profile controllerProfile) ([]reservation, int, error) {
 	var input []reservationInput
 	if err := json.Unmarshal(call.Body["reservations"], &input); err != nil || input == nil || len(input) > 2*profile.warmCount+8 {
-		return nil, errors.New("Invalid warm pool reservations.")
+		return nil, 0, errors.New("Invalid warm pool reservations.")
 	}
 	ids, roots := map[string]bool{}, map[string]bool{}
 	unclaimed := 0
+	retiring := map[string]string{}
+	replacements := map[string]bool{}
 	result := make([]reservation, 0, len(input))
 	for _, entry := range input {
 		if !reservationID.MatchString(entry.ID) || ids[entry.ID] || !validPath(entry.Root) || entry.Claimed == nil {
-			return nil, errors.New("Invalid warm pool reservation.")
+			return nil, 0, errors.New("Invalid warm pool reservation.")
 		}
 		ids[entry.ID] = true
 		if roots[entry.Root] {
-			return nil, errors.New("Warm pool reservations must use distinct checkouts.")
+			return nil, 0, errors.New("Warm pool reservations must use distinct checkouts.")
 		}
 		roots[entry.Root] = true
-		if !*entry.Claimed {
+		if entry.RetireFor != "" {
+			if *entry.Claimed || replacements[entry.RetireFor] || entry.RetireFor == entry.ID {
+				return nil, 0, errors.New("Invalid warm pool handoff.")
+			}
+			retiring[entry.ID] = entry.RetireFor
+			replacements[entry.RetireFor] = true
+		} else if !*entry.Claimed {
 			unclaimed++
 		}
 		git := map[string]any{"layout": "none"}
@@ -131,7 +154,7 @@ func decodeReservations(call Request, profile controllerProfile) ([]reservation,
 		if entry.GitDir != nil {
 			gitDir = *entry.GitDir
 			if !validPath(gitDir) || !strings.HasSuffix(gitDir, "/.git") || pathsOverlap(entry.Root, gitDir) {
-				return nil, errors.New("Invalid warm pool reservation.")
+				return nil, 0, errors.New("Invalid warm pool reservation.")
 			}
 			git = map[string]any{"layout": "linked", "parked": true, "admin": entry.ID}
 			if len(entry.Submodules) > 0 && string(entry.Submodules) != "null" {
@@ -145,14 +168,29 @@ func decodeReservations(call Request, profile controllerProfile) ([]reservation,
 		request["git"] = wireJSON(git)
 		manifest, err := profile.build("sbx-"+entry.ID, call.Principal, request, nil)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
-		result = append(result, reservation{id: entry.ID, root: entry.Root, gitDir: gitDir, claimed: *entry.Claimed, request: request, staged: manifest})
+		result = append(result, reservation{id: entry.ID, retireFor: entry.RetireFor, baseStale: entry.BaseStale, root: entry.Root, gitDir: gitDir, claimed: *entry.Claimed, request: request, staged: manifest})
 	}
-	if unclaimed > profile.warmCount {
-		return nil, errors.New("More unclaimed reservations than the profile's warmPoolCount.")
+	target := unclaimed
+	if raw, ok := call.Body["standbyTarget"]; ok {
+		var requested *int
+		if json.Unmarshal(raw, &requested) != nil || requested == nil {
+			return nil, 0, errors.New("Invalid warm pool standby target.")
+		}
+		target = *requested
 	}
-	return result, nil
+	if target < unclaimed || target > profile.warmCount || len(retiring) > target {
+		return nil, 0, errors.New("Warm pool reservations exceed the standby or surge budget.")
+	}
+	for id := range replacements {
+		if retiring[id] != "" || !slices.ContainsFunc(result, func(entry reservation) bool {
+			return entry.id == id && !entry.claimed && !entry.baseStale
+		}) {
+			return nil, 0, errors.New("Warm pool handoff requires an unclaimed replacement.")
+		}
+	}
+	return result, target, nil
 }
 
 func (w *warmPool) revision(current *warmInventory, credential string) (string, map[string]string, []mountMapping) {
@@ -229,6 +267,29 @@ func warmMismatch(pod *leadership.SandboxPod, desired podManifest, revision stri
 	return nil
 }
 
+// A rollout can explicitly approve one previous runtime. All independently
+// recorded checkout, profile, credential and mount checks still apply.
+func (w *warmPool) compatiblePrevious(pod *leadership.SandboxPod, problem *warmProblem, wanted map[string]string) bool {
+	if problem == nil || problem.Reason != "revision-mismatch" || w.controller.warmPreviousRevision == "" ||
+		!strings.HasPrefix(wanted["paseo.dev/rev-shape"], "git-protection-2:") {
+		return false
+	}
+	old := pod.Metadata.Annotations
+	return old["paseo.dev/rev-shape"] == "git-protection-2:"+w.controller.warmPreviousRevision &&
+		old["paseo.dev/rev-shape"] != wanted["paseo.dev/rev-shape"] &&
+		old["paseo.dev/rev-profile"] == wanted["paseo.dev/rev-profile"] &&
+		old["paseo.dev/rev-credentials"] == wanted["paseo.dev/rev-credentials"] &&
+		old["paseo.dev/rev-mounts"] == wanted["paseo.dev/rev-mounts"]
+}
+
+func (current *warmInventory) retry(id string, problem warmProblem) {
+	retry := current.retries[id]
+	retry.failures = min(retry.failures+1, 5)
+	retry.at = time.Now().Add(min(5*time.Second<<uint(retry.failures-1), time.Minute))
+	current.retries[id] = retry
+	current.discarded[id] = problem
+}
+
 func (w *warmPool) reconcile(ctx context.Context, current *warmInventory) (map[string]string, error) {
 	c := w.controller
 	rev, components, selected := w.revision(current, "")
@@ -245,8 +306,30 @@ func (w *warmPool) reconcile(ctx context.Context, current *warmInventory) (map[s
 	if err != nil {
 		return nil, err
 	}
+	assigned := w.assignedReservations(pods, current.principal)
+	fresh, previous := map[string]leadership.SandboxPod{}, map[string]leadership.SandboxPod{}
+	blocked := map[string]bool{}
+	live := 0
+	discard := func(pod *leadership.SandboxPod, problem warmProblem) error {
+		if err := w.client.DeleteSandbox(ctx, pod, true); err != nil {
+			if errors.Is(err, leadership.ErrConflict) {
+				return nil
+			}
+			c.transition(pod, "pool", "failed", problem.Reason)
+			return err
+		}
+		w.report(pod, problem.Reason, "discarded")
+		if id := pod.Metadata.Labels[reservationLabel]; pending[id].id != "" {
+			if problem.Reason == "readiness-timeout" || problem.Reason == "pod-not-live" {
+				current.retry(id, problem)
+			} else {
+				current.discarded[id] = problem
+			}
+		}
+		return nil
+	}
 	for _, pod := range pods {
-		if !c.writers.owns(&pod, current.principal) || pod.Metadata.DeletionTimestamp != nil {
+		if !c.writers.owns(&pod, current.principal) {
 			continue
 		}
 		id := pod.Metadata.Labels[reservationLabel]
@@ -256,7 +339,14 @@ func (w *warmPool) reconcile(ctx context.Context, current *warmInventory) (map[s
 				states[id] = "assigned"
 				replenishing = true
 			}
-			delete(pending, id)
+			continue
+		}
+		live++
+		if pod.Metadata.DeletionTimestamp != nil {
+			blocked[id] = true
+			if found && entry.retireFor != "" && !assigned[id] {
+				states[id] = "retiring"
+			}
 			continue
 		}
 		var problem *warmProblem
@@ -267,32 +357,83 @@ func (w *warmPool) reconcile(ctx context.Context, current *warmInventory) (map[s
 			problem = &warmProblem{Reason: "inventory-expired"}
 		case !found:
 			problem = &warmProblem{Reason: "reservation-gone"}
+		case assigned[id]:
+			problem = &warmProblem{Reason: "reservation-assigned"}
 		default:
 			problem = warmMismatch(&pod, entry.staged, rev, components)
 		}
-		if problem == nil {
-			states[id] = "starting"
+		ready := podStatus(&pod).Ready
+		if (problem == nil || w.compatiblePrevious(&pod, problem, components)) && !ready &&
+			pod.Metadata.CreationTimestamp != nil && time.Since(*pod.Metadata.CreationTimestamp) >= warmReadyTimeout {
+			problem = &warmProblem{Reason: "readiness-timeout"}
+		}
+		switch {
+		case problem == nil && fresh[id].Metadata.Name == "":
+			fresh[id] = pod
 			c.observeReadiness(&pod)
-			if podStatus(&pod).Ready {
-				states[id] = "ready"
+		case ready && w.compatiblePrevious(&pod, problem, components) && previous[id].Metadata.Name == "":
+			previous[id] = pod
+			c.observeReadiness(&pod)
+		default:
+			if problem == nil {
+				problem = &warmProblem{Reason: "duplicate-standby"}
 			}
-			delete(pending, id)
-			continue
-		}
-		if err := w.client.DeleteSandbox(ctx, &pod, true); err != nil {
-			if errors.Is(err, leadership.ErrConflict) {
-				continue
+			blocked[id] = true
+			if err := discard(&pod, *problem); err != nil {
+				return nil, err
 			}
-			c.transition(&pod, "pool", "failed", problem.Reason)
-			return nil, err
-		}
-		c.reportPod(&pod, problem.Reason, "discarded")
-		if found {
-			current.discarded[id] = *problem
+			if found && entry.retireFor != "" && !assigned[id] {
+				states[id] = "retiring"
+			}
 		}
 	}
 	for _, entry := range current.reservations {
-		if _, ok := pending[entry.id]; !ok || entry.claimed {
+		id := entry.id
+		if _, ok := pending[id]; !ok || assigned[id] {
+			continue
+		}
+		newPod, hasFresh := fresh[id]
+		oldPod, hasPrevious := previous[id]
+		replacement, replacementExists := fresh[entry.retireFor]
+		replacementReady := replacementExists && podStatus(&replacement).Ready
+		if entry.retireFor != "" && replacementReady {
+			if states[id] == "" {
+				states[id] = "retired"
+			}
+			for _, pod := range []leadership.SandboxPod{newPod, oldPod} {
+				if pod.Metadata.Name != "" {
+					if err := discard(&pod, warmProblem{Reason: "checkout-replaced"}); err != nil {
+						return nil, err
+					}
+					states[id] = "retiring"
+				}
+			}
+			continue
+		}
+		ready := hasFresh && podStatus(&newPod).Ready
+		if ready {
+			delete(current.retries, id)
+		}
+		if ready && hasPrevious {
+			if err := discard(&oldPod, warmProblem{Reason: "revision-replaced"}); err != nil {
+				return nil, err
+			}
+		}
+		switch {
+		case entry.baseStale:
+			states[id] = "preparing"
+		case ready || hasPrevious:
+			states[id] = "ready"
+		case hasFresh:
+			states[id] = "starting"
+		}
+	}
+	// Count terminating pods too. A concurrent assignment can only lower this
+	// count; the next list observes it before allowing another create.
+	for _, entry := range current.reservations {
+		if _, ok := pending[entry.id]; !ok || entry.claimed || assigned[entry.id] ||
+			entry.retireFor != "" || entry.baseStale || blocked[entry.id] || fresh[entry.id].Metadata.Name != "" ||
+			live >= 2*current.target || current.retries[entry.id].at.After(time.Now()) {
 			continue
 		}
 		random := make([]byte, 16)
@@ -308,20 +449,35 @@ func (w *warmPool) reconcile(ctx context.Context, current *warmInventory) (map[s
 		for field, value := range components {
 			manifest.annotations[field] = value
 		}
-		pod, err := c.createWithSlot(ctx, manifest)
+		// A failed response may still have created a pod. Charge the slot until the next list.
+		live++
+		pod, err := w.create(ctx, manifest)
 		if err != nil {
-			return nil, err
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			current.retry(entry.id, warmProblem{Reason: "pod-create-failed"})
+			controllerEvent(lifecycle.Identity{ReservationID: entry.id}, "pool", "failed", "pod-create-failed")
+			continue
 		}
 		if pod != nil {
 			c.transition(pod, "pool", "enqueued", "")
 		}
-		states[entry.id] = "starting"
+		if states[entry.id] != "ready" {
+			states[entry.id] = "starting"
+		}
 		if old, ok := current.discarded[entry.id]; ok {
 			current.replaced[entry.id] = old
 			if pod != nil {
 				c.transition(pod, "pool", "replenished", old.Reason)
 			}
 			delete(current.discarded, entry.id)
+		} else if pod != nil && previous[entry.id].Metadata.Name != "" {
+			c.transition(pod, "pool", "replenished", "revision-mismatch")
+		} else if pod != nil && slices.ContainsFunc(current.reservations, func(outgoing reservation) bool {
+			return outgoing.retireFor == entry.id
+		}) {
+			c.transition(pod, "pool", "replenished", "checkout-replaced")
 		} else if pod != nil && replenishing {
 			c.transition(pod, "pool", "replenished", "assigned")
 		}
@@ -335,13 +491,13 @@ func (w *warmPool) publish(ctx context.Context, call Request, profile controller
 		return nil, err
 	}
 	defer release()
-	current := &warmInventory{principal: call.Principal, name: call.Profile, profile: profile, replaced: make(map[string]warmProblem), discarded: make(map[string]warmProblem)}
+	current := &warmInventory{principal: call.Principal, name: call.Profile, profile: profile, replaced: make(map[string]warmProblem), discarded: make(map[string]warmProblem), retries: make(map[string]warmRetry)}
 	var decodeErr error
 	if json.Unmarshal(call.Body["credentialRevision"], &current.credential) != nil || !tokenHash.MatchString(current.credential) {
 		decodeErr = errors.New("Invalid provider revision.")
 	} else {
 		if _, decodeErr = podspec.ParseSSHFiles(call.Body["ssh"]); decodeErr == nil {
-			current.reservations, decodeErr = decodeReservations(call, profile)
+			current.reservations, current.target, decodeErr = decodeReservations(call, profile)
 		}
 	}
 	if decodeErr != nil {
@@ -351,7 +507,7 @@ func (w *warmPool) publish(ctx context.Context, call Request, profile controller
 		return nil, &Refusal{Status: 400, Message: decodeErr.Error()}
 	}
 	if previous := w.item(call.Principal, call.Profile); previous != nil {
-		current.replaced, current.discarded = previous.replaced, previous.discarded
+		current.replaced, current.discarded, current.retries = previous.replaced, previous.discarded, previous.retries
 	}
 	current.until = time.Now().Add(inventoryTTL)
 	w.set(current)
@@ -367,6 +523,18 @@ func (w *warmPool) publish(ctx context.Context, call Request, profile controller
 			state = "absent"
 		}
 		body := map[string]any{"id": entry.id, "state": state}
+		if entry.baseStale && state != "assigned" && state != "retired" {
+			body["preparing"] = warmProblem{Reason: "base-changed"}
+		} else if state == "starting" || state == "absent" || (state == "ready" && current.retries[entry.id].failures > 0) {
+			problem, ok := current.discarded[entry.id]
+			if !ok {
+				problem, ok = current.replaced[entry.id]
+			}
+			if !ok {
+				problem = warmProblem{Reason: "pod-starting"}
+			}
+			body["preparing"] = problem
+		}
 		if problem, ok := current.replaced[entry.id]; ok {
 			body["replaced"] = problem
 		}
@@ -379,7 +547,22 @@ func (w *warmPool) publish(ctx context.Context, call Request, profile controller
 			delete(current.discarded, id)
 		}
 	}
+	for id := range current.retries {
+		if !published[id] {
+			delete(current.retries, id)
+		}
+	}
 	return map[string]any{"reservations": result}, nil
+}
+
+func (w *warmPool) assignedReservations(pods []leadership.SandboxPod, principal string) map[string]bool {
+	assigned := map[string]bool{}
+	for _, pod := range pods {
+		if w.controller.writers.owns(&pod, principal) && pod.Metadata.Labels[assignmentLabel] != "" {
+			assigned[pod.Metadata.Labels[reservationLabel]] = true
+		}
+	}
+	return assigned
 }
 
 func (w *warmPool) claim(ctx context.Context, call Request, profile controllerProfile, workspace string, desired podManifest, credential string) (*leadership.SandboxPod, string, string, error) {
@@ -405,8 +588,11 @@ func (w *warmPool) claim(ctx context.Context, call Request, profile controllerPr
 	case !current.until.After(time.Now()):
 		return nil, "the Paseo daemon has not refreshed its warm pool recently", "unavailable", nil
 	}
+	if credential != "" && credential != current.credential {
+		return nil, "the current provider files have not been published to the warm pool", "incompatible", nil
+	}
 	rev, components, _ := w.revision(current, credential)
-	pods, err := w.list(ctx, call.Principal, poolLabel+"="+call.Profile+",!"+assignmentLabel)
+	pods, err := w.list(ctx, call.Principal, poolLabel+"="+call.Profile)
 	if err != nil {
 		pod, summary, err := w.recoverClaim(ctx, call.Principal, workspace, err)
 		return pod, summary, "unavailable", err
@@ -414,11 +600,22 @@ func (w *warmPool) claim(ctx context.Context, call Request, profile controllerPr
 	summary := "no warm pod was available for this profile"
 	own := ""
 	outcome := "empty"
-	if credential != "" && credential != current.credential {
-		outcome = "incompatible"
-	}
+	assigned := w.assignedReservations(pods, call.Principal)
+	// Prefer a Ready current-runtime pod when a rollout briefly has both versions.
+	slices.SortStableFunc(pods, func(a, b leadership.SandboxPod) int {
+		aCurrent := a.Metadata.Annotations[poolRevision] == rev
+		bCurrent := b.Metadata.Annotations[poolRevision] == rev
+		switch {
+		case aCurrent && !bCurrent:
+			return -1
+		case bCurrent && !aCurrent:
+			return 1
+		default:
+			return 0
+		}
+	})
 	for _, pod := range pods {
-		if !w.controller.writers.owns(&pod, call.Principal) {
+		if !w.controller.writers.owns(&pod, call.Principal) || assigned[pod.Metadata.Labels[reservationLabel]] {
 			continue
 		}
 		summary = "no warm pod was built for this checkout"
@@ -426,7 +623,10 @@ func (w *warmPool) claim(ctx context.Context, call Request, profile controllerPr
 		problem := warmMismatch(&pod, desired, rev, components)
 		if index < 0 {
 			problem = &warmProblem{Reason: "reservation-gone"}
-		} else if problem == nil {
+		} else if current.reservations[index].baseStale {
+			problem = &warmProblem{Reason: "base-changed"}
+		} else if problem == nil || w.compatiblePrevious(&pod, problem, components) {
+			problem = nil
 			if fields := checkoutMismatch(&pod, current.reservations[index].staged); len(fields) > 0 {
 				problem = &warmProblem{Reason: "checkout-mismatch", Detail: strings.Join(fields, ", ")}
 			}
@@ -498,7 +698,7 @@ func (w *warmPool) tick(ctx context.Context) error {
 			if w.item(principal, name) == nil {
 				err = w.client.DeleteSandbox(ctx, &pod, true)
 				if err == nil {
-					c.reportPod(&pod, "no-inventory-after-restart", "discarded")
+					w.report(&pod, "no-inventory-after-restart", "discarded")
 				} else if !errors.Is(err, leadership.ErrConflict) {
 					c.transition(&pod, "pool", "failed", "no-inventory-after-restart")
 				}

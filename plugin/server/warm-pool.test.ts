@@ -445,3 +445,86 @@ test("preparation rows follow active warm reservations and omit local and retire
   assert.deepEqual(planner.preparations(), []);
   await planner.stop();
 });
+
+test("autosized checkout surge retains a Ready fallback and honors a lower target during rotation", async (t) => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), "planner-surge-"));
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const advance = (ms: number) => t.mock.timers.setTime(Date.now() + ms);
+  const { store } = fakeStore();
+  const connection = { id: "lab", name: "Lab", controllerUrl: "https://gateway.test", tokenFile: "/token", gateway: true };
+  const execution = { connectionId: "lab", profile: "standard" };
+  type Publish = { standbyTarget: number; reservations: { id: string; retireFor?: string }[] };
+  const published: Publish[] = [];
+  const ready = new Set<string>();
+  const retired = new Set<string>();
+  const planner = createWarmPlanner({
+    fetcher: false, store, stateDirectory: join(root, "state"), intervalMs: 3_600_000,
+    syncCredentials: async () => {},
+    protectGit: async () => {},
+    credentialRevision: async () => "0".repeat(64),
+    configuration: async () => ({ connections: [connection] }) as unknown as Configuration,
+    discover: async () => [{
+      id: "standard", label: "Standard", privileged: false, warmPoolCount: 2,
+      warmPoolSizing: { min: 1, max: 4 }, warmPoolSurge: true,
+    }],
+    publish: async (_connection, body) => {
+      const request = body as Publish;
+      published.push(request);
+      assert.ok(request.reservations.length <= request.standbyTarget * 2);
+      return { reservations: request.reservations.map(({ id }) => ({
+        id, state: retired.has(id) ? "retired" : ready.has(id) ? "ready" : "starting",
+      })) };
+    },
+  });
+  const run = async (count: number) => {
+    for (let i = 0; i < count; i++) {
+      advance(1000);
+      await planner.reconcileNow();
+    }
+  };
+  try {
+    const repo = join(root, "repo");
+    await mkdir(repo);
+    execFileSync("git", ["-C", repo, "init", "-q", "-b", "main"]);
+    execFileSync("git", ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty", "-qm", "base"]);
+    for (const branch of ["old-a", "old-b", "new-a", "new-b"]) execFileSync("git", ["-C", repo, "branch", branch]);
+
+    await planner.created("project", repo, "old-a", execution);
+    await run(2);
+    const old = store.list().map(({ id }) => id);
+    assert.equal(old.length, 2);
+    old.forEach((id) => ready.add(id));
+    await run(2);
+
+    await planner.created("project", repo, "new-a", execution);
+    advance(1000);
+    await planner.created("project", repo, "new-b", execution);
+    await run(3);
+    const rotating = published.at(-1)!;
+    assert.equal(rotating.standbyTarget, 2);
+    assert.equal(rotating.reservations.length, 4);
+    assert.deepEqual(rotating.reservations.filter(({ retireFor }) => retireFor).map(({ id }) => id).sort(), old.sort());
+    assert.equal(new Set(rotating.reservations.flatMap(({ retireFor }) => retireFor ?? [])).size, 2);
+
+    // Low demand reduces the live target while both new Pods are starting.
+    advance(125_000);
+    await run(1);
+    const downsized = published.at(-1)!;
+    assert.equal(downsized.standbyTarget, 1);
+    assert.equal(downsized.reservations.length, 2);
+    const fallback = downsized.reservations.find(({ retireFor }) => retireFor)!;
+    assert.ok(old.includes(fallback.id));
+    assert.ok(store.list().some(({ id }) => id === fallback.id));
+    assert.ok(!ready.has(fallback.retireFor!));
+
+    ready.add(fallback.retireFor!);
+    await run(1);
+    assert.ok(store.list().some(({ id }) => id === fallback.id), "wait for retirement acknowledgment");
+    retired.add(fallback.id);
+    await run(2);
+    assert.deepEqual(store.list().map(({ id }) => id), [fallback.retireFor]);
+  } finally {
+    await planner.stop();
+    await rm(root, { recursive: true, force: true });
+  }
+});
