@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import { mkdir, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
-import { join, posix } from "node:path";
+import { dirname, join, posix } from "node:path";
 import { z } from "zod";
 import { isConfigured, type Configuration, type NamedConnection } from "../shared/settings.js";
+import { createWarmSizing, type WarmBounds, type WarmOutcome } from "./warm-sizing.js";
 import { call, profiles } from "./controller.js";
 import { createBaseFetcher, type BaseFetcher } from "./base-fetch.js";
 import { credentialRevision } from "./provider-files.js";
@@ -24,6 +25,9 @@ const draftTtlMs = 5 * 60_000;
 const unboundTtlMs = 10 * 60_000;
 const claimedGraceMs = 10 * 60_000;
 const profileCacheMs = 60_000;
+
+type PoolSettings = { count: number; ssh?: SshSetting; bounds?: WarmBounds };
+type PoolSizing = { estimator: ReturnType<typeof createWarmSizing>; preparing: Map<string, number>; target?: number };
 
 type Target = { projectId: string; repo: string; ref: string; pool: PoolKey | null; lastUsed: number };
 const targetSchema = z.object({
@@ -71,14 +75,15 @@ export function createWarmPlanner(options: {
   let targets: Target[] = [];
   let draft: { repo: string; ref: string; projectId: string; pool: PoolKey | null; at: number } | undefined;
   const creating = new Map<string, { pool: PoolKey | null; at: number }>();
-  const profileCache = new Map<string, { at: number; counts: Map<string, { count: number; ssh?: SshSetting }> }>();
+  const profileCache = new Map<string, { at: number; counts: Map<string, PoolSettings> }>();
+  const sizing = new Map<string, PoolSizing>();
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   // A fetched base that moved triggers a pass, whose locked refresh moves the parked checkouts.
   const fetcher = options.fetcher === false ? undefined
     : options.fetcher ?? createBaseFetcher({ onMoved: () => schedule(0), urlFile: join(stateDirectory, "fetch-urls.json") });
   let running: Promise<void> = Promise.resolve();
-  let preparing = false;
+  let preparation: Promise<void> | undefined;
   const prepareRetry = new Map<string, number>();
 
   async function loadTargets() {
@@ -111,9 +116,9 @@ export function createWarmPlanner(options: {
   async function warmCounts(connection: NamedConnection) {
     const cached = profileCache.get(connection.id);
     if (cached && cached.at > Date.now() - profileCacheMs) return cached.counts;
-    const counts = new Map((await discover(connection, 5_000))
-      .filter((profile) => (profile.warmPoolCount ?? 0) > 0)
-      .map((profile) => [profile.id, { count: profile.warmPoolCount ?? 0, ...(profile.ssh && { ssh: profile.ssh }) }] as const));
+    const counts = new Map<string, PoolSettings>((await discover(connection, 5_000))
+      .filter((profile) => profile.warmPoolSizing || (profile.warmPoolCount ?? 0) > 0)
+      .map((profile) => [profile.id, { count: profile.warmPoolCount ?? 0, ssh: profile.ssh, bounds: profile.warmPoolSizing }]));
     profileCache.set(connection.id, { at: Date.now(), counts });
     return counts;
   }
@@ -141,11 +146,11 @@ export function createWarmPlanner(options: {
     // Follow moved bases in place first; the warm pods mount the same paths and stay.
     for (const r of store.list()) if (r.phase === "ready") await store.refresh(r.id).catch(() => undefined);
     const reservations = store.list();
-    const pools = new Map<string, { pool: PoolKey; count: number; connection: NamedConnection; ssh?: SshSetting }>();
+    const pools = new Map<string, PoolSettings & { pool: PoolKey; connection: NamedConnection }>();
     for (const connection of config.connections.filter(isConfigured)) {
       try {
-        for (const [profile, { count, ssh }] of await warmCounts(connection)) {
-          pools.set(JSON.stringify([connection.id, profile]), { pool: { connectionId: connection.id, profile }, count, connection, ssh });
+        for (const [profile, settings] of await warmCounts(connection)) {
+          pools.set(JSON.stringify([connection.id, profile]), { pool: { connectionId: connection.id, profile }, ...settings, connection });
         }
       } catch {
         // An unreachable controller keeps its reservations until it answers again.
@@ -155,34 +160,60 @@ export function createWarmPlanner(options: {
       }
     }
     for (const [key, until] of prepareRetry) if (until <= Date.now()) prepareRetry.delete(key);
+    for (const key of sizing.keys()) {
+      const pool = pools.get(key);
+      if (!pool || (pool.count >= 0 && !pool.bounds)) sizing.delete(key);
+    }
     let prepared = false;
     let synced = false;
     const prepareOnce = async (target: { projectId: string; repo: string; ref: string }, pool: PoolKey | null) => {
       const key = JSON.stringify([target.repo, target.ref, pool]);
-      if (prepared || stopped || preparing || (prepareRetry.get(key) ?? 0) > Date.now()) return;
+      if (prepared || stopped || preparation || (prepareRetry.get(key) ?? 0) > Date.now()) return;
       prepared = true;
-      preparing = true;
-      const run = store.prepare(target.projectId, target.repo, target.ref, pool).catch(() => undefined)
+      const started = Date.now();
+      preparation = store.prepare(target.projectId, target.repo, target.ref, pool).catch(() => undefined)
         .then((reservation) => {
-          if (reservation) prepareRetry.delete(key);
-          else prepareRetry.set(key, Date.now() + 30_000);
+          if (reservation) {
+            prepareRetry.delete(key);
+            if (pool) sizing.get(JSON.stringify([pool.connectionId, pool.profile]))?.preparing.set(reservation.id, started);
+          } else {
+            prepareRetry.set(key, Date.now() + 30_000);
+          }
         }).finally(() => {
-          preparing = false;
+          preparation = undefined;
           schedule(0);
         });
-      if (!options.backgroundPreparation) await run;
+      if (!options.backgroundPreparation) await preparation;
     };
 
-    for (const { pool, count, connection, ssh } of pools.values()) {
+    for (const [poolName, { pool, count, connection, ssh, bounds }] of pools) {
+      let dynamic = sizing.get(poolName);
+      let targetCount = count;
+      if (bounds) {
+        if (!dynamic) {
+          dynamic = { estimator: createWarmSizing(), preparing: new Map() };
+          sizing.set(poolName, dynamic);
+        }
+        const { target, eligible, p90 } = dynamic.estimator.size(bounds, count, Date.now());
+        if (dynamic.target !== target) {
+          log(JSON.stringify({ msg: "warm pool target changed", action: "warm-pool-target", profile: pool.profile,
+            connection: connection.id, target, eligibleLaunches: eligible, p90LeadMs: p90 ?? null }));
+          dynamic.target = target;
+        }
+        targetCount = target;
+      }
       const mine = reservations.filter((r) => sameKey(r.pool, pool));
-      if (count >= 0) {
-        const slots = desired(pool, count);
+      if (targetCount >= 0) {
+        const slots = desired(pool, targetCount);
         // Retained checkouts are kept for inspection but no longer hold a slot.
         const open = mine.filter((r) => r.phase === "ready" || r.phase === "preparing" || r.phase === "refreshing");
         for (const r of open) {
           const slot = slots.get(JSON.stringify([r.repo, r.ref]));
           if (slot && slot.count > 0) slot.count--;
-          else if (r.phase === "ready") await store.retire(r.id);
+          else if (r.phase === "ready") {
+            await store.retire(r.id);
+            dynamic?.preparing.delete(r.id);
+          }
         }
         for (const { target, count: missing } of slots.values()) {
           if (missing > 0) await prepareOnce(target, pool);
@@ -206,6 +237,13 @@ export function createWarmPlanner(options: {
           console.error(`Kubernetes Sandbox did not offer a warm pod for ${r.path}: ${error instanceof Error ? error.message : String(error)}`);
         }
       }
+      if (dynamic) {
+        for (const [id, started] of dynamic.preparing) {
+          if (!candidates.some((r) => r.id === id && r.phase !== "claimed") || Date.now() - started > 30 * 60_000) {
+            dynamic.preparing.delete(id);
+          }
+        }
+      }
       try {
         // Keep sandbox credentials current before any warm pod is created from them.
         if (!synced) {
@@ -225,11 +263,15 @@ export function createWarmPlanner(options: {
             return [];
           }) }),
         }));
-        const poolName = JSON.stringify([pool.connectionId, pool.profile]);
         if (publishFailures.delete(poolName)) log(`Kubernetes Sandbox: warm pool for ${pool.profile} (${pool.connectionId}) published again.`);
         const reported = new Map(response.reservations.map((entry) => [entry.id, entry.state]));
         for (const { id } of published) store.setPodReady?.(id, reported.get(id) === "ready");
         for (const { id, state, replaced } of response.reservations) {
+          const started = dynamic?.preparing.get(id);
+          if (dynamic && state === "ready" && started !== undefined && published.some((r) => r.id === id && r.phase !== "claimed")) {
+            dynamic.estimator.ready(started, Date.now());
+            dynamic.preparing.delete(id);
+          }
           if (replaced) {
             const path = published.find((r) => r.id === id)?.path ?? id;
             log(`Kubernetes Sandbox: the controller replaced the warm pod for ${path} (${pool.profile}): ` +
@@ -241,7 +283,6 @@ export function createWarmPlanner(options: {
         for (const { id } of published) store.setPodReady?.(id, false);
         // Retry on the next pass; the controller drops reservations it no longer hears about, and
         // retires this profile's warm pods if the inventory was invalid.
-        const poolName = JSON.stringify([pool.connectionId, pool.profile]);
         const message = error instanceof Error ? error.message : String(error);
         if (publishFailures.get(poolName) !== message) {
           publishFailures.set(poolName, message);
@@ -270,18 +311,30 @@ export function createWarmPlanner(options: {
   }
 
   let due = Infinity;
+  let scheduledPass = false;
+  let rerun = false;
   let credentialTimer: ReturnType<typeof setInterval> | undefined;
   function schedule(delay = options.intervalMs ?? 5_000) {
     if (stopped) return;
+    if (scheduledPass) {
+      if (delay === 0) rerun = true;
+      return;
+    }
     // Never postpone an earlier pass, such as one requested by a draft.
     if (Date.now() + delay >= due) return;
     clearTimeout(timer);
     due = Date.now() + delay;
     timer = setTimeout(() => {
       due = Infinity;
+      scheduledPass = true;
       running = running.then(reconcile).catch(() => {
         console.error("Kubernetes Sandbox could not reconcile prepared checkouts and warm pods.");
-      }).finally(() => schedule());
+      }).finally(() => {
+        scheduledPass = false;
+        const delay = rerun ? 0 : undefined;
+        rerun = false;
+        schedule(delay);
+      });
     }, delay);
     timer.unref?.();
   }
@@ -307,6 +360,14 @@ export function createWarmPlanner(options: {
     draft: (projectId: string, repo: string, ref: string, execution: Execution) => use(projectId, repo, ref, execution, true),
     // A created workspace keeps its target warm for its profile.
     created: (projectId: string, repo: string, ref: string, execution: Execution) => use(projectId, repo, ref, execution, false),
+    launch(connectionId: string, profile: string, workspaceId: string, gitDir: string, outcome: WarmOutcome) {
+      const pool = { connectionId, profile };
+      const dynamic = sizing.get(JSON.stringify([connectionId, profile]));
+      const now = Date.now();
+      if (!dynamic || !targets.some((target) => sameKey(target.pool, pool) && target.repo === dirname(gitDir)
+        && target.lastUsed > now - targetTtlMs)) return;
+      if (dynamic.estimator.launch(workspaceId, outcome, now) && (outcome === "hit" || outcome === "empty")) schedule(0);
+    },
     // Which pool the worktree manager should prefer for this project and base.
     preference(repo: string, ref: string): PoolKey | null | undefined {
       const created = creating.get(JSON.stringify([repo, ref]));
@@ -316,11 +377,12 @@ export function createWarmPlanner(options: {
     reconcileNow: () => (running = running.then(reconcile).catch(() => {
       console.error("Kubernetes Sandbox could not reconcile prepared checkouts and warm pods.");
     })),
-    stop() {
+    async stop() {
       stopped = true;
       clearTimeout(timer);
       clearInterval(credentialTimer);
       fetcher?.stop();
+      await Promise.all([running, preparation]);
     },
   };
 }

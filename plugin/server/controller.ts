@@ -53,6 +53,7 @@ const sandboxFailure = z.object({
 export type SandboxFailure = z.infer<typeof sandboxFailure>;
 // How a launch's sandbox was started: a claimed warm pod, or cold and why, and the dead pod it replaces.
 const sandboxStart = z.object({
+  warmOutcome: z.enum(["hit", "empty", "incompatible", "unavailable"]).optional(),
   warm: z.literal(true).optional(), cold: z.string().max(500).optional(), replaced: sandboxFailure.optional(),
 }).refine((start) => start.warm || start.cold !== undefined || start.replaced);
 export type SandboxStart = z.infer<typeof sandboxStart>;
@@ -172,7 +173,7 @@ export async function ensureSandbox(
   c: Connection & { profile: string; privileged?: boolean },
   workspaceId: string,
   paths: { root: string; gitDir: string | null; git: GitLayout; ssh?: string[] },
-  { timeoutMs = 25_000, intervalMs = 1000, credentialRevision }: { timeoutMs?: number; intervalMs?: number; credentialRevision?: string } = {},
+  { timeoutMs = 25_000, intervalMs = 1000, credentialRevision, onStart }: { timeoutMs?: number; intervalMs?: number; credentialRevision?: string; onStart?: (start: SandboxStart) => void } = {},
 ): Promise<(SandboxStart & { gitSubmodules?: string[] }) | undefined> {
   let start: SandboxStart | undefined;
   const deadline = Date.now() + timeoutMs;
@@ -192,7 +193,10 @@ export async function ensureSandbox(
     const { sandbox } = response;
     // The request that started the sandbox says whether it claimed a warm pod (newer controllers; older ones omit it).
     const parsed = sandboxStart.safeParse(response.start);
-    if (!start && parsed.success) start = parsed.data;
+    if (!start && parsed.success) {
+      start = parsed.data;
+      onStart?.(start);
+    }
     if (!sandbox?.deleting && (sandbox?.phase === "Failed" || sandbox?.phase === "Succeeded")) {
       throw new Error("The sandbox stopped before it became ready. Stop it in Paseo and retry.");
     }

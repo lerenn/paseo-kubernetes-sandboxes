@@ -34,6 +34,7 @@ type controllerProfile struct {
 	idle                              time.Duration
 	docker, immediate                 bool
 	warmCount                         int
+	dynamicWarm                       bool
 	settingsRevision, profileRevision string
 	mappings                          []sessionstorage.Mapping
 	optional                          []approvedMount
@@ -551,16 +552,19 @@ func (c *Controller) Launch(ctx context.Context, call Request) (any, error) {
 			return nil, err
 		}
 		if profile.warmCount > 0 {
-			var cold string
-			pod, cold, err = c.warm.claim(ctx, call, profile, name, desired, credential)
+			var cold, outcome string
+			pod, cold, outcome, err = c.warm.claim(ctx, call, profile, name, desired, credential)
 			if err != nil {
 				return nil, err
+			}
+			if profile.dynamicWarm && outcome != "" && desired.annotations[gitLayoutAnnotation] == "linked" {
+				start["warmOutcome"] = outcome
 			}
 			if pod != nil {
 				start["warm"] = true
 			} else if cold != "" {
 				start["cold"] = cold
-				c.reportCold(call, name, cold)
+				c.reportCold(call, name, cold, outcome)
 			}
 		}
 	}

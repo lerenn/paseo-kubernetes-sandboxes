@@ -98,7 +98,7 @@ The resolved profile is validated as before and written to the controller config
 {{- end -}}
 {{- define "sandbox.profileKeys" -}}
 {{- dict
-  "profile" (list "label" "description" "image" "admission" "docker" "appendPrivilegedSuffix" "container" "podSpec" "warmPoolCount" "idleMinutes" "profileChange" "optionalMounts" "sidecars" "mcpRelayEnabled")
+  "profile" (list "label" "description" "image" "admission" "docker" "appendPrivilegedSuffix" "container" "podSpec" "warmPoolCount" "warmPoolSizing" "idleMinutes" "profileChange" "optionalMounts" "sidecars" "mcpRelayEnabled")
   "container" (list "resources")
   "podSpec" (list "nodeSelector" "tolerations" "affinity" "topologySpreadConstraints" "priorityClassName" "runtimeClassName" "imagePullSecrets" "securityContext")
   "podSecurityContext" (list "supplementalGroups") | toJson -}}
@@ -337,6 +337,17 @@ whose claim holds the daemon's home; otherwise NOTES and the installation helper
     {{- end -}}
     {{- if eq $count "0" -}}
       {{- $_ := unset $profile "warmPoolCount" -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if hasKey $profile "warmPoolSizing" -}}
+    {{- $sizing := $profile.warmPoolSizing -}}
+    {{- if or (ne $name "standard") (not (kindIs "map" $sizing)) -}}
+      {{- fail "warmPoolSizing is available on the standard profile and requires min and max." -}}
+    {{- end -}}
+    {{- $min := toJson $sizing.min -}}
+    {{- $max := toJson $sizing.max -}}
+    {{- if or (ne (len $sizing) 2) (not (regexMatch "^[1-9][0-9]?$" $min)) (not (regexMatch "^[1-9][0-9]?$" $max)) (gt (int $min) (int $max)) (gt (int $max) 64) -}}
+      {{- fail "warmPoolSizing requires integer bounds 1 <= min <= max <= 64." -}}
     {{- end -}}
   {{- end -}}
   {{- if and $profile.sharedHome (hasKey $profile.sharedHome "providers") -}}

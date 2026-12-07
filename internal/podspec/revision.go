@@ -56,7 +56,7 @@ func profileRevisions(data []byte) (string, string, error) {
 		}
 		return hashString(kept.render())
 	}
-	return encode("optionalMounts"), encode("optionalMounts", "label", "description", "idleMinutes", "warmPoolCount",
+	return encode("optionalMounts", "warmPoolSizing"), encode("optionalMounts", "label", "description", "idleMinutes", "warmPoolCount", "warmPoolSizing",
 		"profileChange", "appendPrivilegedSuffix"), nil
 }
 

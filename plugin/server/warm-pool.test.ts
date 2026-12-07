@@ -418,7 +418,7 @@ test("the verified Anyshift plan reaches the controller with all 46 linked modul
     await setup;
     assert.equal(await readFile(setupLog, "utf8"), "setup\n");
   } finally {
-    planner.stop();
+    await planner.stop();
     await rm(root, { force: true, recursive: true });
   }
 });
