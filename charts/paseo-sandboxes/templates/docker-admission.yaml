@@ -143,17 +143,12 @@ spec:
     - name: subPaths
       expression: >-
         (variables.pod.containers.exists(c, c.name == 'main' && has(c.volumeMounts)) ?
-          variables.pod.containers.filter(c, c.name == 'main')[0].volumeMounts : []).filter(m, m.mountPath.startsWith((string(variables.repositoryPath) + '/modules/'))).map(m, m.mountPath)
+          variables.pod.containers.filter(c, c.name == 'main')[0].volumeMounts : []).filter(m, m.mountPath.startsWith((string(variables.repositoryPath) + '/modules/'))).map(m, m.mountPath.substring(size(string(variables.repositoryPath) + '/modules/')))
+    - name: subNames
+      expression: "variables.submodules.map(e, e.split(':')[0])"
     - name: subBound
       expression: >-
-        ['/objects', '/refs', '/refs/replace', '/commondir', '/gitdir'].all(k, variables.subPaths.filter(p, p.endsWith(k)) ==
-          variables.submodules.map(e, (string(variables.repositoryPath) + '/modules/') + e.split(':')[0] + (k == '/commondir' || k == '/gitdir' ? '/worktrees/' + e.split(':')[1] : '') + k)) &&
-        variables.subPaths.filter(p, p.endsWith('/logs') && !p.contains('/worktrees/')) ==
-          variables.submodules.map(e, (string(variables.repositoryPath) + '/modules/') + e.split(':')[0] + '/logs') &&
-        variables.subPaths.filter(p, p.endsWith('/logs') && p.contains('/worktrees/')) ==
-          variables.submodules.map(e, (string(variables.repositoryPath) + '/modules/') + e.split(':')[0] + '/worktrees/' + e.split(':')[1] + '/logs') &&
-        variables.subPaths.filter(p, p.contains('/worktrees/') && !p.endsWith('/commondir') && !p.endsWith('/gitdir') && !p.endsWith('/logs')) ==
-          variables.submodules.map(e, (string(variables.repositoryPath) + '/modules/') + e.split(':')[0] + '/worktrees/' + e.split(':')[1])
+        {{- include "sandbox.submodulePathsBound" . | nindent 8 }}
     - name: gitMounts
       expression: >-
         variables.gitLayout == 'linked' ?
@@ -398,12 +393,10 @@ spec:
               size(variables.submodules) <= 128 &&
           size(c.volumeMounts.filter(m, m.mountPath.startsWith((string(variables.repositoryPath) + '/modules/')))) == 8 * size(variables.submodules) &&
           variables.subBound &&
-          ['/objects', '/refs', '/refs/replace', '/commondir', '/gitdir'].all(e, size(c.volumeMounts.filter(m, m.mountPath.startsWith((string(variables.repositoryPath) + '/modules/')) &&
-            m.mountPath.endsWith(e))) == size(variables.submodules)) &&
-          c.volumeMounts.all(m, !m.mountPath.startsWith((string(variables.repositoryPath) + '/modules/')) || (!m.mountPath.matches('/[.][.]?(/|$)') && m.mountPath.substring(size((string(variables.repositoryPath) + '/modules/'))).matches('^[A-Za-z0-9_][A-Za-z0-9._/-]*/(objects|refs|refs/replace|logs|worktrees/[A-Za-z0-9][A-Za-z0-9._-]{0,127}(/(commondir|gitdir|logs))?)$') &&
-            (m.mountPath.endsWith('/logs') ? (m.name == 'git-submodule-logs' && variables.pod.volumes.exists(v, v.name == m.name && has(v.emptyDir))) :
+          c.volumeMounts.all(m, !m.mountPath.startsWith((string(variables.repositoryPath) + '/modules/')) || (
+            (m.mountPath.endsWith('/logs') && !m.mountPath.matches('/worktrees/[^/]+$') ? (m.name == 'git-submodule-logs' && variables.pod.volumes.exists(v, v.name == m.name && has(v.emptyDir))) :
               (m.name == 'repository' && has(m.subPath) && m.subPath == (string(variables.repositorySubPath) + '/modules/') + m.mountPath.substring(size((string(variables.repositoryPath) + '/modules/'))) &&
-                (has(m.readOnly) && m.readOnly) == (m.mountPath.endsWith('/commondir') || m.mountPath.endsWith('/gitdir') || m.mountPath.endsWith('/refs/replace')))))) &&
+                (has(m.readOnly) && m.readOnly) == (m.mountPath.matches('/worktrees/[^/]+/(commondir|gitdir)$') || m.mountPath.endsWith('/refs/replace')))))) &&
               variables.gitMounts.all(p, c.volumeMounts.exists(m, m.name == p[0] && m.mountPath == p[1] &&
                 (p[2] == '' ? !has(m.subPath) : (has(m.subPath) && m.subPath == p[2])) &&
                 (has(m.readOnly) && m.readOnly) == (p[3] == 'ro'))) &&
