@@ -95,13 +95,15 @@ export async function warmSubmodulePolicy(entry: WorktreeSetupEntry | undefined,
   return { key, origin, baseBranches: entry?.baseBranches, destinations };
 }
 
-async function safeOrigin(cwd: string, gitDir?: string) {
+async function safeOrigin(cwd: string, gitDir?: string, signal?: AbortSignal) {
+  signal?.throwIfAborted();
   const config = await localGitConfig(cwd, gitDir ? ["--git-dir", gitDir] : []);
   const urls = config.filter(({ lower }) => lower === "remote.origin.url");
   if (urls.length !== 1 || config.some(({ lower }) => lower.startsWith("url.") || lower === "remote.origin.vcs")) {
     throw new Error("Ambiguous origin or Git URL override.");
   }
   const origin = urls[0]!.value;
+  signal?.throwIfAborted();
   if (await git(cwd, ...(gitDir ? ["--git-dir", gitDir] : []), "remote", "get-url", "origin") !== origin) {
     throw new Error("Git rewrites the origin URL.");
   }
@@ -335,42 +337,83 @@ function localModuleUrls(config: Awaited<ReturnType<typeof submoduleConfig>>, na
   return config.filter(({ key }) => key === `submodule.${name}.url`).map(({ value }) => value);
 }
 
-export async function checkWarmSubmoduleOrigins(r: Reservation, modules: PreparedSubmodule[]) {
-  const parentOrigin = await safeOrigin(r.repo);
+type VerificationOptions = { parallel?: boolean; signal?: AbortSignal };
+const verificationWorkers = 4;
+
+async function verifyModules(
+  modules: PreparedSubmodule[],
+  { parallel, signal }: VerificationOptions,
+  verify: (module: PreparedSubmodule) => Promise<void>,
+) {
+  let next = 0;
+  let failed = false;
+  const worker = async () => {
+    try {
+      while (!failed && next < modules.length) {
+        signal?.throwIfAborted();
+        await verify(modules[next++]!);
+      }
+    } catch (error) {
+      failed = true;
+      throw error;
+    }
+  };
+
+  // Drain commands already in flight before the caller can release its reservation lock
+  // or retire the checkout. Stop taking new modules on failure or cancellation.
+  const results = await Promise.allSettled(Array.from(
+    { length: Math.min(modules.length, parallel ? verificationWorkers : 1) }, worker,
+  ));
+  const failure = results.find((result) => result.status === "rejected");
+  if (failure) throw failure.reason;
+  signal?.throwIfAborted();
+}
+
+export async function checkWarmSubmoduleOrigins(r: Reservation, modules: PreparedSubmodule[], options: VerificationOptions = {}) {
+  const parentOrigin = await safeOrigin(r.repo, undefined, options.signal);
+  options.signal?.throwIfAborted();
   const approved = await approvedDestinations(r.repo, parentOrigin);
   const matches = (url: string, destination: string) => equivalentEndpoints(url, destination) ||
     equivalentEndpoints(resolveDestination(url, parentOrigin, approved), destination);
-  const configs = new Map<string, Awaited<ReturnType<typeof submoduleConfig>>>();
-  for (const { module, origin } of modules) {
+  const configs = new Map<string, ReturnType<typeof submoduleConfig>>();
+  await verifyModules(modules, options, async ({ module, origin }) => {
     if (!origin) throw new Error("Submodule origin was not verified.");
     const parentDir = origin.parent ? commonDirectory(r, origin.parent) : r.commonDir;
     let config = configs.get(parentDir);
     if (!config) {
-      config = await submoduleConfig(parentDir);
+      config = submoduleConfig(parentDir);
       configs.set(parentDir, config);
     }
-    const overrides = localModuleUrls(config, origin.name);
+    const overrides = localModuleUrls(await config, origin.name);
+    options.signal?.throwIfAborted();
     if (overrides.length > 1 || (overrides.length && !matches(overrides[0]!, origin.url)) ||
-        !matches(await safeOrigin(tmpdir(), commonDirectory(r, module)), origin.url)) {
+        !matches(await safeOrigin(tmpdir(), commonDirectory(r, module), options.signal), origin.url)) {
       throw new Error("A prepared submodule URL changed.");
     }
-  }
+  });
 }
 
-export async function checkPreparedSubmodules(r: Reservation, prepared: PreparedSubmodule[], checkWorktree = true) {
+export async function checkPreparedSubmodules(
+  r: Reservation, prepared: PreparedSubmodule[], checkWorktree = true, options: VerificationOptions = {},
+) {
+  options.signal?.throwIfAborted();
   const discovered = await discoverSubmodules(r.path, r.commonDir);
   if (discovered.length !== prepared.length) throw new Error("The prepared submodule mounts changed.");
-  for (const { module, admin, checkout, commit } of prepared) {
+  await verifyModules(prepared, options, async ({ module, admin, checkout, commit }) => {
     const mounted = discovered.some((entry) => entry.module === module && entry.admin === admin && entry.checkout === checkout);
     if (!mounted) throw new Error("A prepared submodule mount changed.");
-    if (!checkWorktree) continue;
-    if (await git(checkout, "symbolic-ref", "-q", "HEAD").catch(() => "") ||
-        await git(checkout, "rev-parse", "HEAD") !== commit ||
-        await git(checkout, "diff", "--cached", "--name-only", "--ignore-submodules=none") ||
-        await git(checkout, "status", "--porcelain", "--untracked-files=all", "--ignored", "--ignore-submodules=all")) {
+    if (!checkWorktree) return;
+    const check = (...args: string[]) => {
+      options.signal?.throwIfAborted();
+      return git(checkout, ...args);
+    };
+    if (await check("symbolic-ref", "-q", "HEAD").catch(() => "") ||
+        await check("rev-parse", "HEAD") !== commit ||
+        await check("diff", "--cached", "--name-only", "--ignore-submodules=none") ||
+        await check("status", "--porcelain", "--untracked-files=all", "--ignored", "--ignore-submodules=all")) {
       throw new Error("A prepared submodule changed.");
     }
-  }
+  });
 }
 
 export async function removePreparedSubmodules(r: Reservation, modules: PreparedSubmodule[]) {

@@ -1,4 +1,4 @@
-import { lifecycle } from "./lifecycle-log.js";
+import { lifecycle, type AdoptionStep } from "./lifecycle-log.js";
 import { createHash, randomBytes } from "node:crypto";
 import { lstat, mkdir, readFile, readdir, realpath, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
@@ -570,12 +570,28 @@ export function createReservationStore(worktreesBase: string, options: {
     lifecycle("checkout", reason ? "failed" : "ready", { reservationId: r.id }, { since });
   }
 
+  async function measureAdoption<T>(reservationId: string, step: AdoptionStep, operation: () => Promise<T>) {
+    const since = performance.now();
+    try {
+      const result = await operation();
+      lifecycle("checkout-adoption", "ready", { reservationId }, { since, step });
+      return result;
+    } catch (error) {
+      lifecycle("checkout-adoption", "failed", { reservationId }, { since, step });
+      throw error;
+    }
+  }
+
   // One claim attempt. Returns the adopted path, "fallback" when Paseo should check out normally
   // while the reservation and its warm pod are kept, or undefined to try the next candidate.
   async function claimOne(r: Reservation, request: PluginWorktreeCreateInput & { kind: "branch-off" }, prefer?: PoolKey | null) {
     if (r.phase !== "ready") return;
     if (r.pool && options.warmSetup) {
-      if (!await currentWarmSetup(r).catch(() => false)) {
+      const policyMatches = await measureAdoption(r.id, "policy", async () => {
+        if (!await currentWarmSetup(r)) throw new Error("The verified warm setup changed.");
+        return true;
+      }).catch(() => false);
+      if (!policyMatches) {
         readyUntil.delete(r.id);
         return;
       }
@@ -589,38 +605,45 @@ export function createReservationStore(worktreesBase: string, options: {
     r.claimHoldUntil = holdUntil;
     let verified = false;
     try {
-      await save(r);
-      if (!await owned(r) || !await unpark(r) || !await untouched(r)) throw new Error("Reservation changed.");
-      if (r.submodules) {
-        await checkPreparedSubmodules(r, r.submodules);
-        await checkWarmSubmoduleOrigins(r, r.submodules);
+      await measureAdoption(r.id, "root-checkout", async () => {
+        await save(r);
+        if (!await owned(r) || !await unpark(r) || !await untouched(r)) throw new Error("Reservation changed.");
+      });
+      const modules = r.submodules;
+      if (modules) {
+        const verification = {
+          parallel: true,
+          signal: holdUntil === undefined ? undefined : AbortSignal.timeout(Math.max(0, holdUntil - Date.now())),
+        };
+        await measureAdoption(r.id, "submodule-checkouts", () => checkPreparedSubmodules(r, modules, true, verification));
+        await measureAdoption(r.id, "submodule-origins", () => checkWarmSubmoduleOrigins(r, modules, verification));
       }
       verified = true;
-      // Paseo fetches the base just before creating the worktree; follow it in place so the
-      // same checkout, and the same warm pod, serve the new base.
-      const target = await resolveCommit(r.repo, r.ref);
-      // Move in the background, so the workspace and its warm pod are handed over right away,
-      // unless the project configuration Paseo reads for setup differs between the two commits.
-      if (r.pool && target !== r.commit && (r.setupKey || await options.warmSetup?.({ ...r, commit: target }))) {
-        verified = false;
-        throw new Error("The verified warm base changed.");
-      }
-      const parallel = target !== r.commit && options.parallel !== false && await configUnchanged(r, target);
-      if (target !== r.commit && !parallel && !await moveTo(r, target, false)) {
-        throw new Error("The base could not be updated in place.");
-      }
-      // Recorded before the branch exists, so a crash right after it still leaves the workspace gated.
-      if (parallel) {
-        r.pending = { target, branch: request.branch };
-        await save(r);
-      }
-      try {
-        const remaining = holdUntil === undefined ? 10 * 60_000 : holdUntil - Date.now();
-        if (remaining <= 0) {
-          throw new Error("The warm claim hold expired.");
+      const parallel = await measureAdoption(r.id, "base", async () => {
+        // Paseo fetches the base just before creating the worktree.
+        const target = await resolveCommit(r.repo, r.ref);
+        if (r.pool && target !== r.commit && (r.setupKey || await options.warmSetup?.({ ...r, commit: target }))) {
+          verified = false;
+          throw new Error("The verified warm base changed.");
         }
-        await runSafeGit(r.path, ["switch", "--quiet", "--no-track", "-c", request.branch],
-          { timeoutMs: remaining, noPrograms: Boolean(r.setupKey) });
+        const moveInBackground = target !== r.commit && options.parallel !== false && await configUnchanged(r, target);
+        if (target !== r.commit && !moveInBackground && !await moveTo(r, target, false)) {
+          throw new Error("The base could not be updated in place.");
+        }
+        // Persist the gate before the branch exists so restart recovery cannot miss it.
+        if (moveInBackground) {
+          r.pending = { target, branch: request.branch };
+          await save(r);
+        }
+        return moveInBackground;
+      });
+      try {
+        await measureAdoption(r.id, "branch", async () => {
+          const remaining = holdUntil === undefined ? 10 * 60_000 : holdUntil - Date.now();
+          if (remaining <= 0) throw new Error("The warm claim hold expired.");
+          await runSafeGit(r.path, ["switch", "--quiet", "--no-track", "-c", request.branch],
+            { timeoutMs: remaining, noPrograms: Boolean(r.setupKey) });
+        });
       } catch (error) {
         delete r.pending;
         throw error;
@@ -925,7 +948,11 @@ export function createReservationStore(worktreesBase: string, options: {
       candidates.sort((a, b) => rank(a) - rank(b) || a.created - b.created);
       const since = performance.now();
       for (const candidate of candidates) {
-        const result = await locked(candidate.id, () => claimOne(candidate, request, prefer));
+        const queuedAt = performance.now();
+        const result = await locked(candidate.id, () => {
+          lifecycle("checkout-adoption", "ready", { reservationId: candidate.id }, { since: queuedAt, step: "lock" });
+          return claimOne(candidate, request, prefer);
+        });
         if (result === "fallback") {
           lifecycle("checkout", "miss", { reservationId: candidate.id }, { since, reason: "incompatible" });
           return;
