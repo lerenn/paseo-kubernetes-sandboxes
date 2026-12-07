@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.9.15
+
+- Preserve stdin bytes across Kubernetes exec WebSocket frames, including long JSON-RPC requests sent to Codex through non-PTY pipes.
+
 ## v0.9.14
 
 - Reduce warm checkout adoption time by verifying independent submodules with bounded concurrency.
