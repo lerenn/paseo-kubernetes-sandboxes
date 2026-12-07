@@ -327,3 +327,141 @@ test("linked modules can warm through ten nesting levels", async () => {
     await rm(root, { force: true, recursive: true });
   }
 });
+
+test("moving origin/main reuses verified nested worktrees and resumes only complete checkpoints", async () => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), "warm-catch-up-"));
+  const previousSSH = process.env.GIT_SSH_COMMAND;
+  const pool = { connectionId: "test", profile: "standard" };
+  const host = "git@catchup.example.test";
+  const repositories = new Map<string, string>();
+  async function repository(name: string) {
+    const repo = join(root, name);
+    repositories.set(name, repo);
+    await mkdir(repo);
+    git(repo, "init", "-qb", "main");
+    git(repo, "remote", "add", "origin", `${host}:project/${name}`);
+    await writeFile(join(repo, "README"), name);
+    git(repo, "add", "README");
+    git(repo, "commit", "-qm", "initial");
+    return repo;
+  }
+  async function links(repo: string, previous: string[], entries: { name: string; path: string; target: string }[]) {
+    for (const path of previous) git(repo, "update-index", "--force-remove", path);
+    await writeFile(join(repo, ".gitmodules"), entries.map(({ name, path }) =>
+      `[submodule "${name}"]\npath = ${path}\nurl = ../${name}\n`).join(""));
+    git(repo, "add", ".gitmodules");
+    for (const { path, target } of entries) {
+      git(repo, "update-index", "--add", "--cacheinfo", `160000,${git(target, "rev-parse", "HEAD")},${path}`);
+    }
+    git(repo, "commit", "-qm", "update gitlinks");
+    return git(repo, "rev-parse", "HEAD");
+  }
+  try {
+    const leaf = await repository("leaf");
+    const old = await repository("removed");
+    const added = await repository("added");
+    const parent = await repository("parent");
+    const repo = await repository("main");
+    const retainedLeaf = { name: "leaf", path: "deps/leaf", target: leaf };
+    await links(parent, [], [retainedLeaf, { name: "removed", path: "deps/removed", target: old }]);
+    const parentLink = { name: "parent", path: "modules/parent", target: parent };
+    const first = await links(repo, [], [parentLink]);
+    await writeFile(join(repo, "README"), "parent only");
+    git(repo, "add", "README");
+    git(repo, "commit", "-qm", "parent worktree advances");
+    const second = git(repo, "rev-parse", "HEAD");
+    await links(parent, ["deps/removed"], [retainedLeaf, { name: "added", path: "deps/added", target: added }]);
+    const third = await links(repo, [], [parentLink]);
+    git(repo, "commit", "--allow-empty", "-qm", "advance four");
+    const fourth = git(repo, "rev-parse", "HEAD");
+    git(repo, "commit", "--allow-empty", "-qm", "advance five");
+    const fifth = git(repo, "rev-parse", "HEAD");
+    const ref = "refs/remotes/origin/main";
+    git(repo, "update-ref", ref, first);
+    const ssh = join(root, "ssh");
+    await writeFile(ssh, `#!/bin/sh
+for arg do last=$arg; done
+case "$last" in
+${[...repositories].map(([name, path]) => `  "git-upload-pack 'project/${name}'") exec git-upload-pack '${path}';;`).join("\n")}
+  *) exit 2;;
+esac
+`, { mode: 0o700 });
+    process.env.GIT_SSH_COMMAND = ssh;
+    const verified: string[] = [];
+    const moves = [second, third, fourth, fifth];
+    const worktrees = join(root, "worktrees");
+    const { verifyBaseOnOrigin } = await import("./verify-checkout.js");
+    const { stat } = await import("node:fs/promises");
+    const identities = new Map<string, { parent: string; leaf: string; inode: number }>();
+    let store: ReturnType<typeof createReservationStore>;
+    const options = {
+      warmSetup: (r: import("./prepared-worktree.js").Reservation) => warmSubmodulePolicy(undefined, r),
+      async verifyOrigin(args: Parameters<typeof verifyBaseOnOrigin>[0]) {
+        const branch = await verifyBaseOnOrigin({ ...args, home: root });
+        verified.push(args.commit);
+        const checkpoint = store.list().find((r) => r.checkpoint);
+        if (checkpoint?.submodules?.length) {
+          const parentPlan = checkpoint.submodules.find(({ module }) => module === "parent")!;
+          const leafPlan = checkpoint.submodules.find(({ module }) => module === "parent/modules/leaf")!;
+          identities.set(checkpoint.commit, { parent: parentPlan.admin, leaf: leafPlan.admin,
+            inode: (await stat(join(leafPlan.checkout, "README"))).ino });
+        }
+        const move = moves.shift();
+        if (move) git(repo, "update-ref", ref, move);
+        return branch;
+      },
+    };
+    store = createReservationStore(worktrees, options);
+    assert.equal(await store.prepare("project", repo, ref, pool), undefined, "one pass bounds repeated advances");
+    const [checkpoint] = store.list();
+    assert.equal(checkpoint?.commit, fourth);
+    assert.equal(checkpoint?.phase, "preparing");
+    assert.equal(checkpoint?.checkpoint, true);
+    assert.deepEqual(verified, [first, second, third, fourth]);
+    assert.deepEqual(identities.get(first), identities.get(second), "parent-only advance preserves linked worktrees");
+    assert.deepEqual(identities.get(second), identities.get(third), "changed parent pin preserves identical nested worktree");
+
+    store = createReservationStore(worktrees, options);
+    await store.load();
+    const [restored] = store.list();
+    assert.equal(restored?.id, checkpoint.id);
+    const request = { kind: "branch-off", repoRoot: repo, sourceCheckout: repo, baseRef: ref,
+      branch: "feature", slug: "feature", path: join(root, "feature"), untrusted: false } as const;
+    store.setPodReady(restored.id, true);
+    assert.equal(await store.claim(request, pool), undefined, "a checkpoint is never claimable");
+    const ready = await store.prepare("project", repo, ref, pool);
+    assert.equal(ready?.id, restored.id);
+    assert.equal(ready?.commit, fifth);
+    assert.equal(ready?.phase, "ready");
+    assert.deepEqual(verified, [first, second, third, fourth, fifth]);
+    assert.deepEqual(ready?.submodules?.map(({ module }) => module), ["parent", "parent/modules/added", "parent/modules/leaf"]);
+    assert.equal(ready?.submodules?.find(({ module }) => module === "parent/modules/leaf")?.admin, identities.get(first)?.leaf);
+    await assert.rejects(stat(join(ready!.path, "modules/parent/deps/removed")), { code: "ENOENT" });
+
+    // Simulate a process exit after fencing the receipt but before the
+    // checkout mutation completed. The next process must start cold.
+    const receipt = join(worktrees, ".sandbox-reservations", ready!.id + ".json");
+    await writeFile(receipt, JSON.stringify({ ...ready, phase: "preparing", checkpoint: undefined }));
+    await writeFile(join(ready!.path, "README"), "interrupted mutation");
+    store = createReservationStore(worktrees, options);
+    await store.load();
+    store.setPodReady(ready!.id, true);
+    assert.equal(await store.claim(request, pool), undefined);
+    assert.ok(store.list().every((r) => r.phase !== "ready"));
+
+    const sixth = await links(repo, [parentLink.path], []);
+    git(repo, "commit", "--allow-empty", "-qm", "advance without gitlinks");
+    const seventh = git(repo, "rev-parse", "HEAD");
+    moves.push(sixth, seventh);
+    const plain = await store.prepare("project", repo, ref, pool);
+    assert.equal(plain?.commit, seventh);
+    assert.equal(plain?.phase, "ready");
+    assert.equal(plain?.submodules, undefined);
+    assert.equal(plain?.checkpointPolicy, undefined);
+    assert.deepEqual(verified.slice(-3), [fifth, sixth, seventh], "each new revision stays origin-verified after the last gitlink is removed");
+  } finally {
+    if (previousSSH === undefined) delete process.env.GIT_SSH_COMMAND;
+    else process.env.GIT_SSH_COMMAND = previousSSH;
+    await rm(root, { recursive: true, force: true });
+  }
+});
