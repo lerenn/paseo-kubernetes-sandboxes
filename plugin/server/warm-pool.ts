@@ -267,8 +267,7 @@ export function createWarmPlanner(options: {
           Math.min(preferred, Math.max(0, open.length - wanted)) : 0;
         for (const r of extra.splice(keep)) {
           if (r.phase !== "ready") continue;
-          if (surge) surplus.add(r.id);
-          else await store.retire(r.id);
+          surplus.add(r.id);
           dynamic?.preparing.delete(r.id);
         }
         if (!surge || (wanted > 0 && preferred + extra.length < 2 * wanted)) {
@@ -277,8 +276,8 @@ export function createWarmPlanner(options: {
           }
         }
       }
-      // Publish ready and recently claimed checkouts; the controller keeps one pod per unclaimed checkout.
-      const claimInFlight = (r: Reservation) => r.phase === "claiming" ||
+      // Publish an acknowledged standby during claim verification without asking for a new pod.
+      const claimInFlight = (r: Reservation) => (r.phase === "claiming" && (r.claimHoldUntil ?? 0) > Date.now()) ||
         (r.phase === "claimed" && !r.released && (r.claimedAt ?? 0) > Date.now() - claimedGraceMs);
       const candidates = store.list().filter((r) => sameKey(r.pool, pool) &&
         (claimInFlight(r) || (!retiring.has(r.id) && !surplus.has(r.id) &&
@@ -296,8 +295,12 @@ export function createWarmPlanner(options: {
           if (eligibility.get(r.id) !== true) lifecycle("reservation", "eligible", identity, { write: log });
           eligibility.set(r.id, true);
         } catch {
+          // A claim can unpark the admin directory while this pass checks it.
+          // Its own verification decides whether to keep the standby.
+          const current = store.list().find(({ id }) => id === r.id);
+          if (current && (current.phase === "claiming" || current.phase === "claimed")) continue;
           store.setPodReady?.(r.id, false);
-          if (r.submodules) await store.retire(r.id);
+          if (r.submodules) retireAfterPublish(r.id);
           if (eligibility.get(r.id) !== false) lifecycle("reservation", "ineligible", identity, { reason: "checkout-mismatch", write: log });
           eligibility.set(r.id, false);
         }

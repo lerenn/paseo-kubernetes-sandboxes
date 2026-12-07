@@ -150,7 +150,7 @@ test("restart recovers interrupted claims and preparations and sweeps orphaned p
     for (const r of [interrupted, adopted]) {
       await mkdir(join(f.repo, ".git", "worktrees"), { recursive: true });
       execFileSync("mv", [join(f.repo, ".git", "paseo-sandbox-reserved", r.id), join(f.repo, ".git", "worktrees", r.id)]);
-      await writeFile(join(records, `${r.id}.json`), JSON.stringify({ ...r, phase: "claiming" }));
+      await writeFile(join(records, `${r.id}.json`), JSON.stringify({ ...r, phase: "claiming", claimHoldUntil: Date.now() + 120_000 }));
     }
     // Crash after the branch was created: the checkout belongs to the new workspace.
     f.git("-C", adopted.path, "switch", "-q", "-c", "adopted");
@@ -165,8 +165,39 @@ test("restart recovers interrupted claims and preparations and sweeps orphaned p
     assert.equal(await exists(kept.path), true);
     const phases = Object.fromEntries(second.list().map((r) => [r.id, r.phase]));
     assert.deepEqual(phases, { [adopted.id]: "claimed", [kept.id]: "ready" });
+    assert.equal(second.list().find(({ id }) => id === adopted.id)?.claimHoldUntil, undefined);
     assert.deepEqual(listed(f.git).sort(), [f.repo, adopted.path].sort());
     assert.deepEqual((await second.claim(f.request("feature")))?.path, kept.path);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("an expired in-flight claim cannot create a branch or be reused", async (t) => {
+  const f = await fixture();
+  try {
+    let now = Date.now();
+    t.mock.method(Date, "now", () => now);
+    const pool = { connectionId: "c", profile: "standard" };
+    const store = createReservationStore(f.base);
+    const reserved = (await store.prepare("project", f.repo, "main", pool))!;
+    store.setPodReady(reserved.id, true);
+    const claim = store.claim(f.request("expired"), pool);
+    const holdUntil = await Promise.race([
+      claim.then(() => undefined),
+      (async () => {
+        while (store.list()[0]?.phase === "ready") await new Promise<void>((resolve) => setImmediate(resolve));
+        return store.list()[0]?.claimHoldUntil;
+      })(),
+    ]);
+    assert.ok(holdUntil && holdUntil > now);
+    await store.refresh(reserved.id);
+    assert.equal(store.list()[0]?.phase, "claiming", "refresh must not wait behind verification");
+    now = holdUntil;
+    assert.equal(await store.claim(f.request("duplicate"), pool), undefined);
+    assert.equal(await claim, undefined);
+    assert.equal(await exists(reserved.path), false);
+    assert.equal(f.git("branch", "--list", "expired", "duplicate"), "");
   } finally {
     await f.cleanup();
   }

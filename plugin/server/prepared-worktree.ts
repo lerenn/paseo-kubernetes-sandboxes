@@ -38,6 +38,8 @@ export type Reservation = {
   phase: Phase;
   created: number;
   claimedAt?: number;
+  // Keep the already acknowledged standby while this process validates the claim.
+  claimHoldUntil?: number;
   setupKey?: string;
   submodules?: PreparedSubmodule[];
   // A base commit the checkout could not move to in place; skipped until the base moves again.
@@ -128,6 +130,7 @@ export function createReservationStore(worktreesBase: string, options: {
   const reservations = new Map<string, Reservation>();
   const readyUntil = new Map<string, number>();
   const readyLeaseMs = 10_000;
+  const claimHoldMs = 2 * 60_000;
   const admin = (r: Reservation) => join(r.commonDir, "worktrees", r.id);
   const parked = (r: Reservation) => join(r.commonDir, parkDirectory, r.id);
   // Claim, refresh and retirement of one reservation never overlap.
@@ -491,7 +494,12 @@ export function createReservationStore(worktreesBase: string, options: {
       }
       if (JSON.stringify(r.pool) !== JSON.stringify(prefer) || (readyUntil.get(r.id) ?? 0) <= Date.now()) return;
     }
+    const now = Date.now();
+    const holdUntil = r.pool && JSON.stringify(r.pool) === JSON.stringify(prefer) &&
+      (readyUntil.get(r.id) ?? 0) > now ? now + claimHoldMs : undefined;
+    readyUntil.delete(r.id);
     r.phase = "claiming";
+    r.claimHoldUntil = holdUntil;
     let verified = false;
     try {
       await save(r);
@@ -520,11 +528,17 @@ export function createReservationStore(worktreesBase: string, options: {
         await save(r);
       }
       try {
-        await inCheckout(r, false, "switch", "--quiet", "--no-track", "-c", request.branch);
+        const remaining = holdUntil === undefined ? 10 * 60_000 : holdUntil - Date.now();
+        if (remaining <= 0) {
+          throw new Error("The warm claim hold expired.");
+        }
+        await runSafeGit(r.path, ["switch", "--quiet", "--no-track", "-c", request.branch],
+          { timeoutMs: remaining, noPrograms: Boolean(r.setupKey) });
       } catch (error) {
         delete r.pending;
         throw error;
       }
+      delete r.claimHoldUntil;
       r.phase = "claimed";
       r.claimedAt = Date.now();
       r.released = prefer !== undefined && JSON.stringify(prefer) !== JSON.stringify(r.pool);
@@ -532,7 +546,8 @@ export function createReservationStore(worktreesBase: string, options: {
       if (parallel) startUpdate(r);
       return { type: "created" as const, path: r.path };
     } catch {
-      if (verified) {
+      delete r.claimHoldUntil;
+      if (verified && (holdUntil === undefined || holdUntil > Date.now())) {
         // Keep the reservation (and its warm pod) when it is still untouched; Paseo checks out normally.
         try {
           if (!await git(r.path, "symbolic-ref", "-q", "HEAD").catch(() => "") && await untouched(r)) {
@@ -560,7 +575,9 @@ export function createReservationStore(worktreesBase: string, options: {
 
     refresh: (reservationId: string, surge = false) => {
       const r = reservations.get(reservationId);
-      return r ? locked(r.id, () => refresh(r, surge)) : Promise.resolve();
+      // A claim owns the checkout until verification finishes. Keep the planner
+      // free to publish the existing standby instead of waiting behind that claim.
+      return r && !locks.has(r.id) ? locked(r.id, () => refresh(r, surge)) : Promise.resolve();
     },
 
     sweepLegacy: (repo: string, workspaceDirectories: readonly string[], stateRoots: readonly string[]) =>
@@ -574,6 +591,7 @@ export function createReservationStore(worktreesBase: string, options: {
         try {
           const r = JSON.parse(await readFile(join(recordsDirectory, name), "utf8")) as Reservation;
           if (r.id !== name.slice(0, -5) || r.path !== join(worktreesBase, projectHash(dirname(r.commonDir)), r.id)) continue;
+          delete r.claimHoldUntil;
           reservations.set(r.id, r);
           if (r.commonDir === join(r.repo, ".git")) {
             knowRepository(r.repo, r.commonDir);
