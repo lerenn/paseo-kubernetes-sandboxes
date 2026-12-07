@@ -273,6 +273,7 @@ export function Card({
   icon,
   description,
   badge,
+  headerActions,
   grow = false,
   children,
 }: {
@@ -281,6 +282,7 @@ export function Card({
   icon: string;
   description?: string;
   badge?: ReactNode;
+  headerActions?: ReactNode;
   grow?: boolean;
   children: ReactNode;
 }) {
@@ -298,41 +300,47 @@ export function Card({
         gap: 20,
       }}
     >
-      <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 12 }}>
-        <View
-          style={{
-            height: 38,
-            width: 38,
-            borderRadius: 10,
-            backgroundColor: theme.colors.surface2,
-            alignItems: "center",
-            justifyContent: "center",
-          }}
-        >
-          <Icon name={icon} size={20} color={theme.colors.accent} />
-        </View>
-        <View style={{ flex: 1, gap: 4 }}>
-          <Text
+      <View style={{ flexDirection: "row", flexWrap: headerActions ? "wrap" : undefined, alignItems: "flex-start", gap: 12 }}>
+        <View style={{ flexDirection: "row", flexGrow: 1, flexBasis: headerActions ? "auto" : 0,
+          alignItems: headerActions ? "center" : "flex-start", gap: 12 }}>
+          <View
             style={{
-              fontSize: 18,
-              lineHeight: 24,
-              fontWeight: "600",
-              color: theme.colors.foreground,
+              height: 38,
+              width: 38,
+              borderRadius: 10,
+              backgroundColor: theme.colors.surface2,
+              alignItems: "center",
+              justifyContent: "center",
             }}
           >
-            {title}
-          </Text>
-          {description && <Text
-            style={{
-              fontSize: 14,
-              lineHeight: 21,
-              color: theme.colors.foregroundMuted,
-            }}
-          >
-            {description}
-          </Text>}
+            <Icon name={icon} size={20} color={theme.colors.accent} />
+          </View>
+          <View style={{ flex: headerActions ? undefined : 1, gap: 4 }}>
+            <Text role="heading"
+              style={{
+                fontSize: 18,
+                lineHeight: 24,
+                fontWeight: "600",
+                color: theme.colors.foreground,
+              }}
+            >
+              {title}
+            </Text>
+            {description && <Text
+              style={{
+                fontSize: 14,
+                lineHeight: 21,
+                color: theme.colors.foregroundMuted,
+              }}
+            >
+              {description}
+            </Text>}
+          </View>
         </View>
         {badge}
+        {headerActions && <View style={{ marginLeft: "auto", maxWidth: "100%", flexShrink: 1 }}>
+          {headerActions}
+        </View>}
       </View>
       {children}
     </View>

@@ -372,13 +372,10 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
 
           {tab === "profiles" && (
             <View style={{ width: "100%", maxWidth: 1180, alignSelf: "center" }}>
-              <Card theme={theme} icon="Layers" title="Profiles">
+              <ProfilePage theme={theme} rows={profileRows} config={config} revision={revision}
+                disabled={profileControlsDisabled} defaultPicker={defaultPicker}
+                onRefresh={() => setDiscoveryRun((run) => run + 1)}>
                 {config.connections.length === 0 && <Text style={text}>Set up the Gateway to see available profiles.</Text>}
-                {profileRows.length > 0
-                  ? <ProfilePage theme={theme} rows={profileRows} config={config} revision={revision}
-                      disabled={profileControlsDisabled} defaultPicker={defaultPicker}
-                      onRefresh={() => setDiscoveryRun((run) => run + 1)} />
-                  : defaultPicker}
                 {profileSources.map(({ connection, status }) => status && (
                   <View key={connection.id} style={[table.divider, { borderColor: theme.colors.border, paddingTop: 12, gap: 4 }]}>
                     <Text role="heading" style={[text, table.heading, { color: theme.colors.foreground }]}>
@@ -387,7 +384,7 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
                     <Text style={text}>{status}</Text>
                   </View>
                 ))}
-              </Card>
+              </ProfilePage>
             </View>
           )}
 

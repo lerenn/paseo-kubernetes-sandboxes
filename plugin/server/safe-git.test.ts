@@ -151,6 +151,43 @@ test("trusted scoped credential helpers keep their order and resets", async () =
   }
 });
 
+test("isolated Git preserves the daemon's path-scoped HTTPS credential lookup", async () => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), "safe-git-credential-path-"));
+  const homeConfig = join(root, "global.config");
+  const previous = process.env.GIT_CONFIG_GLOBAL;
+  try {
+    process.env.GIT_CONFIG_GLOBAL = homeConfig;
+    await writeFile(homeConfig, "");
+    run(root, "init", "--quiet");
+    const host = "forge.example.invalid";
+    const credential = `credential.https://${host}`;
+    const helper = join(root, "credential-helper.sh");
+    await writeFile(helper, `#!/bin/sh
+      path=
+      while IFS= read -r line && [ -n "$line" ]; do
+        case "$line" in path=*) path=\${line#path=};; esac
+      done
+      if [ "$path" = org/private.git ]; then
+        printf '%s\\n' username=fixture password=test-only
+      fi
+    `, { mode: 0o700 });
+    run(root, "config", "--global", "credential.useHttpPath", "false");
+    run(root, "config", "--global", `${credential}.useHttpPath`, "true");
+    run(root, "config", "--global", `${credential}.helper`, `!${helper}`);
+    const fill = (path: string) => runSafeGit(root, ["credential", "fill"], {
+      isolatedConfig: true, input: `protocol=https\nhost=${host}\npath=${path}\n\n`,
+    });
+    assert.match(await fill("org/private.git"), /^username=fixture$/m);
+    await assert.rejects(fill("org/other.git"), /terminal prompts disabled|unable to get password from user/);
+    run(root, "config", "--global", `${credential}.useHttpPath`, "false");
+    await assert.rejects(fill("org/private.git"), /terminal prompts disabled|unable to get password from user/);
+  } finally {
+    if (previous === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+    else process.env.GIT_CONFIG_GLOBAL = previous;
+    await rm(root, { force: true, recursive: true });
+  }
+});
+
 test("planted proxy, TLS, transport and LFS settings are overridden", async () => {
   const root = await mkdtemp(join(await realpath(tmpdir()), "safe-git-net-"));
   try {

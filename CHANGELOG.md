@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.9.8
+
+- Preserve the daemon’s path-scoped HTTPS credential lookup when verifying warm submodule origins in isolation.
+
+## v0.9.7
+
+- Materialize verified warm submodule worktrees in bounded batches to handle file creation on shared storage.
+
+## v0.9.6
+
+- Use Paseo’s adaptive dropdown to select a profile and keep its full name visible.
+- Group the workspace default and Refresh controls in the Profiles header.
+
+## v0.9.5
+
+- Warm eligible Git repositories with verified recursive submodule mounts, including freshly initialized modules.
+- Fall back to cold checkout when a module URL, gitlink, or mount plan fails verification.
+
 ## v0.9.4
 
 - Prepare verified submodule checkouts and their mounts before warming Anyshift workspaces.
