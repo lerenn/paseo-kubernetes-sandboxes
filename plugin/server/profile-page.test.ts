@@ -27,8 +27,8 @@ test("one profile at a time: selector, default, overview, resources and its moun
   const theme = { colors: new Proxy({}, { get: () => "#eeeeee" }) };
   const client = new QueryClient({ defaultOptions: { queries: { gcTime: 0 } } });
   let view!: ReactTestRenderer;
-  const render = (defaultProfile: string, shown = rows) => createElement(QueryClientProvider, { client }, createElement(ProfilePage as ElementType, {
-    theme, rows: shown, config: config(defaultProfile), revision: "r", disabled: false,
+  const render = (defaultProfile: string, shown = rows, disabled = false) => createElement(QueryClientProvider, { client }, createElement(ProfilePage as ElementType, {
+    theme, rows: shown, config: config(defaultProfile), revision: "r", disabled,
     defaultPicker: createElement("text", {}, "Default for new workspaces"), onRefresh: () => { refreshes++; },
   }));
   // Paths carry zero-width break opportunities after each "/".
@@ -42,21 +42,35 @@ test("one profile at a time: selector, default, overview, resources and its moun
   await act(async () => { view = create(render("docker")); });
   t.after(async () => { await act(async () => view.unmount()); client.clear(); });
 
-  const trigger = (label: string) => view.root.findAllByType("button" as ElementType)
-    .find((node) => node.props.accessibilityLabel === `Profile, ${label}`);
-  const select = trigger("Pod (+ Docker)");
+  const dropdown = () => view.root.findAllByType("select" as ElementType);
+  const [select] = dropdown();
   assert.ok(select);
-  assert.equal(select.props.style[0].width, "100%");
-  const selectedName = select.findByType("text" as ElementType);
-  assert.deepEqual(selectedName.children, ["Pod (+ Docker)"]);
-  assert.equal(selectedName.props.numberOfLines, undefined);
-  const selectorRow = select.parent!;
-  const [firstRow, secondRow] = selectorRow.parent!.children;
-  assert.equal(firstRow, selectorRow);
-  assert.ok(secondRow && typeof secondRow !== "string");
-  assert.equal(secondRow.props.style.flexWrap, "wrap");
-  assert.match(JSON.stringify(secondRow.findAllByType("text" as ElementType).map(({ children }) => children)),
-    /Default for new workspaces.*Refresh/);
+  assert.equal(select.props.label, "Profile");
+  assert.equal(select.props.disabled, false);
+  assert.deepEqual(select.props.options, [
+    { label: "Pod", value: '["lab","standard"]' },
+    { label: "Pod (+ Docker)", value: '["lab","docker"]' },
+  ]);
+  assert.equal(select.props.value, '["lab","docker"]');
+  assert.equal(select.parent?.props.style.width, "100%");
+  const title = view.root.findAllByProps({ role: "heading" }).find(({ children }) => children[0] === "Profiles");
+  assert.ok(title);
+  const header = title.parent!.parent!.parent!;
+  assert.equal(header.props.style.flexWrap, "wrap");
+  const [headingGroup, actions] = header.children;
+  assert.ok(headingGroup && typeof headingGroup !== "string");
+  assert.ok(actions && typeof actions !== "string");
+  assert.equal(actions.props.style.marginLeft, "auto");
+  const [toolbar] = actions.children;
+  assert.ok(toolbar && typeof toolbar !== "string");
+  assert.equal(toolbar.props.style.flexWrap, "wrap");
+  assert.deepEqual(toolbar.findAllByType("text" as ElementType).map(({ children }) => children.join("")),
+    ["Default for new workspaces", "Refresh"]);
+  assert.deepEqual(view.root.findAll((node) => node === header || node === select), [header, select]);
+  const selectedHeading = view.root.findAllByProps({ role: "heading" }).find(({ children }) => children[0] === "Pod (+ Docker)");
+  assert.ok(selectedHeading);
+  assert.equal(selectedHeading.props.numberOfLines, undefined);
+  assert.equal(view.root.findAllByProps({ accessibilityRole: "radiogroup" }).length, 0);
 
   assert.match(display(), /"Pod \(\+ Docker\)"/);
   assert.doesNotMatch(display(), /\(privileged\)/);
@@ -65,22 +79,19 @@ test("one profile at a time: selector, default, overview, resources and its moun
   assert.match(display(), /"MCP relay"/);
   assert.doesNotMatch(display(), /Unset/);
   // Switching shows only that profile, and is remembered.
-  await act(async () => select.props.onPress());
-  const choices = view.root.findAllByType("button" as ElementType)
-    .filter((node) => node.props.accessibilityRole === "radio");
-  assert.deepEqual(choices.map((node) => node.props.accessibilityLabel), ["Pod", "Pod (+ Docker)"]);
-  assert.equal(choices[1]!.props.accessibilityState.checked, true);
-  await act(async () => choices[0]!.props.onPress());
-  assert.equal(trigger("Pod")?.props.accessibilityState.expanded, false);
+  await act(async () => select.props.onValueChange('["lab","standard"]'));
+  assert.equal(dropdown()[0]?.props.value, '["lab","standard"]');
   assert.match(display(), /"Pod".*"standard".*"Default sandbox"/);
   assert.match(display(), /"Main".*"250m \/ 2"/);
   assert.doesNotMatch(display(), /Docker sidecar/);
   await act(async () => { view.update(createElement("view")); });
   await act(async () => { view.update(render("docker")); });
-  assert.ok(trigger("Pod"));
+  assert.equal(dropdown()[0]?.props.value, '["lab","standard"]');
+  await act(async () => { view.update(render("docker", rows, true)); });
+  assert.equal(dropdown()[0]?.props.disabled, true);
   // A single profile needs no selector. Refresh still reloads its mounts.
   await act(async () => { view.update(render("standard", [rows[0]!])); });
-  assert.equal(trigger("Pod"), undefined);
+  assert.equal(dropdown().length, 0);
   assert.match(display(), /Default for new workspaces/);
   const before = reads.length;
   await press("Refresh");
