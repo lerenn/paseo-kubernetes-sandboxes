@@ -13,16 +13,20 @@ export const setupLabels: Record<WorkspaceSetup["state"], string> = {
   failed: "Setup failed",
 };
 
-export function launchLabel(progress?: WorkspaceProgress): string | undefined {
+export function launchLabel(progress?: WorkspaceProgress, reconnecting = false): string | undefined {
   if (!progress) return undefined;
   if (progress.checkout === "failed") return "Checkout failed";
   if (progress.checkout === "moving") return "Updating checkout…";
   if (progress.setup?.state === "failed") return progress.setup.provisioning ? "Sandbox provisioning failed" : setupLabels.failed;
+  if (progress.sandboxLookupError === "unauthorized") return "Sandbox access denied";
   if (progress.setup?.state === "pending") return progress.setup.provisioning ? "Provisioning sandbox…" : setupLabels.pending;
   if (progress.sandbox === "starting") return "Provisioning sandbox…";
   if (progress.sandbox === "failed") return "Sandbox failed";
   if (progress.sandbox === "running") return "Sandbox ready";
-  if (progress.sandbox === "unknown") return "Sandbox status unavailable";
+  if (progress.sandbox === "unknown") {
+    if (progress.sandboxLookupError === "controller-draining") return "Waiting for previous controller";
+    return reconnecting ? "Sandbox reconnecting…" : "Sandbox status unavailable";
+  }
   if (progress.sandbox === "stopping") return "Sandbox stopping";
   if (progress.sandbox === "stuck") return "Sandbox stuck stopping";
 }

@@ -3,9 +3,9 @@ import { lifecycle, type Identity } from "./server/lifecycle-log.js";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { podsList, controllerCheck, executionOptions, prepareCheckout, prepareSettingsSave, profileMounts, readProfileMounts, readWarmPool, setProfileMount, sandboxRestarts, sandboxStop, workspaceSetupRetry, workspaceSetupStatus, workspaceLaunchStatus, workspacesList, type SandboxState, type WorkspaceSetup } from "./shared/contracts.js";
+import { podsList, controllerCheck, executionOptions, prepareCheckout, prepareSettingsSave, profileMounts, readProfileMounts, readWarmPool, setProfileMount, sandboxRestarts, sandboxStop, workspaceSetupRetry, workspaceSetupStatus, workspaceLaunchStatus, workspacesList, type SandboxState, type WorkspaceProgress, type WorkspaceSetup } from "./shared/contracts.js";
 import { isConfigured, workspaceRoute, sandboxSettings, type Configuration } from "./shared/settings.js";
-import { call, getSandbox, getSandboxFailure, health, profiles, SandboxProvisioningPending, stopSandbox, type SandboxStatus } from "./server/controller.js";
+import { call, ControllerError, GatewayUnavailable, getSandbox, getSandboxFailure, health, profiles, SandboxProvisioningPending, stopSandbox, type SandboxStatus } from "./server/controller.js";
 import { createCrashRecovery } from "./server/crash-recovery.js";
 import { serveEnsureSocket } from "./server/ensure-socket.js";
 import { clearEnsureSocket, setEnsureSocket } from "./server/launch.js";
@@ -33,6 +33,16 @@ function state(sandbox: SandboxStatus): SandboxState {
   if (sandbox.deleting) return sandbox.stuckTerminatingSeconds === undefined ? "stopping" : "stuck";
   if (sandbox.phase === "Failed" || sandbox.phase === "Succeeded") return "failed";
   return sandbox.ready ? "running" : "starting";
+}
+
+function sandboxLookupFailure(error: unknown): Pick<WorkspaceProgress, "sandbox" | "sandboxLookupError"> {
+  if (error instanceof GatewayUnavailable) {
+    return { sandbox: "unknown", sandboxLookupError: error.previousController ? "controller-draining" : "transient" };
+  }
+  if (error instanceof ControllerError && (error.status === 401 || error.status === 403)) {
+    return { sandbox: "unknown", sandboxLookupError: "unauthorized" };
+  }
+  return { sandbox: "unknown" };
 }
 
 export default function contribute(server: PluginServerContext) {
@@ -300,15 +310,17 @@ export default function contribute(server: PluginServerContext) {
     const entries = await paseo.workspaces.list().then(({ entries }) => entries, () => []);
     return listPods(config, entries, setupSummary, planner.preparations());
   });
-  async function workspaceProgress(config: Configuration, id: string, cwd: string) {
+  async function workspaceProgress(config: Configuration, id: string, cwd: string): Promise<WorkspaceProgress> {
     const route = workspaceRoute(config, id);
     if (!route) return { sandbox: "absent" as const };
-    const [sandbox, checkout, setup] = await Promise.all([
-      isConfigured(route.connection) ? getSandbox(route.connection, id).then(state, () => "unknown" as const) : "unknown" as const,
+    const [lookup, checkout, setup] = await Promise.all([
+      isConfigured(route.connection)
+        ? getSandbox(route.connection, id).then((sandbox) => ({ sandbox: state(sandbox) }), sandboxLookupFailure)
+        : { sandbox: "unknown" as const },
       reservations.checkoutStatus(cwd).catch(() => undefined),
       setupSummary(id),
     ]);
-    return { sandbox: sandbox === "absent" && provisioning.has(id) ? "starting" as const : sandbox, checkout, setup };
+    return { ...lookup, sandbox: lookup.sandbox === "absent" && provisioning.has(id) ? "starting" : lookup.sandbox, checkout, setup };
   }
   server.handle(workspaceLaunchStatus, async ({ workspaceId }, { paseo }) => {
     const workspace = await paseo.workspaces.ref(workspaceId).refresh();

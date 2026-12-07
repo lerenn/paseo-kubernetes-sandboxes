@@ -73,7 +73,22 @@ export async function call<T>(c: Connection, method: string, path: string, body?
   }
 }
 
-class RolloutRefusal extends ControllerError {}
+export class GatewayUnavailable extends ControllerError {
+  constructor(status: number, message: string, public readonly previousController = false) {
+    super(status, message);
+  }
+}
+
+class RolloutRefusal extends GatewayUnavailable {}
+
+const transientNetworkCodes = new Set(["EAI_AGAIN", "ECONNREFUSED", "ECONNRESET", "EHOSTUNREACH", "ENETUNREACH", "ETIMEDOUT"]);
+
+function gatewayConnectionError(error: NodeJS.ErrnoException): ControllerError {
+  const message = `Could not reach the Gateway (${error.code ?? error.message}).`;
+  return error.code && transientNetworkCodes.has(error.code)
+    ? new GatewayUnavailable(0, message)
+    : new ControllerError(0, message);
+}
 
 // One JSON request to the Gateway. The token is read per call (a rotated file is picked up) and never logged.
 function requestGateway<T>(c: Connection, method: string, path: string, body?: unknown, timeoutMs = 15_000, retried = false): Promise<T> {
@@ -106,7 +121,7 @@ function requestGateway<T>(c: Connection, method: string, path: string, body?: u
       (res) => {
         const chunks: Buffer[] = [];
         let size = 0;
-        res.on("error", reject);
+        res.on("error", (error) => reject(gatewayConnectionError(error)));
         res.on("data", (chunk: Buffer) => {
           size += chunk.length;
           if (size > 256 * 1024) req.destroy(new Error("Gateway response was too large"));
@@ -114,6 +129,11 @@ function requestGateway<T>(c: Connection, method: string, path: string, body?: u
         });
         res.on("end", () => {
           const status = res.statusCode ?? 0;
+          // An ingress can answer before a Gateway is reachable. A Gateway's own 502 may instead
+          // report an API mismatch, and 503 without the rollout marker can indicate a storage error.
+          if (method === "GET" && res.headers[sandboxApiHeader] === undefined && [502, 503, 504].includes(status)) {
+            return reject(new GatewayUnavailable(status, `The Gateway answered ${status}.`));
+          }
           const next = levelForPeer(res.headers[sandboxApiSupportedHeader]);
           if (next !== undefined) gatewayLevels.set(c.controllerUrl, next);
           if (status !== 409 && !compatibleSandboxApi(res.headers[sandboxApiHeader])) {
@@ -127,7 +147,9 @@ function requestGateway<T>(c: Connection, method: string, path: string, body?: u
             return reject(new ControllerError(status, "The Gateway returned an invalid response."));
           }
           if (status === 503 && res.headers[rolloutRetryHeader] === "1") {
-            return reject(new RolloutRefusal(status, String(parsed?.error ?? "Sandbox leadership is changing.")));
+            const message = String(parsed?.error ?? "Sandbox leadership is changing.");
+            const previousController = message === "This workspace is still running a command on the previous controller. Retry shortly.";
+            return reject(new RolloutRefusal(status, message, previousController));
           }
           // A refused request was never acted on, so it is safe to resend at the level the Gateway serves.
           // The body is the same at every level today; see internal/gateway/upstream.go before adding a level.
@@ -140,8 +162,11 @@ function requestGateway<T>(c: Connection, method: string, path: string, body?: u
         });
       },
     );
-    req.on("timeout", () => req.destroy(new Error("timeout")));
-    req.on("error", (e: NodeJS.ErrnoException) => reject(new ControllerError(0, `Could not reach the Gateway (${e.code ?? e.message}).`)));
+    req.on("timeout", () => {
+      reject(new GatewayUnavailable(0, "Could not reach the Gateway (timeout)."));
+      req.destroy();
+    });
+    req.on("error", (error) => reject(gatewayConnectionError(error)));
     req.end(payload);
   });
 }
