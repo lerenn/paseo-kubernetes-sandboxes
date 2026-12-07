@@ -448,7 +448,8 @@ test("preparation rows follow active warm reservations and omit local and retire
 
 test("autosized checkout surge retains a Ready fallback and honors a lower target during rotation", async (t) => {
   const root = await mkdtemp(join(await realpath(tmpdir()), "planner-surge-"));
-  await t.mock.timers.enable({ apis: ["Date"] });
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const advance = (ms: number) => t.mock.timers.setTime(Date.now() + ms);
   const { store } = fakeStore();
   const connection = { id: "lab", name: "Lab", controllerUrl: "https://gateway.test", tokenFile: "/token", gateway: true };
   const execution = { connectionId: "lab", profile: "standard" };
@@ -477,7 +478,7 @@ test("autosized checkout surge retains a Ready fallback and honors a lower targe
   });
   const run = async (count: number) => {
     for (let i = 0; i < count; i++) {
-      t.mock.timers.tick(1000);
+      advance(1000);
       await planner.reconcileNow();
     }
   };
@@ -489,7 +490,6 @@ test("autosized checkout surge retains a Ready fallback and honors a lower targe
     for (const branch of ["old-a", "old-b", "new-a", "new-b"]) execFileSync("git", ["-C", repo, "branch", branch]);
 
     await planner.created("project", repo, "old-a", execution);
-    await planner.created("project", repo, "old-b", execution);
     await run(2);
     const old = store.list().map(({ id }) => id);
     assert.equal(old.length, 2);
@@ -497,7 +497,7 @@ test("autosized checkout surge retains a Ready fallback and honors a lower targe
     await run(2);
 
     await planner.created("project", repo, "new-a", execution);
-    t.mock.timers.tick(1000);
+    advance(1000);
     await planner.created("project", repo, "new-b", execution);
     await run(3);
     const rotating = published.at(-1)!;
@@ -507,7 +507,7 @@ test("autosized checkout surge retains a Ready fallback and honors a lower targe
     assert.equal(new Set(rotating.reservations.flatMap(({ retireFor }) => retireFor ?? [])).size, 2);
 
     // Low demand reduces the live target while both new Pods are starting.
-    t.mock.timers.tick(125_000);
+    advance(125_000);
     await run(1);
     const downsized = published.at(-1)!;
     assert.equal(downsized.standbyTarget, 1);

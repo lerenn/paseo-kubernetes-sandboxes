@@ -264,14 +264,19 @@ func (g *Gateway) profileMounts(w http.ResponseWriter, r *http.Request, principa
 }
 
 func (g *Gateway) warmPool(w http.ResponseWriter, r *http.Request, principal Principal) error {
-	input, _ := requestJSON(w, r, 32768)
+	// A surge publish can carry up to 128 complete checkout mount plans.
+	input, err := requestJSON(w, r, 5*1024*1024)
+	if err != nil {
+		sendError(w, http.StatusBadRequest, "Expected a warm pool JSON object.")
+		return nil
+	}
 	alias, _ := stringField(input, "profile")
 	route, ok := principal.Route(alias)
 	if !ok {
 		sendError(w, http.StatusForbidden, "Warm pool is unavailable for this credential.")
 		return nil
 	}
-	data := keep(input, "reservations", "credentialRevision", "ssh")
+	data := keep(input, "reservations", "credentialRevision", "ssh", "standbyTarget")
 	data["profile"] = quoted(route.Profile)
 	status, result, err := g.backendJSON(r.Context(), route, r.Method, "/v1/warm-pool", data)
 	if err != nil {

@@ -470,3 +470,43 @@ func TestOriginRetainsStoredV0820Spelling(t *testing.T) {
 		}
 	}
 }
+
+func TestWarmPoolForwardsSurgeTargetAndLargeMountPlans(t *testing.T) {
+	route := Route{Record: Record{Alias: "standard", Profile: "pod"}}
+	principal := Principal{routes: map[string]Route{"standard": route}}
+	var forwarded jsonObject
+	g := &Gateway{upstream: backendFunc(func(_ context.Context, got Route, method, path string, body io.Reader, _ string) (*http.Response, error) {
+		if got != route || method != http.MethodPut || path != "/v1/warm-pool" {
+			t.Fatalf("unexpected warm pool route: %+v %s %s", got, method, path)
+		}
+		if err := json.NewDecoder(body).Decode(&forwarded); err != nil {
+			t.Fatal(err)
+		}
+		headers := http.Header{}
+		headers.Set(sandboxAPIHeader, "2")
+		headers.Set(sandboxAPISupportedHeader, "1, 2")
+		return &http.Response{StatusCode: http.StatusOK, Header: headers, Body: io.NopCloser(strings.NewReader(`{"reservations":[]}`))}, nil
+	})}
+	// The exact plan is validated by the controller. Exercise a publish that
+	// can no longer fit in the single workspace request budget.
+	var plans []string
+	for i := range 4 {
+		var modules []string
+		for j := range 46 {
+			modules = append(modules, fmt.Sprintf(`{"module":"%s%d","admin":"%032x"}`, strings.Repeat("repository/", 14), j, j))
+		}
+		plans = append(plans, fmt.Sprintf(`{"id":"%032x","submodules":[%s],"retireFor":"%032x"}`, i, strings.Join(modules, ","), i+4))
+	}
+	reservations := "[" + strings.Join(plans, ",") + "]"
+	req := httptest.NewRequest(http.MethodPut, "/v1/warm-pool", strings.NewReader(
+		`{"profile":"standard","standbyTarget":2,"unexpected":true,"reservations":`+reservations+`}`))
+	resp := httptest.NewRecorder()
+	if err := g.warmPool(resp, req, principal); err != nil || resp.Code != http.StatusOK {
+		t.Fatalf("publish status %d, error %v", resp.Code, err)
+	}
+	if string(forwarded["standbyTarget"]) != "2" || string(forwarded["profile"]) != `"pod"` ||
+		string(forwarded["reservations"]) != reservations || forwarded["unexpected"] != nil {
+		t.Fatalf("surge publish was filtered incorrectly: target %s, profile %s, reservations length %d",
+			forwarded["standbyTarget"], forwarded["profile"], len(forwarded["reservations"]))
+	}
+}

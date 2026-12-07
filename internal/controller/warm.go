@@ -307,6 +307,7 @@ func (w *warmPool) reconcile(ctx context.Context, current *warmInventory) (map[s
 	}
 	assigned := w.assignedReservations(pods, current.principal)
 	fresh, previous := map[string]leadership.SandboxPod{}, map[string]leadership.SandboxPod{}
+	blocked := map[string]bool{}
 	live := 0
 	discard := func(pod *leadership.SandboxPod, problem warmProblem) error {
 		if err := w.client.DeleteSandbox(ctx, pod, true); err != nil {
@@ -341,6 +342,7 @@ func (w *warmPool) reconcile(ctx context.Context, current *warmInventory) (map[s
 		}
 		live++
 		if pod.Metadata.DeletionTimestamp != nil {
+			blocked[id] = true
 			if found && entry.retireFor != "" && !assigned[id] {
 				states[id] = "retiring"
 			}
@@ -375,6 +377,7 @@ func (w *warmPool) reconcile(ctx context.Context, current *warmInventory) (map[s
 			if problem == nil {
 				problem = &warmProblem{Reason: "duplicate-standby"}
 			}
+			blocked[id] = true
 			if err := discard(&pod, *problem); err != nil {
 				return nil, err
 			}
@@ -428,7 +431,7 @@ func (w *warmPool) reconcile(ctx context.Context, current *warmInventory) (map[s
 	// count; the next list observes it before allowing another create.
 	for _, entry := range current.reservations {
 		if _, ok := pending[entry.id]; !ok || entry.claimed || assigned[entry.id] ||
-			entry.retireFor != "" || entry.baseStale || fresh[entry.id].Metadata.Name != "" ||
+			entry.retireFor != "" || entry.baseStale || blocked[entry.id] || fresh[entry.id].Metadata.Name != "" ||
 			live >= 2*current.target || current.retries[entry.id].at.After(time.Now()) {
 			continue
 		}
@@ -445,6 +448,8 @@ func (w *warmPool) reconcile(ctx context.Context, current *warmInventory) (map[s
 		for field, value := range components {
 			manifest.annotations[field] = value
 		}
+		// A failed response may still have created a pod. Charge the slot until the next list.
+		live++
 		pod, err := w.create(ctx, manifest)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -453,7 +458,6 @@ func (w *warmPool) reconcile(ctx context.Context, current *warmInventory) (map[s
 			current.retry(entry.id, warmProblem{Reason: "pod-create-failed"})
 			continue
 		}
-		live++
 		if pod != nil {
 			c.transition(pod, "pool", "enqueued", "")
 		}
@@ -589,6 +593,19 @@ func (w *warmPool) claim(ctx context.Context, call Request, profile controllerPr
 	own := ""
 	outcome := "empty"
 	assigned := w.assignedReservations(pods, call.Principal)
+	// Prefer a Ready current-runtime pod when a rollout briefly has both versions.
+	slices.SortStableFunc(pods, func(a, b leadership.SandboxPod) int {
+		aCurrent := a.Metadata.Annotations[poolRevision] == rev
+		bCurrent := b.Metadata.Annotations[poolRevision] == rev
+		switch {
+		case aCurrent && !bCurrent:
+			return -1
+		case bCurrent && !aCurrent:
+			return 1
+		default:
+			return 0
+		}
+	})
 	for _, pod := range pods {
 		if !w.controller.writers.owns(&pod, call.Principal) || assigned[pod.Metadata.Labels[reservationLabel]] {
 			continue
