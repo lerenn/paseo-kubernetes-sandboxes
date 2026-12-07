@@ -61,6 +61,9 @@ func TestPodInventoryReportsLifecycleAndFiltersOwnership(t *testing.T) {
 			t.Errorf("pod %d: %+v", i, pods[i])
 		}
 	}
+	if pods[0].WorkspaceSlot != "" || pods[1].WorkspaceSlot != "workspace" || pods[2].WorkspaceSlot != "terminating" {
+		t.Fatalf("unexpected workspace slots: %+v", pods)
+	}
 	if pods[0].Reason != "ContainerCreating" {
 		t.Errorf("missing transition reason: %+v", pods[0])
 	}

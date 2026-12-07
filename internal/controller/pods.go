@@ -7,14 +7,15 @@ import (
 )
 
 type podInventoryRow struct {
-	Name       string `json:"name"`
-	Namespace  string `json:"namespace"`
-	Profile    string `json:"profile"`
-	Privileged bool   `json:"privileged"`
-	WarmPool   bool   `json:"warmPool"`
-	State      string `json:"state"`
-	Phase      string `json:"phase"`
-	Reason     string `json:"reason,omitempty"`
+	Name          string `json:"name"`
+	Namespace     string `json:"namespace"`
+	Profile       string `json:"profile"`
+	Privileged    bool   `json:"privileged"`
+	WorkspaceSlot string `json:"workspaceSlot,omitempty"`
+	WarmPool      bool   `json:"warmPool"`
+	State         string `json:"state"`
+	Phase         string `json:"phase"`
+	Reason        string `json:"reason,omitempty"`
 }
 
 func (c *Controller) Pods(ctx context.Context, call Request) (any, error) {
@@ -33,16 +34,18 @@ func (c *Controller) Pods(ctx context.Context, call Request) (any, error) {
 			rows = append(rows, inventoryRow(&pod, name, profile.docker))
 		}
 	}
-	return map[string]any{"pods": rows}, nil
+	return map[string]any{"pods": rows, "instance": c.writers.serviceName}, nil
 }
 
 func inventoryRow(pod *leadership.SandboxPod, profile string, privileged bool) podInventoryRow {
 	status := podStatus(pod)
+	slot := slotWorkspace(pod)
 	row := podInventoryRow{
 		Name: pod.Metadata.Name, Namespace: pod.Metadata.Namespace,
 		Profile: profile, Privileged: privileged,
-		WarmPool: slotWorkspace(pod) == "",
-		Phase:    status.Phase, Reason: limitMessage(inventoryReason(pod)),
+		WorkspaceSlot: slot,
+		WarmPool:      slot == "",
+		Phase:         status.Phase, Reason: limitMessage(inventoryReason(pod)),
 	}
 	switch {
 	case status.Deleting:

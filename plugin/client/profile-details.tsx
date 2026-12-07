@@ -1,9 +1,9 @@
 import { useState, type ReactNode } from "react";
-import { StyleSheet, Text, View } from "react-native";
-import { Icon, ScrollView, SettingsSelect } from "@getpaseo/plugin/client/ui";
+import { Pressable, StyleSheet, Text, View } from "react-native";
+import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import { displayLabel, type SandboxProfile } from "../shared/contracts.js";
 import type { Configuration, NamedConnection } from "../shared/settings.js";
-import { Badge, Button, type Theme } from "./components.js";
+import { Badge, Button, Choice, type Theme } from "./components.js";
 import { MountDetails } from "./profile-mounts.js";
 
 type Row = { connection: NamedConnection; profile: SandboxProfile };
@@ -41,6 +41,7 @@ export function ProfilePage({ theme, rows, config, revision, disabled, defaultPi
   onRefresh(): void;
 }) {
   const [selection, setSelection] = useState<string | undefined>(recall);
+  const [pickerOpen, setPickerOpen] = useState(false);
   const [refreshToken, setRefreshToken] = useState(0);
   const selected = rows.find((row) => keyOf(row) === selection) ?? rows.find((row) => isDefault(row, config)) ?? rows[0];
   if (!selected) return null;
@@ -49,23 +50,44 @@ export function ProfilePage({ theme, rows, config, revision, disabled, defaultPi
   const strong = { color: theme.colors.foreground, fontSize: 13, lineHeight: 19 };
   const heading = { color: theme.colors.foreground, fontSize: 15, fontWeight: "600" as const };
   const border = { borderColor: theme.colors.border };
+  const optionLabel = (row: Row) =>
+    `${displayLabel(row.profile)}${config.connections.length > 1 ? ` · ${row.connection.name}` : ""}`;
   const controller = profile.controller ?? connection.name;
 
   return (
     <View style={styles.page}>
-      <View style={styles.toolbar}>
-        {rows.length > 1 && <View style={styles.select}>
-          <SettingsSelect label="Profile" value={keyOf(selected)} disabled={disabled}
-            options={rows.map((row) => ({
-              value: keyOf(row),
-              label: `${displayLabel(row.profile)}${config.connections.length > 1 ? ` · ${row.connection.name}` : ""}`,
-            }))}
-            onValueChange={(value) => { setSelection(value); remember(value); }} />
+      <View style={styles.controls}>
+        {rows.length > 1 && <View style={styles.section}>
+          <Text style={heading}>Profile</Text>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`Profile, ${optionLabel(selected)}`}
+            accessibilityState={{ expanded: pickerOpen, disabled }}
+            disabled={disabled}
+            onPress={() => setPickerOpen(!pickerOpen)}
+            style={[styles.profileTrigger, border, { opacity: disabled ? 0.45 : 1 }]}
+          >
+            <Text style={[heading, styles.profileName]}>{optionLabel(selected)}</Text>
+            <Icon name="ChevronDown" size={16} color={theme.colors.foregroundMuted} />
+          </Pressable>
+          {pickerOpen && <View accessibilityRole="radiogroup" accessibilityLabel="Profile">
+            {rows.map((row) => {
+              const key = keyOf(row);
+              return <Choice key={key} theme={theme} role="radio" label={optionLabel(row)}
+                checked={row === selected} disabled={disabled} onChange={() => {
+                  setPickerOpen(false);
+                  setSelection(key);
+                  remember(key);
+                }} />;
+            })}
+          </View>}
         </View>}
-        <View style={styles.select}>{defaultPicker}</View>
-        <View style={styles.refresh}>
-          <Button theme={theme} label="Refresh" icon="RefreshCw" disabled={disabled}
-            onPress={() => { onRefresh(); setRefreshToken((token) => token + 1); }} />
+        <View style={styles.toolbar}>
+          <View style={styles.select}>{defaultPicker}</View>
+          <View style={styles.refresh}>
+            <Button theme={theme} label="Refresh" icon="RefreshCw" disabled={disabled}
+              onPress={() => { onRefresh(); setRefreshToken((token) => token + 1); }} />
+          </View>
         </View>
       </View>
 
@@ -121,6 +143,12 @@ export function ProfilePage({ theme, rows, config, revision, disabled, defaultPi
 
 const styles = StyleSheet.create({
   page: { gap: 22, minWidth: 0 },
+  controls: { gap: 12 },
+  profileTrigger: {
+    width: "100%", minHeight: 40, flexDirection: "row", alignItems: "center",
+    gap: 8, padding: 10, borderWidth: 1, borderRadius: 8,
+  },
+  profileName: { flex: 1, minWidth: 0 },
   toolbar: { flexDirection: "row", alignItems: "flex-start", flexWrap: "wrap", gap: 12 },
   select: { flexBasis: 285, flexShrink: 1, minWidth: 0, maxWidth: "100%" },
   refresh: { paddingTop: 1 },

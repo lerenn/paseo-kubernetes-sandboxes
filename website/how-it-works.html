@@ -20,7 +20,8 @@
 <main id="content">
     <h1>How it works</h1>
     <h2 id="launch">Launch hooks</h2>
-    <p>Assigned workspaces show a Kubernetes icon and profile name beside the host in the Paseo sidebar, even when the pod is stopped. If profile discovery is unavailable, the badge shows the saved profile ID. The Kubernetes Sandbox Workspaces tab lists workspace titles, worktree paths, profiles, status, and actions in a table. Scroll it horizontally on narrow screens.</p>
+    <p>Assigned workspaces show a Kubernetes icon and profile name beside the host in the Paseo sidebar, even when the pod is stopped. If profile discovery is unavailable, the badge shows the saved profile ID. The Kubernetes Sandbox Workspaces tab lists sandbox-assigned workspaces, including pending and stopped ones, with their titles, worktree paths, profiles, status, and actions. Scroll it horizontally on narrow screens.</p>
+    <p>The <strong>Pods</strong> tab shows the workspace name and setup state when the Gateway can link the pod to a workspace on this host. Standby pods are waiting to be claimed. Workspaces with setup pending or failed appear separately while they have no linked pod.</p>
     <p>When an opted-in workspace opens an agent or terminal or runs a command, the plugin asks the Gateway to prepare its sandbox. The Gateway checks the token and routes the saved profile to its controller over mutual TLS. The controller checks the backend principal and profile grant before starting or reusing a pod.</p>
     <h2 id="streaming">Command and terminal streaming</h2>
     <p>The launcher sends input and terminal size changes through the Gateway over HTTP/2. The controller bridges the stream to Kubernetes exec and returns standard output, standard error and the command's exit status. Interactive terminals use a remote TTY and return its combined output.</p>

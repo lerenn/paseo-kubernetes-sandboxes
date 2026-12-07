@@ -54,15 +54,25 @@ const sandboxPod = z.object({
   phase: z.string(),
   reason: z.string().optional(),
 });
+const podSetupState = z.enum(["pending", "done", "failed"]);
+const podWorkspace = z.object({
+  name: z.string(),
+  setup: podSetupState.optional(),
+});
 export const podInventory = z.object({
-  pods: z.array(sandboxPod),
+  pods: z.array(sandboxPod.extend({ workspaceId: z.string().optional() })),
   unavailable: z.array(z.string()),
 });
 export const podsList = defineRpc({
   name: "pods.list",
   input: z.object({}),
   output: z.object({
-    pods: z.array(sandboxPod.extend({ connectionId: z.string(), connectionName: z.string() })),
+    pods: z.array(sandboxPod.extend({
+      connectionId: z.string(), connectionName: z.string(), workspace: podWorkspace.optional(),
+    })),
+    waiting: z.array(podWorkspace.extend({
+      id: z.string(), profile: z.string().optional(), setup: z.enum(["pending", "failed"]),
+    })),
     unavailable: z.array(z.string()),
   }),
 });

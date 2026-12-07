@@ -4,7 +4,7 @@ import { createElement, type ElementType } from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
-test("Pods shows warm assignments, lifecycle state, and partial inventory", async (t) => {
+test("Pods shows standby, assignments and setup, lifecycle state, and partial inventory", async (t) => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   t.mock.module("react-native", { namedExports: { Text: "text", View: "view", Pressable: "button" } });
   t.mock.module("@getpaseo/plugin/client/ui", {
@@ -15,8 +15,10 @@ test("Pods shows warm assignments, lifecycle state, and partial inventory", asyn
       { name: "warm-pod", namespace: "standard-ns", connectionId: "lab", connectionName: "Lab",
         controller: "standard", profile: "standard", warmPool: true, state: "starting", phase: "Pending", reason: "ContainerCreating" },
       { name: "used-pod", namespace: "docker-ns", connectionId: "lab", connectionName: "Lab",
-        controller: "docker", profile: "docker", warmPool: false, state: "terminated", phase: "Failed" },
+        controller: "docker", profile: "docker", warmPool: false, state: "terminated", phase: "Failed",
+        workspace: { name: "Docker workspace", setup: "done" } },
     ],
+    waiting: [{ id: "test-id", name: "test", profile: "standard", setup: "pending" }],
     unavailable: ["Lab · alternate"],
   };
   t.mock.module("@getpaseo/plugin/client", { namedExports: { useRpc: () => async () => result } });
@@ -32,10 +34,17 @@ test("Pods shows warm assignments, lifecycle state, and partial inventory", asyn
   });
   try {
     const display = JSON.stringify(view.toJSON());
-    for (const label of ["warm-pod", "standard-ns", "Warm pool", "Starting", "ContainerCreating",
-      "used-pod", "docker-ns", "In use", "Terminated", "Pod inventory unavailable for Lab · alternate."]) {
+    for (const label of ["warm-pod", "standard-ns", "Standby", "Starting", "ContainerCreating",
+      "used-pod", "docker-ns", "Assigned", "Terminated", "Workspace", "Docker workspace", "Setup complete", "Workspace setup · no linked pod",
+      "test · standard", "Setup pending", "Pod inventory unavailable for Lab · alternate."]) {
       assert.ok(display.includes(label), label);
     }
+    const rows = view.root.findAllByProps({ role: "row" }).map((row) => JSON.stringify(
+      row.findAllByType("text" as ElementType).map(({ children }) => children),
+    ));
+    const standby = rows.find((row) => row.includes("warm-pod"));
+    assert.ok(standby);
+    assert.doesNotMatch(standby, /Assigned|Docker workspace|Setup pending/);
   } finally {
     await act(async () => { view.unmount(); });
     client.clear();
