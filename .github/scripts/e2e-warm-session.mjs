@@ -496,8 +496,10 @@ async function steps(id, port, stops) {
     .then(({ reservations: states }) => Object.fromEntries(states.map((entry) => [entry.id, entry.state])));
   // How each launch started the sandbox, as the controller reports it to the daemon.
   const starts = [];
+  const workspaceKey = createHash("sha256").update("ws").digest("hex");
+  let launchId = crypto.randomUUID();
   const launch = (root, targetPort = port) => call(targetPort, "PUT", "/v1/sandboxes/ws",
-    { profile: id, privileged, root, gitDir, git: { layout: "linked", admin: root.split("/").at(-1) }, ssh })
+    { profile: id, privileged, root, gitDir, launchId, git: { layout: "linked", admin: root.split("/").at(-1) }, ssh })
     .then((result) => { if (result.start) starts.push(result.start); return result; });
   const events = (reason) => JSON.parse(kubectl("-n", namespace, "get", "events", "--field-selector", `reason=${reason}`, "-o", "json")).items;
   // Like the daemon, keep publishing the current reservations so the inventory never expires.
@@ -528,6 +530,26 @@ async function steps(id, port, stops) {
   const service = `${id}-sandbox-controller`;
   const sandbox = sandboxName("e2e", "ws", service);
   assert.equal(claimed.metadata.labels["paseo.dev/assignment"], sandbox);
+  assert.equal(claimed.metadata.annotations["paseo.dev/lifecycle-workspace"], workspaceKey);
+  assert.equal(claimed.metadata.annotations["paseo.dev/lifecycle-launch"], launchId);
+  const lifecycleLogs = () => kubectl("-n", namespace, "logs", `deployment/${service}`, "-c", "controller").split("\n")
+    .flatMap((line) => {
+      try {
+        const event = JSON.parse(line);
+        return event?.event === "sandbox.lifecycle" && event.version === 1 ? [event] : [];
+      } catch {
+        return [];
+      }
+    });
+  const forPod = (uid, phase, outcome) => lifecycleLogs()
+    .filter((event) => event.podUid === uid && event.phase === phase && event.outcome === outcome);
+  const [hit, ...duplicates] = forPod(warm.metadata.uid, "warm-claim", "hit");
+  assert.ok(hit && duplicates.length === 0, "warm claim records one hit");
+  assert.equal(hit.workspaceKey, workspaceKey);
+  assert.equal(hit.launchId, launchId);
+  assert.equal(hit.reservationId, first.id);
+  assert.equal(forPod(warm.metadata.uid, "readiness", "ready").length, 1, "warm readiness is emitted once");
+  assert.equal(forPod(warm.metadata.uid, "pool", "enqueued").length, 1, "warm reservation is enqueued once");
 
   // 3. Write session state through exec, as Claude and Codex would.
   const claudeSession = crypto.randomUUID();
@@ -544,6 +566,22 @@ async function steps(id, port, stops) {
   assert.match(write.stdout, new RegExp(`^${first.id}$`, "m"));
   assert.match(write.stdout, new RegExp(`^/var/run/paseo-sessions/${sandbox}/claude/projects$`, "m"));
   assert.match(write.stdout, new RegExp(`^/var/run/paseo-sessions/${sandbox}/codex/sessions$`, "m"));
+  const canary = `private-lifecycle-command-${crypto.randomUUID()}`;
+  const nonzero = await exec(port, "ws", first.root, `echo ${canary}; exit 17`, { LIFECYCLE_CANARY: canary });
+  assert.equal(nonzero.code, 17, nonzero.stderr);
+  await eventually(`${id} exec exit classified`, () => {
+    const ended = forPod(warm.metadata.uid, "exec", "end");
+    const result = ended.find((event) => event.reason === "nonzero");
+    if (!result) return false;
+    assert.equal(result.workspaceKey, workspaceKey);
+    assert.equal(result.launchId, launchId);
+    assert.equal(result.reservationId, first.id);
+    assert.match(result.execId, /^[0-9a-f]{32}$/);
+    assert.ok(result.elapsedMs >= 0);
+    assert.ok(lifecycleLogs().some((event) => event.phase === "exec" && event.outcome === "start" && event.execId === result.execId));
+    assert.ok(!JSON.stringify(lifecycleLogs()).includes(canary), "correlated records omit command, environment and output");
+    return true;
+  });
   // Every sandbox, Standard and Docker, reaches Paseo's MCP tools through its relay.
   assert.ok(claimed.spec.containers.some((c) => c.name === "mcp-relay"), `${id} pods carry the MCP relay`);
   const mcpCall = (auth, host = "127.0.0.1:6767") => exec(port, "ws", first.root, `bash -c 'exec 3<>/dev/tcp/127.0.0.1/6767
@@ -586,6 +624,7 @@ async function steps(id, port, stops) {
   });
   assert.equal(states[first.id], "assigned");
   assert.notEqual(replenished.metadata.uid, warm.metadata.uid);
+  assert.equal(forPod(replenished.metadata.uid, "pool", "replenished").length, 1);
   assert.equal(byReservation(first.id)[0].metadata.uid, warm.metadata.uid, "the assigned pod is untouched");
 
   // 4b. A release rolls the assigned warm pod through the session finalizer.
@@ -598,6 +637,8 @@ async function steps(id, port, stops) {
 
   // 5. Explicit stop uses the same fenced retirement and lets the workspace relaunch again.
   starts.length = 0;
+  launchId = crypto.randomUUID();
+  const coldLaunch = launchId;
   await call(port, "DELETE", "/v1/sandboxes/ws");
   await eventually(`${id} stopped pod retired`, () =>
     !pods(namespace, "app.kubernetes.io/managed-by=paseo-sandbox-controller").some((pod) => pod.metadata.uid === rolled.metadata.uid));
@@ -607,6 +648,11 @@ async function steps(id, port, stops) {
   // Cold pods are named after the workspace's sandbox.
   const replacement = JSON.parse(kubectl("-n", namespace, "get", "pod", sandbox, "-o", "json"));
   assert.ok(ready(replacement), "the relaunch starts a Ready cold pod for the workspace");
+  const [cold] = forPod(replacement.metadata.uid, "provision", "cold-created");
+  assert.ok(cold && cold.workspaceKey === workspaceKey && cold.launchId === coldLaunch);
+  const [cleaned] = forPod(rolled.metadata.uid, "cleanup", "completed");
+  assert.ok(cleaned && cleaned.workspaceKey === workspaceKey);
+  assert.equal(forPod(rolled.metadata.uid, "deletion", "requested").length, 1);
   // The cold start says why, to the daemon and in kubectl get events, as does the stop that preceded it.
   // A retried PUT after a client timeout carries no start, so look for the cold start rather than the last one.
   assert.deepEqual(starts.filter((start) => start.cold), [{ cold: "no warm pod was built for this checkout" }]);
@@ -655,10 +701,14 @@ async function steps(id, port, stops) {
   kubectl("-n", namespace, "rollout", "status", `deployment/${service}`, "--timeout=300s");
   await forward(namespace, port);
   await publish(current);
+  launchId = crypto.randomUUID();
   await eventually(`${id} launch after controller restart`, async () => (await launch(first.root)).sandbox?.ready);
   const afterRestart = await exec(port, "ws", first.root, `cat ${claudeFile} ${codexFile}`);
   assert.equal(afterRestart.code, 0, afterRestart.stderr);
   assert.match(afterRestart.stdout, new RegExp(`"sessionId":"${claudeSession}"`));
+  await eventually(`${id} restarted controller observes the same pod identity`, () =>
+    forPod(replacement.metadata.uid, "exec", "end")
+      .some((event) => event.launchId === coldLaunch && event.workspaceKey === workspaceKey));
   assert.match(afterRestart.stdout, new RegExp(`"id":"${codexSession}"`));
   assert.equal(JSON.parse(kubectl("-n", namespace, "get", "pod", sandbox, "-o", "json")).metadata.uid,
     replacement.metadata.uid, "a controller restart keeps the workspace pod");

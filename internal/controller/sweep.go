@@ -3,7 +3,6 @@ package controller
 import (
 	"context"
 	"errors"
-	"fmt"
 	"strings"
 	"time"
 
@@ -29,7 +28,9 @@ func (c *Controller) sweepOwned(ctx context.Context, pod *leadership.SandboxPod,
 			return nil
 		}
 		if err == nil {
-			c.reportPod(pod, "stranded-claim", "workspace pod "+workspace, "deleted")
+			c.reportPod(pod, "stranded-claim", "deleted")
+		} else {
+			c.transition(pod, "deletion", "failed", "stranded-claim")
 		}
 		return err
 	}
@@ -72,10 +73,11 @@ func (c *Controller) sweepOwned(ctx context.Context, pod *leadership.SandboxPod,
 	if item == nil && idle > 0 && activity.active == 0 && time.Since(activity.last) >= idle {
 		err := c.client.DeleteSandbox(ctx, pod, false)
 		if err != nil && !errors.Is(err, leadership.ErrConflict) {
+			c.transition(pod, "deletion", "failed", "idle-timeout")
 			return err
 		}
 		if err == nil {
-			c.reportPod(pod, "idle-timeout", fmt.Sprintf("%d min", int(idle.Minutes())), "deleted")
+			c.reportPod(pod, "idle-timeout", "deleted")
 		}
 		c.activityMu.Lock()
 		delete(c.activity, workspace)
@@ -96,7 +98,14 @@ func (c *Controller) sweep(ctx context.Context) error {
 	names := make(map[string]bool, len(pods))
 	for _, pod := range pods {
 		names[pod.Metadata.Name] = true
+		if !c.writers.owns(&pod, pod.Metadata.Labels[principalLabel]) {
+			continue
+		}
+		c.observeReadiness(&pod)
 		c.reportStuck(&pod)
+		if pod.Metadata.DeletionTimestamp != nil {
+			c.transition(&pod, "termination", "started", "")
+		}
 	}
 	workspaces := make(map[string]bool, len(pods))
 	for _, pod := range pods {

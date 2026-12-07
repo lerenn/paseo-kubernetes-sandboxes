@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { performance } from "node:perf_hooks";
 
 type Phase = "checkout" | "reservation" | "setup" | "launch" | "provision" | "warm-claim" | "pool" | "stop" | "cleanup";
@@ -13,7 +14,9 @@ export function lifecycle(phase: Phase, outcome: Outcome, identity: Identity,
   // Copy only typed identifiers. Never serialize requests, exception strings or command output.
   write(JSON.stringify({
     event: "sandbox.lifecycle", version: 1, time: new Date().toISOString(), phase, outcome,
-    workspaceId: validId(identity.workspaceId), launchId: validId(identity.launchId),
+    workspaceId: validId(identity.workspaceId),
+    workspaceKey: identity.workspaceId ? createHash("sha256").update(identity.workspaceId).digest("hex") : undefined,
+    launchId: validId(identity.launchId),
     reservationId: validId(identity.reservationId), podUid: validId(identity.podUid),
     connectionId: validId(identity.connectionId), profile: validId(identity.profile),
     elapsedMs: since === undefined ? undefined : Math.max(0, Math.round(performance.now() - since)),

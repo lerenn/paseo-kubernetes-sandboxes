@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/execstream"
 	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
+	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/lifecycle"
 	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/sessionstorage"
 )
 
@@ -175,6 +177,7 @@ func (c *Controller) find(ctx context.Context, principal, workspace string) (*le
 
 type sandboxStatus struct {
 	Profile                 *string   `json:"profile,omitempty"`
+	PodUID                  string    `json:"podUid,omitempty"`
 	Phase                   string    `json:"phase"`
 	Ready                   bool      `json:"ready"`
 	Deleting                bool      `json:"deleting"`
@@ -187,7 +190,7 @@ func podStatus(pod *leadership.SandboxPod) *sandboxStatus {
 	if pod == nil {
 		return nil
 	}
-	result := &sandboxStatus{Phase: pod.Status.Phase, Deleting: pod.Metadata.DeletionTimestamp != nil}
+	result := &sandboxStatus{PodUID: podIdentity(pod).PodUID, Phase: pod.Status.Phase, Deleting: pod.Metadata.DeletionTimestamp != nil}
 	if result.Phase == "" {
 		result.Phase = "Pending"
 	}
@@ -239,14 +242,17 @@ func (c *Controller) retireDead(ctx context.Context, pod *leadership.SandboxPod,
 		return nil, false, nil
 	}
 	if !c.crashes.died(workspace, pod.Metadata.UID, *failure) {
-		c.reportLoopedOnce(pod, failure)
+		c.reportFailure(pod, failure)
 		return failure, false, nil
 	}
 	err := c.client.DeleteSandbox(ctx, pod, false)
 	if err == nil {
-		c.reportPod(pod, "pod-failed", failure.describe(), "failed")
+		c.reportFailure(pod, failure)
+		c.reportPod(pod, "pod-failed", "deleted")
 	} else if errors.Is(err, leadership.ErrConflict) {
 		err = nil
+	} else {
+		c.transition(pod, "deletion", "failed", "pod-failed")
 	}
 	return failure, true, err
 }
@@ -269,7 +275,7 @@ func (c *Controller) stale(pod *leadership.SandboxPod, principal, workspace stri
 	if reason == "" {
 		return nil
 	}
-	return &replacementItem{Workspace: workspace, Principal: principal, PodName: pod.Metadata.Name, PodUID: pod.Metadata.UID, Reason: reason}
+	return &replacementItem{Workspace: workspace, Principal: principal, PodName: pod.Metadata.Name, PodUID: pod.Metadata.UID, Reason: reason, Identity: podIdentity(pod)}
 }
 
 func (c *Controller) staysAttached(item replacementItem, pod *leadership.SandboxPod) bool {
@@ -292,6 +298,9 @@ func (c *Controller) advanceReplacement(ctx context.Context, item replacementIte
 		}
 		c.crashes.replacing(item.Workspace, item.PodUID, *failure)
 		retired, err := handoffComplete(item, current, c.store.BoundPod)
+		if retired && err == nil {
+			controllerEvent(item.Identity, "replacement", "retired", "")
+		}
 		return replacementResult{failure: failure, retiring: true, pending: !retired}, err
 	}
 	if !c.writers.owns(current, item.Principal) {
@@ -309,14 +318,19 @@ func (c *Controller) advanceReplacement(ctx context.Context, item replacementIte
 	if err := begin(); err != nil {
 		return replacementResult{}, err
 	}
-	if err := c.client.DeleteSandbox(ctx, current, false); err != nil && !errors.Is(err, leadership.ErrConflict) {
-		return replacementResult{}, err
-	}
 	reason := "controller-updated"
 	if item.Reason == "ProfileChanged" {
 		reason = "profile-changed"
 	}
-	c.reportPod(current, reason, "", "deleted")
+	c.transition(current, "replacement", "started", reason)
+	if err := c.client.DeleteSandbox(ctx, current, false); err != nil {
+		if !errors.Is(err, leadership.ErrConflict) {
+			c.transition(current, "deletion", "failed", reason)
+			return replacementResult{}, err
+		}
+	} else {
+		c.reportPod(current, reason, "deleted")
+	}
 	c.crashes.replacing(item.Workspace, item.PodUID, *failure)
 	return replacementResult{failure: failure, retiring: true, pending: true}, nil
 }
@@ -393,6 +407,7 @@ func (c *Controller) Status(ctx context.Context, call Request) (any, error) {
 			}
 		}
 	}
+	c.observeReadiness(pod)
 	body := map[string]any{"sandbox": podStatus(pod)}
 	if failure := c.crashes.last(name); failure != nil {
 		body["lastFailure"] = failure
@@ -413,10 +428,11 @@ func (c *Controller) Stop(ctx context.Context, call Request) (any, error) {
 	}
 	if pod != nil {
 		if err := c.client.DeleteSandbox(ctx, pod, false); err != nil {
+			c.transition(pod, "deletion", "failed", "deleted-by-request")
 			return nil, err
 		}
 		if pod.Metadata.DeletionTimestamp == nil {
-			c.reportPod(pod, "deleted-by-request", "", "deleted")
+			c.reportPod(pod, "deleted-by-request", "deleted")
 		}
 	}
 	c.crashes.clear(name)
@@ -440,7 +456,7 @@ func (c *Controller) matches(pod *leadership.SandboxPod, principal string, desir
 	for key, value := range desired.annotations {
 		got, exists := pod.Metadata.Annotations[key]
 		switch key {
-		case profileRevisionAnnotation, settingsAnnotation, sandboxRevisionAnnotation, sshAnnotation, submodulesAnnotation:
+		case profileRevisionAnnotation, settingsAnnotation, sandboxRevisionAnnotation, sshAnnotation, submodulesAnnotation, workspaceKeyAnnotation, launchIDAnnotation:
 			continue
 		case gitAdminAnnotation:
 			if exists && sameGitAdmin(got, value) {
@@ -551,7 +567,10 @@ func (c *Controller) Launch(ctx context.Context, call Request) (any, error) {
 		if err := c.store.RequireUnbound(name); err != nil {
 			return nil, err
 		}
+		identity := call.Identity
+		identity.Sandbox = name
 		if profile.warmCount > 0 {
+			controllerEvent(identity, "pool", "eligible", "")
 			var cold, outcome string
 			pod, cold, outcome, err = c.warm.claim(ctx, call, profile, name, desired, credential)
 			if err != nil {
@@ -562,10 +581,13 @@ func (c *Controller) Launch(ctx context.Context, call Request) (any, error) {
 			}
 			if pod != nil {
 				start["warm"] = true
+				c.transition(pod, "warm-claim", "hit", "")
 			} else if cold != "" {
 				start["cold"] = cold
 				c.reportCold(call, name, cold, outcome)
 			}
+		} else {
+			controllerEvent(identity, "pool", "ineligible", "disabled")
 		}
 	}
 	if pod == nil {
@@ -576,11 +598,16 @@ func (c *Controller) Launch(ctx context.Context, call Request) (any, error) {
 				return nil, err
 			}
 		}
+		maps.Copy(desired.annotations, launchAnnotations(call.Identity))
 		pod, err = c.createWithSlot(ctx, desired)
+		if err == nil && pod != nil {
+			c.transition(pod, "provision", "cold-created", "")
+		}
 		if errors.Is(err, leadership.ErrConflict) {
 			pod, err = c.client.GetSandbox(ctx, name)
 		}
 		if err != nil {
+			controllerEvent(call.Identity, "provision", "failed", "unavailable")
 			return nil, err
 		}
 		if pod == nil {
@@ -602,6 +629,7 @@ func (c *Controller) Launch(ctx context.Context, call Request) (any, error) {
 		}
 	}
 	c.touch(name, 0)
+	c.observeReadiness(pod)
 	body := map[string]any{"sandbox": podStatus(pod)}
 	if len(start) > 0 {
 		body["start"] = start
@@ -612,6 +640,25 @@ func (c *Controller) Launch(ctx context.Context, call Request) (any, error) {
 func (c *Controller) Exec(w http.ResponseWriter, r *http.Request, call Request, releaseAdmission func()) error {
 	ctx := r.Context()
 	name := c.workspaceName(call)
+	identity := call.Identity
+	identity.Sandbox = name
+	if identity.ExecID == "" {
+		identity.ExecID = lifecycle.NewExecID()
+	}
+	started := time.Now()
+	exit := execstream.ExitRejected
+	defer func() {
+		if exit == execstream.ExitRejected && ctx.Err() != nil {
+			exit = execstream.ExitDisconnected
+		}
+		outcome := "failed"
+		if exit == execstream.ExitComplete || exit == execstream.ExitNonzero {
+			outcome = "end"
+		}
+		elapsed := time.Since(started).Milliseconds()
+		lifecycle.Write(lifecycle.Record{Identity: identity, Component: "controller", Phase: "exec", Outcome: outcome, Reason: string(exit), ElapsedMS: &elapsed})
+	}()
+	controllerEvent(identity, "exec", "start", "")
 	unlock, err := c.acquire(ctx, name)
 	if err != nil {
 		return err
@@ -620,6 +667,17 @@ func (c *Controller) Exec(w http.ResponseWriter, r *http.Request, call Request, 
 	pod, err := c.find(ctx, call.Principal, name)
 	if err != nil {
 		return err
+	}
+	if pod != nil {
+		persisted := podIdentity(pod)
+		if persisted.WorkspaceKey == "" {
+			persisted.WorkspaceKey = identity.WorkspaceKey
+		}
+		persisted.ExecID = identity.ExecID
+		identity = persisted
+		w.Header().Set(lifecycle.PodHeader, identity.PodUID)
+		w.Header().Set(lifecycle.LaunchHeader, identity.LaunchID)
+		w.Header().Set(lifecycle.ReservationHeader, identity.ReservationID)
 	}
 	if failure := podFailure(pod); failure != nil {
 		message := c.crashes.loopMessage(name, pod.Metadata.UID)
@@ -680,7 +738,7 @@ func (c *Controller) Exec(w http.ResponseWriter, r *http.Request, call Request, 
 		}
 	}()
 	options := execstream.Options{Open: c.opener, Pod: pod.Metadata.Name, Root: pod.Metadata.Annotations[worktreeAnnotation],
-		Workspace: name, Mappings: profile.mappings, KeepEnvironment: keptEnvironment(pod, profile.docker)}
+		Workspace: name, Mappings: profile.mappings, KeepEnvironment: keptEnvironment(pod, profile.docker), OnExit: func(result execstream.ExitClass) { exit = result }}
 	err = options.Serve(w, r)
 	var rejection *execstream.Rejection
 	if errors.As(err, &rejection) {

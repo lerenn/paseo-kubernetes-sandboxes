@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"testing"
 	"time"
+
+	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/lifecycle"
 )
 
 type memoryJournal struct{ data json.RawMessage }
@@ -21,7 +23,11 @@ func (j *memoryJournal) ClearHandoff() error { j.data = nil; return nil }
 func TestDurableReplacementFence(t *testing.T) {
 	journal := &memoryJournal{}
 	queue := newReplacementQueue(journal)
-	first := replacementItem{Workspace: "workspace-1", PodName: "pod-1", PodUID: "uid-1", Reason: "SandboxUpdated"}
+	first := replacementItem{
+		Workspace: "workspace-1", PodName: "pod-1", PodUID: "uid-1", Reason: "SandboxUpdated",
+		Identity: lifecycle.Identity{WorkspaceKey: lifecycle.WorkspaceKey("Paseo workspace"),
+			LaunchID: "8aa49f2f-5cd9-4c30-94c8-eebcb0228482", PodUID: "4ee05cf3-40c3-4628-9d6c-7a69fc326469"},
+	}
 	second := replacementItem{Workspace: "workspace-2", PodName: "pod-2", PodUID: "uid-2", Reason: "SandboxUpdated"}
 	queue.enqueue(first)
 	state, _, err := queue.run("", nil, func(item replacementItem, started bool, begin func() error) (replacementResult, error) {

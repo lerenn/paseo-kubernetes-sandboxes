@@ -9,64 +9,76 @@ means the hook returned a wrapper. A `ready` provisioning event means the
 controller reported a ready pod. A stop marked `requested` is a successful stop
 request, and deletion must be confirmed independently.
 
+The Gateway and controllers use the same schema with a `component` field.
+`workspaceKey` is the SHA-256 digest of the UTF-8 Paseo workspace ID.
+The Gateway computes it from the authenticated request path. The controller
+records it and the originating `launchId` on new and warm-assigned pods, then
+copies the pod identity to the replacement handoff journal. Existing pods can
+supply their Kubernetes UID during rollout. A fresh launch attempt can have a
+new launch ID while reusing the same pod.
+
+An `execId` identifies one Gateway stream and its controller execution. Gateway
+completion describes the HTTP relay. The controller classifies the command as
+`complete`, `nonzero`, `disconnected`, `transport`, `protocol`, or `rejected`.
+A deletion request is distinct from observed termination and completed session
+cleanup. A replacement is retired once the old pod and its workspace binding
+have been released. The next launch joins via the workspace key. Readiness is
+logged on observed transitions. A successor controller can observe an existing
+state again, with the same pod UID.
+
 ## Query Lab
 
 Run from the Lab host Kubernetes context. Replace the first two values. Include
-the reservation ID from an assignment event, the launch ID, or a replaced pod
-UID when expanding the search. An empty value disables that match.
+a reservation ID, launch ID, pod UID, or exec ID from the results to expand the
+search. An empty value disables that match.
 
 ```bash
 ns=anyshift-vcluster
 since=2026-12-07T10:00:00Z
 workspace=wks_REPLACE_ME
+workspace_key=$(printf '%s' "$workspace" | sha256sum | cut -d ' ' -f 1)
 reservation=
 launch=
 pod_uid=
+execution=
 
-for pod in $(kubectl -n "$ns" get pods -o name | sed -n '/^pod\/paseo-[0-9]/p'); do
-  kubectl -n "$ns" logs "$pod" -c paseo --since-time="$since"
-done | jq -Rc --arg w "$workspace" --arg r "$reservation" --arg l "$launch" --arg p "$pod_uid" '
-  fromjson? | . as $outer |
-  ($outer.message | fromjson?) |
+kubectl -n "$ns" get pods -o name |
+while IFS= read -r pod; do
+  case "$pod" in
+    pod/paseo-standard-sandbox-controller-*|pod/paseo-docker-sandbox-controller-*) container=controller ;;
+    pod/paseo-sandbox-gateway-*) container=gateway ;;
+    pod/paseo-[0-9]*) container=paseo ;;
+    *) continue ;;
+  esac
+  kubectl -n "$ns" logs "$pod" -c "$container" --since-time="$since"
+done | jq -Rc --arg w "$workspace" --arg k "$workspace_key" --arg r "$reservation" --arg l "$launch" --arg p "$pod_uid" --arg e "$execution" '
+  fromjson? |
+  if .event == "sandbox.lifecycle" then .
+  else (.message | strings | fromjson?) | .component = "plugin"
+  end |
   select(.event == "sandbox.lifecycle" and .version == 1) |
-  select(($w != "" and .workspaceId == $w) or
-         ($r != "" and .reservationId == $r) or
-         ($l != "" and .launchId == $l) or
-         ($p != "" and .podUid == $p))
+  select(($w != "" and (.workspaceId == $w or .workspaceKey == $k)) or
+         ($r != "" and .reservationId == $r) or ($l != "" and .launchId == $l) or
+         ($p != "" and .podUid == $p) or ($e != "" and .execId == $e))
 ' | jq -sc 'sort_by(.time)[]'
 ```
 
-For a restarted daemon container, run the same `kubectl logs` with
-`--previous` and the same filter. An already deleted pod cannot be queried
-through this endpoint. For a live daemon, `paseo plugin logs kubernetes-sandbox
---json` shows the recent plugin output at the selected daemon.
+For restarted containers, run the query with `--previous` and the same filter.
+An already deleted pod cannot be queried through this endpoint. For a live
+daemon, `paseo plugin logs kubernetes-sandbox --json` shows recent plugin output.
 
 Find current pod IDs from **Kubernetes Sandbox → Pods**. Given a reservation ID,
-the controller's pod label also provides the lookup. Use the resulting name or
-UID to inspect the pod's lifecycle without printing its environment or spec.
+use the controller's pod label to look up that reservation without printing the
+pod environment or spec.
 
 ```bash
 kubectl -n "$ns" get pods -l "paseo.dev/reservation=$reservation" -o json |
   jq -c '.items[] | {pod: .metadata.name, podUid: .metadata.uid,
                      phase: .status.phase, deletedAt: .metadata.deletionTimestamp}'
-
-pod_name=REPLACE_ME
-for controller in $(kubectl -n "$ns" get pods -o name |
-                      sed -n '/^pod\/paseo-\(standard\|docker\)-sandbox-controller-/p'); do
-  kubectl -n "$ns" logs "$controller" -c controller --since-time="$since"
-done | jq -Rc --arg p "$pod_name" --arg r "$reservation" '
-  fromjson? |
-  select(($p != "" and .pod == $p) or ($r != "" and .reservation == $r)) |
-  {action, pod, reservation, profile, reason}
-'
 ```
 
 Host labels on translated vCluster pods may differ. Use the same selector in the
-guest context if the host selector is empty. The controller's cold-start
-`workspace` field is its computed sandbox name. Join it via the pod assignment
-or name when available. Per-exec results and durable joins through Gateway
-routing, replaced pods, and pod deletion are tracked in
-[#109](https://github.com/lerenn/paseo-kubernetes-sandboxes/issues/109).
+guest context if the host selector is empty.
 
 ## What survives
 

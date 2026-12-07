@@ -87,10 +87,9 @@ func runController(ctx context.Context, load profileLoader, logError func(error)
 		client: client, store: store, opener: opener, principals: config.Principals, profiles: profiles,
 		logError: logError, releaseRevision: releaseRevision, activity: make(map[string]activityEntry),
 		crashes: newCrashTracker(time.Now), replacements: newReplacementQueue(store),
-		notices: notices{failures: make(map[string]bool), stuck: make(map[string]time.Time)},
-		mounts:  mountSelections{client: client, name: os.Getenv("MOUNT_SELECTIONS_CONFIG_MAP")},
+		mounts: mountSelections{client: client, name: os.Getenv("MOUNT_SELECTIONS_CONFIG_MAP")},
 	}
-	c.writers = writerManager{serviceName: service, serviceUID: owner.UID, client: client, slots: store, locks: &c.locks}
+	c.writers = writerManager{serviceName: service, serviceUID: owner.UID, client: client, slots: store, locks: &c.locks, transition: c.transition}
 	c.warm = &warmPool{client: client, controller: c, started: time.Now(), inventory: make(map[string]*warmInventory)}
 	prepare := func() error {
 		if err := store.Initialize(); err != nil {

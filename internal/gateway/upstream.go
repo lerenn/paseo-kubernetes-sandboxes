@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/lifecycle"
 	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/tlsfiles"
 )
 
@@ -53,6 +54,7 @@ func (u Upstream) RoundTrip(ctx context.Context, route Route, method, path strin
 		return nil, err
 	}
 	req.Header.Set(backendPrincipalHeader, route.Principal)
+	lifecycle.Forward(ctx, req.Header)
 	req.Header.Set(sandboxAPIHeader, initialSandboxAPI)
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)

@@ -123,6 +123,7 @@ export async function wrapFor(deps: HookDeps, input: LaunchInput): Promise<Wrap 
         input.workspaceId!, { root: repo.root, gitDir: repo.gitDir, git: repo.git, ...(ssh && { ssh }) },
         {
           timeoutMs: deadline - Date.now(), ...(revision ? { credentialRevision: revision } : {}),
+          launchId: deps.identity?.launchId,
           onStart: (start) => {
             if (start.warmOutcome && repo.gitDir) {
               deps.warmLaunch?.(connection.id, workspace.profile!, input.workspaceId!, repo.gitDir, start.warmOutcome);
@@ -151,7 +152,7 @@ export async function wrapFor(deps: HookDeps, input: LaunchInput): Promise<Wrap 
         try {
           const start = await ensure(reportStart);
           if (!observed && start) reportStart(start);
-          lifecycle("provision", "ready", identity, { since, write: deps.log });
+          lifecycle("provision", "ready", { ...identity, podUid: start?.podUid }, { since, write: deps.log });
           return start;
         } catch (error) {
           lifecycle("provision", error instanceof SandboxProvisioningPending ? "timeout" : "failed", identity,
