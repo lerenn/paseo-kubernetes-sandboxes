@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.9.12
+
+- Give each mount backing type its own high-contrast badge colors.
+
 ## v0.9.11
 
 - Align Workspaces and Pods with the Profiles panel and place profile controls in the header.
