@@ -56,6 +56,7 @@ const sandboxPod = z.object({
   warmPool: z.boolean(),
   state: z.enum(["starting", "ready", "terminating", "terminated", "unknown"]),
   phase: z.string(),
+  createdAt: z.iso.datetime({ offset: true }).optional().catch(undefined),
   reason: z.string().optional(),
 });
 const podSetupState = z.enum(["pending", "done", "failed"]);
@@ -72,6 +73,7 @@ export const warmPreparation = z.object({
   connectionId: z.string(),
   profile: z.string(),
   status: z.enum(["checkout", "submodules", "waiting"]),
+  startedAt: z.number().int().positive().optional(),
 });
 export type WarmPreparation = z.infer<typeof warmPreparation>;
 
@@ -82,6 +84,7 @@ export const podsList = defineRpc({
     pods: z.array(sandboxPod.extend({
       connectionId: z.string(), connectionName: z.string(), workspace: podWorkspace.optional(),
     })),
+    observedAt: z.number().int().positive().optional(),
     preparations: z.array(warmPreparation.extend({ connectionName: z.string() })).optional(),
     waiting: z.array(podWorkspace.extend({
       id: z.string(), profile: z.string().optional(), setup: z.enum(["pending", "failed"]),
@@ -184,6 +187,21 @@ export const executionOptions = defineRpc({
 });
 
 const mountTarget = z.object({ connectionId: profileId, profile: profileId });
+export const readWarmPool = defineRpc({
+  name: "profile.warm-pool.read",
+  input: mountTarget,
+  output: z.object({
+    mode: z.enum(["fixed", "auto"]),
+    min: z.number().int().positive().optional(),
+    max: z.number().int().positive().optional(),
+    target: z.number().int().nonnegative().optional(),
+    ready: z.number().int().nonnegative().optional(),
+    preparing: z.number().int().nonnegative().optional(),
+    demandPerMinute: z.number().nonnegative().optional(),
+    p90LeadMs: z.number().positive().optional(),
+  }),
+});
+
 const mountRevision = z.string().regex(/^[a-f0-9]{64}$/);
 const mountAccess = z.enum(["ro", "rw"]);
 export const profileMounts = z.object({

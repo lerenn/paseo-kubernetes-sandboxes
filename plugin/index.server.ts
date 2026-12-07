@@ -3,7 +3,7 @@ import { lifecycle, type Identity } from "./server/lifecycle-log.js";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { podsList, controllerCheck, executionOptions, prepareCheckout, prepareSettingsSave, profileMounts, readProfileMounts, setProfileMount, sandboxRestarts, sandboxStop, workspaceSetupRetry, workspaceSetupStatus, workspaceLaunchStatus, workspacesList, type SandboxState, type WorkspaceSetup } from "./shared/contracts.js";
+import { podsList, controllerCheck, executionOptions, prepareCheckout, prepareSettingsSave, profileMounts, readProfileMounts, readWarmPool, setProfileMount, sandboxRestarts, sandboxStop, workspaceSetupRetry, workspaceSetupStatus, workspaceLaunchStatus, workspacesList, type SandboxState, type WorkspaceSetup } from "./shared/contracts.js";
 import { isConfigured, workspaceRoute, sandboxSettings, type Configuration } from "./shared/settings.js";
 import { call, getSandbox, getSandboxFailure, health, profiles, SandboxProvisioningPending, stopSandbox, type SandboxStatus } from "./server/controller.js";
 import { createCrashRecovery } from "./server/crash-recovery.js";
@@ -284,6 +284,18 @@ export default function contribute(server: PluginServerContext) {
       `/v1/profiles/${encodeURIComponent(profile)}/mounts`, update)), homedir());
   }
   server.handle(readProfileMounts, ({ connectionId, profile }) => mountRequest(connectionId, profile));
+  server.handle(readWarmPool, async ({ connectionId, profile }) => {
+    const { connections } = await configuration();
+    const connection = connections.find((candidate) => candidate.id === connectionId && isConfigured(candidate));
+    if (!connection) throw new Error("The selected Gateway connection is unavailable.");
+    const selected = (await profiles(connection, 5_000)).find(({ id }) => id === profile);
+    if (!selected) throw new Error("Warm pool data is unavailable for this profile.");
+    const count = selected.warmPoolCount ?? 0;
+    const bounds = selected.warmPoolSizing;
+    const observed = await planner.observation(connection, selected.id, count, bounds);
+    return bounds ? { mode: "auto" as const, ...bounds, ...observed }
+      : { mode: "fixed" as const, target: count, ...observed };
+  });
   server.handle(setProfileMount, ({ connectionId, profile, id, enabled, revision }) =>
     mountRequest(connectionId, profile, { id, enabled, revision }));
   server.handle(controllerCheck, async (connection) => checkController(connection, { health, profiles }));

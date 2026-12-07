@@ -27,9 +27,31 @@ const draftTtlMs = 5 * 60_000;
 const unboundTtlMs = 10 * 60_000;
 const claimedGraceMs = 10 * 60_000;
 const profileCacheMs = 60_000;
+const observationTtlMs = 10_000;
 
 type PoolSettings = { count: number; surge?: boolean; ssh?: SshSetting; bounds?: WarmBounds };
-type PoolSizing = { estimator: ReturnType<typeof createWarmSizing>; preparing: Map<string, number>; target?: number };
+type PoolSizing = { endpointKey?: string; estimator: ReturnType<typeof createWarmSizing>; preparing: Map<string, number>; target?: number };
+
+type PoolObservation = {
+  at: number;
+  endpointKey: string;
+  fixed: number;
+  bounds?: WarmBounds;
+  target: number;
+  ready: number;
+  preparing: number;
+  demandPerMinute?: number;
+  p90LeadMs?: number;
+};
+
+async function endpointKey(connection: NamedConnection) {
+  try {
+    const token = (await readFile(connection.tokenFile, "utf8")).trim();
+    if (token) return createHash("sha256").update(JSON.stringify([connection.controllerUrl, connection.caFile, token])).digest("hex");
+  } catch {
+    // Omit observations without a readable credential. Reconcile still reports its own failure.
+  }
+}
 
 type Target = { projectId: string; repo: string; ref: string; pool: PoolKey | null; lastUsed: number };
 const targetSchema = z.object({
@@ -94,6 +116,7 @@ export function createWarmPlanner(options: {
   const creating = new Map<string, { pool: PoolKey | null; at: number }>();
   const profileCache = new Map<string, { at: number; counts: Map<string, PoolSettings> }>();
   const sizing = new Map<string, PoolSizing>();
+  const observations = new Map<string, PoolObservation>();
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   // A fetched base that moved triggers a pass, whose locked refresh moves the parked checkouts.
@@ -203,6 +226,7 @@ export function createWarmPlanner(options: {
       const pool = pools.get(key);
       if (!pool || (pool.count >= 0 && !pool.bounds)) sizing.delete(key);
     }
+    for (const key of observations.keys()) if (!pools.has(key)) observations.delete(key);
     let prepared = false;
     let synced = false;
     const prepareOnce = async (target: { projectId: string; repo: string; ref: string }, pool: PoolKey | null) => {
@@ -226,14 +250,17 @@ export function createWarmPlanner(options: {
     };
 
     for (const [poolName, { pool, count, connection, ssh, bounds, surge }] of pools) {
+      const credentialKey = await endpointKey(connection);
       let dynamic = sizing.get(poolName);
       let targetCount = count;
+      let estimate: ReturnType<PoolSizing["estimator"]["size"]> | undefined;
       if (bounds) {
-        if (!dynamic) {
-          dynamic = { estimator: createWarmSizing(), preparing: new Map() };
+        if (!dynamic || dynamic.endpointKey !== credentialKey) {
+          dynamic = { endpointKey: credentialKey, estimator: createWarmSizing(), preparing: new Map() };
           sizing.set(poolName, dynamic);
         }
-        const { target, eligible, p90 } = dynamic.estimator.size(bounds, count, Date.now());
+        estimate = dynamic.estimator.size(bounds, count, Date.now());
+        const { target, eligible, p90 } = estimate;
         if (dynamic.target !== target) {
           log(JSON.stringify({ msg: "warm pool target changed", action: "warm-pool-target", profile: pool.profile,
             connection: connection.id, target, eligibleLaunches: eligible, p90LeadMs: p90 ?? null }));
@@ -372,7 +399,23 @@ export function createWarmPlanner(options: {
           if (state === "assigned") await store.retire(id);
           if (state === "retired" && handoffs.has(id)) retireAfterPublish(id);
         }
+        const acknowledgedAt = Date.now();
+        if (credentialKey && credentialKey === await endpointKey(connection)) {
+          const active = store.list().filter((r) => sameKey(r.pool, pool) && !retiring.has(r.id) &&
+            !surplus.has(r.id) && !needsReplacement.has(r.id));
+          const ready = active.filter((r) => r.phase === "ready" && eligible.has(r.id) && reported.get(r.id) === "ready").length;
+          const preparing = active.filter((r) => r.phase === "preparing" ||
+            ((r.phase === "ready" || r.phase === "refreshing") && eligible.has(r.id) &&
+              (reported.get(r.id) === "starting" || reported.get(r.id) === "preparing"))).length;
+          observations.set(poolName, {
+            at: acknowledgedAt, endpointKey: credentialKey, fixed: count, bounds,
+            target: targetCount, ready, preparing, demandPerMinute: estimate?.demandPerMinute, p90LeadMs: estimate?.p90,
+          });
+        } else {
+          observations.delete(poolName);
+        }
       } catch {
+        observations.delete(poolName);
         for (const { id } of published) store.setPodReady?.(id, false);
         if (!publishFailures.has(poolName)) {
           publishFailures.add(poolName);
@@ -447,6 +490,15 @@ export function createWarmPlanner(options: {
     },
     // New workspace draft: project, base branch and the selected Execution.
     draft: (projectId: string, repo: string, ref: string, execution: Execution) => use(projectId, repo, ref, execution, true),
+    async observation(connection: NamedConnection, profile: string, fixed: number, bounds?: WarmBounds) {
+      const credentialKey = await endpointKey(connection);
+      const current = observations.get(JSON.stringify([connection.id, profile]));
+      if (stopped || !current || current.at <= Date.now() - observationTtlMs ||
+          current.endpointKey !== credentialKey || current.fixed !== fixed ||
+          current.bounds?.min !== bounds?.min || current.bounds?.max !== bounds?.max) return;
+      const { target, ready, preparing, demandPerMinute, p90LeadMs } = current;
+      return { target, ready, preparing, demandPerMinute, p90LeadMs };
+    },
     preparations(): WarmPreparation[] {
       if (stopped) return [];
       return store.list().flatMap((reservation): WarmPreparation[] => {
@@ -454,7 +506,11 @@ export function createWarmPlanner(options: {
         if (!pool) return [];
         const status = phase === "preparing" ? (submodules ? "submodules" : "checkout")
           : phase === "ready" && eligibility.get(id) === true && !podStates.has(id) ? "waiting" : undefined;
-        return status ? [{ reservationId: id, ...pool, status }] : [];
+        return status ? [{
+          reservationId: id, ...pool, status,
+          ...(phase === "preparing" && reservation.created > 0 && !reservation.checkpoint &&
+            { startedAt: reservation.created }),
+        }] : [];
       });
     },
     // A created workspace keeps its target warm for its profile.
