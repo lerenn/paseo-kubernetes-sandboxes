@@ -44,6 +44,29 @@ export const controllerCheck = defineRpc({
   output: z.object({ checks: z.array(check), profiles: z.array(sandboxProfile), type: endpointType.optional() }),
 });
 
+const sandboxPod = z.object({
+  name: z.string().min(1),
+  namespace: z.string().min(1),
+  profile: z.string(),
+  controller: z.string(),
+  warmPool: z.boolean(),
+  state: z.enum(["starting", "ready", "terminating", "terminated", "unknown"]),
+  phase: z.string(),
+  reason: z.string().optional(),
+});
+export const podInventory = z.object({
+  pods: z.array(sandboxPod),
+  unavailable: z.array(z.string()),
+});
+export const podsList = defineRpc({
+  name: "pods.list",
+  input: z.object({}),
+  output: z.object({
+    pods: z.array(sandboxPod.extend({ connectionId: z.string(), connectionName: z.string() })),
+    unavailable: z.array(z.string()),
+  }),
+});
+
 export const sandboxState = z.enum(["running", "starting", "stopping", "stuck", "failed", "absent", "unknown"]);
 export type SandboxState = z.infer<typeof sandboxState>;
 export const workspaceRow = z.object({

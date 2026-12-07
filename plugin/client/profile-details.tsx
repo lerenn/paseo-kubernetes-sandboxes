@@ -1,6 +1,6 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { StyleSheet, Text, View } from "react-native";
-import { Icon, SettingsSelect } from "@getpaseo/plugin/client/ui";
+import { Icon, ScrollView, SettingsSelect } from "@getpaseo/plugin/client/ui";
 import { displayLabel, type SandboxProfile } from "../shared/contracts.js";
 import type { Configuration, NamedConnection } from "../shared/settings.js";
 import { Badge, Button, type Theme } from "./components.js";
@@ -31,14 +31,13 @@ const containerName = ({ kind, name }: { kind: string; name: string }) =>
     : name === "docker" ? "Docker sidecar" : name === "mcp-relay" ? "MCP relay" : `Sidecar (${name})`;
 const quantity = (request?: string, limit?: string) => `${request ?? "—"} / ${limit ?? "—"}`;
 
-// One profile at a time: a page-level selector, then its overview, resources and mounts.
-export function ProfilePage({ theme, rows, config, revision, disabled, onSetDefault, onRefresh }: {
+export function ProfilePage({ theme, rows, config, revision, disabled, defaultPicker, onRefresh }: {
   theme: Theme;
   rows: Row[];
   config: Configuration;
   revision: string | null;
   disabled: boolean;
-  onSetDefault(value: Configuration["defaultExecution"]): void;
+  defaultPicker: ReactNode;
   onRefresh(): void;
 }) {
   const [selection, setSelection] = useState<string | undefined>(recall);
@@ -55,67 +54,60 @@ export function ProfilePage({ theme, rows, config, revision, disabled, onSetDefa
   return (
     <View style={styles.page}>
       <View style={styles.toolbar}>
-        <View style={styles.select}>
+        {rows.length > 1 && <View style={styles.select}>
           <SettingsSelect label="Profile" value={keyOf(selected)} disabled={disabled}
             options={rows.map((row) => ({
               value: keyOf(row),
-              label: `${displayLabel(row.profile)} · via Gateway (${row.connection.name})${row.profile.privileged ? " · Privileged" : ""}${isDefault(row, config) ? " · Default" : ""}`,
+              label: `${displayLabel(row.profile)}${config.connections.length > 1 ? ` · ${row.connection.name}` : ""}`,
             }))}
             onValueChange={(value) => { setSelection(value); remember(value); }} />
+        </View>}
+        <View style={styles.select}>{defaultPicker}</View>
+        <View style={styles.refresh}>
+          <Button theme={theme} label="Refresh" icon="RefreshCw" disabled={disabled}
+            onPress={() => { onRefresh(); setRefreshToken((token) => token + 1); }} />
         </View>
-        <Button theme={theme} label={isDefault(selected, config) ? "Default" : "Set as default"} icon="Star"
-          disabled={disabled || isDefault(selected, config)}
-          onPress={() => onSetDefault({ connectionId: connection.id, profile: profile.id, privileged: profile.privileged })} />
-        <Button theme={theme} label="Refresh" icon="RefreshCw" disabled={disabled}
-          onPress={() => { onRefresh(); setRefreshToken((token) => token + 1); }} />
       </View>
 
       <View style={styles.section}>
-        <Text role="heading" style={heading}>Overview</Text>
-        <View style={styles.overview}>
-          <View style={styles.titleRow}>
-            <Text style={[strong, { fontSize: 16, fontWeight: "600" }]}>{displayLabel(profile)}</Text>
-            <Text style={text}>{profile.id}</Text>
-            {profile.privileged && <Badge theme={theme} label="Privileged" tone="warning" alignSelf="center" />}
-          </View>
-          {profile.description && <Text style={text}>{profile.description}</Text>}
-          <View style={styles.titleRow}>
-            <Icon name="Server" size={14} color={theme.colors.foregroundMuted} />
-            <Text style={strong}>{controller}</Text>
-            <Text style={text}>via Gateway {connection.name} ({connection.id})</Text>
-          </View>
-          <Text style={text}>{profile.privileged
-            ? "Privileged: its pods run a privileged Docker daemon next to the workspace. Use it only for trusted workspaces."
-            : "Unprivileged: no extra capabilities and the runtime's default seccomp profile."}</Text>
+        <View style={styles.titleRow}>
+          <Text role="heading" style={[heading, { fontSize: 18 }]}>{displayLabel(profile)}</Text>
+          <Text style={text}>{profile.id}</Text>
+          {profile.privileged && <Badge theme={theme} label="Privileged" tone="warning" alignSelf="center" />}
         </View>
+        <View style={styles.titleRow}>
+          <Icon name="Server" size={14} color={theme.colors.foregroundMuted} />
+          <Text style={text}>{controller === connection.name ? connection.name : `${controller} via ${connection.name}`}</Text>
+        </View>
+        {profile.description && profile.description !== "Kubernetes pod" && <Text style={text}>{profile.description}</Text>}
+        {profile.privileged && <Text style={text}>Runs a privileged Docker daemon. Use only for trusted workspaces.</Text>}
       </View>
 
       <View style={styles.section}>
         <Text role="heading" style={heading}>Resources</Text>
-        <View role="table" accessibilityLabel={`${displayLabel(profile)} resources`} style={[styles.table, border]}>
-          <View role="row" style={[styles.row, { backgroundColor: theme.colors.surface2 }]}>
-            {["Container", "CPU", "RAM", "Ephemeral storage"].map((label, index) => (
-              <Text key={label} role="columnheader" style={[text, styles.header, index ? styles.resource : styles.container]}>
-                {label}{index ? " (request / limit)" : ""}
-              </Text>
-            ))}
-          </View>
-          {(profile.resources ?? []).map((container) => (
-            <View key={`${container.kind}:${container.name}`} role="row" style={[styles.row, styles.divider, border]}>
-              <Text role="cell" style={[strong, styles.container]}>{containerName(container)}</Text>
-              {(["cpu", "memory", "ephemeral-storage"] as const).map((key) => (
-                <Text key={key} role="cell" style={[text, styles.resource]}>
-                  {quantity(container.requests[key], container.limits[key])}
-                </Text>
+        {profile.resources?.length ? (
+          <ScrollView horizontal style={styles.scroll} contentContainerStyle={styles.scrollContent}>
+            <View role="table" accessibilityLabel={`${displayLabel(profile)} resources`} style={[styles.table, border]}>
+              <View role="row" style={[styles.row, { backgroundColor: theme.colors.surface2 }]}>
+                {["Container", "CPU", "RAM", "Ephemeral storage"].map((label, index) => (
+                  <Text key={label} role="columnheader" style={[text, styles.header, index ? styles.resource : styles.container]}>
+                    {label}{index ? " (request / limit)" : ""}
+                  </Text>
+                ))}
+              </View>
+              {profile.resources.map((container) => (
+                <View key={`${container.kind}:${container.name}`} role="row" style={[styles.row, styles.divider, border]}>
+                  <Text role="cell" style={[strong, styles.container]}>{containerName(container)}</Text>
+                  {(["cpu", "memory", "ephemeral-storage"] as const).map((key) => (
+                    <Text key={key} role="cell" style={[text, styles.resource]}>
+                      {quantity(container.requests[key], container.limits[key])}
+                    </Text>
+                  ))}
+                </View>
               ))}
             </View>
-          ))}
-          {!profile.resources?.length && (
-            <View role="row" style={[styles.row, styles.divider, border]}>
-              <Text role="cell" style={text}>The controller reported no containers.</Text>
-            </View>
-          )}
-        </View>
+          </ScrollView>
+        ) : <Text style={text}>The controller reported no containers.</Text>}
       </View>
 
       <View style={styles.section}>
@@ -129,15 +121,17 @@ export function ProfilePage({ theme, rows, config, revision, disabled, onSetDefa
 
 const styles = StyleSheet.create({
   page: { gap: 22, minWidth: 0 },
-  toolbar: { flexDirection: "row", alignItems: "flex-end", flexWrap: "wrap", gap: 10 },
-  select: { flexGrow: 1, minWidth: 280 },
-  section: { gap: 10 },
-  overview: { gap: 6 },
+  toolbar: { flexDirection: "row", alignItems: "flex-start", flexWrap: "wrap", gap: 12 },
+  select: { flexBasis: 285, flexShrink: 1, minWidth: 0, maxWidth: "100%" },
+  refresh: { paddingTop: 1 },
+  section: { gap: 8 },
   titleRow: { flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 },
-  table: { borderWidth: 1, borderRadius: 8, overflow: "hidden" },
+  scroll: { flexGrow: 0, minWidth: 0 },
+  scrollContent: { flexGrow: 1 },
+  table: { flexGrow: 1, minWidth: 555, borderWidth: 1, borderRadius: 8, overflow: "hidden" },
   row: { flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 10, paddingVertical: 8 },
   divider: { borderTopWidth: 1 },
   header: { fontWeight: "600" },
-  container: { width: 170 },
-  resource: { flex: 1, minWidth: 150 },
+  container: { width: 140 },
+  resource: { flex: 1, minWidth: 115 },
 });

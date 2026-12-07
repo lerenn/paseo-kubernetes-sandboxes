@@ -22,15 +22,14 @@ test("one profile at a time: selector, default, overview, resources and its moun
         { kind: "sidecar" as const, name: "docker", requests: { memory: "512Mi" }, limits: {} },
         { kind: "sidecar" as const, name: "mcp-relay", requests: {}, limits: {} }] } },
   ];
-  const defaults: unknown[] = [];
   let refreshes = 0;
-  const config = (profile: string) => ({ defaultExecution: { connectionId: "lab", profile, privileged: profile === "docker" } }) as never;
+  const config = (profile: string) => ({ connections: [connection], defaultExecution: { connectionId: "lab", profile, privileged: profile === "docker" } }) as never;
   const theme = { colors: new Proxy({}, { get: () => "#eeeeee" }) };
   const client = new QueryClient({ defaultOptions: { queries: { gcTime: 0 } } });
   let view!: ReactTestRenderer;
-  const render = (defaultProfile: string) => createElement(QueryClientProvider, { client }, createElement(ProfilePage as ElementType, {
-    theme, rows, config: config(defaultProfile), revision: "r", disabled: false,
-    onSetDefault: (value: unknown) => defaults.push(value), onRefresh: () => { refreshes++; },
+  const render = (defaultProfile: string, shown = rows) => createElement(QueryClientProvider, { client }, createElement(ProfilePage as ElementType, {
+    theme, rows: shown, config: config(defaultProfile), revision: "r", disabled: false,
+    defaultPicker: createElement("text", {}, "Default for new workspaces"), onRefresh: () => { refreshes++; },
   }));
   // Paths carry zero-width break opportunities after each "/".
   const display = () => JSON.stringify(view.toJSON()).replace(/\u200b/g, "");
@@ -43,10 +42,10 @@ test("one profile at a time: selector, default, overview, resources and its moun
   await act(async () => { view = create(render("docker")); });
   t.after(async () => { await act(async () => view.unmount()); client.clear(); });
 
-  // Defaults to the default profile; options name the Gateway, privilege and default.
+  // Defaults to the default profile without repeating routing details in the selector.
   const select = view.root.findByType("select" as ElementType);
   assert.deepEqual(select.props.options.map(({ label }: { label: string }) => label),
-    ["Pod · via Gateway (Lab)", "Pod (+ Docker) · via Gateway (Lab) · Privileged · Default"]);
+    ["Pod", "Pod (+ Docker)"]);
   assert.match(display(), /"Pod \(\+ Docker\)"/);
   assert.doesNotMatch(display(), /\(privileged\)/);
   assert.match(display(), /privileged Docker daemon/);
@@ -61,9 +60,10 @@ test("one profile at a time: selector, default, overview, resources and its moun
   await act(async () => { view.update(createElement("view")); });
   await act(async () => { view.update(render("docker")); });
   assert.equal(view.root.findByType("select" as ElementType).props.value, JSON.stringify(["lab", "standard"]));
-  // Set as default and one page-level refresh, which also refetches the mounts.
-  await press("Set as default");
-  assert.deepEqual(defaults, [{ connectionId: "lab", profile: "standard", privileged: false }]);
+  // A single profile needs no selector. Refresh still reloads its mounts.
+  await act(async () => { view.update(render("standard", [rows[0]!])); });
+  assert.equal(view.root.findAllByType("select" as ElementType).length, 0);
+  assert.match(display(), /Default for new workspaces/);
   const before = reads.length;
   await press("Refresh");
   assert.equal(refreshes, 1);

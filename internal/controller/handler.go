@@ -62,6 +62,7 @@ type Request struct {
 }
 
 type Operations interface {
+	Pods(context.Context, Request) (any, error)
 	Profiles(context.Context, Request) (any, error)
 	Mounts(context.Context, Request) (any, error)
 	SetMounts(context.Context, Request) (any, error)
@@ -316,6 +317,8 @@ type operation func(context.Context, Request) (any, error)
 
 func (h *Handler) route(method, path string, request *Request) (operation, int, bool) {
 	switch {
+	case method == http.MethodGet && path == "/v1/pods":
+		return h.operations.Pods, http.StatusOK, false
 	case method == http.MethodGet && path == "/v1/profiles":
 		return h.operations.Profiles, http.StatusOK, false
 	case method == http.MethodPut && path == "/v1/warm-pool":

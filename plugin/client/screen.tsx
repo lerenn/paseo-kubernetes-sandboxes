@@ -11,12 +11,14 @@ import {
 } from "../shared/settings.js";
 import { executionProfiles } from "../shared/execution.js";
 import { ProfilePage } from "./profile-details.js";
+import { PodsPage } from "./pods.js";
 import { Badge, Button, Card, Choice, Field } from "./components.js";
 
 const controllerIcon = "Server";
 
 const TABS = [
   { id: "workspaces", label: "Workspaces", icon: "FolderGit2" },
+  { id: "pods", label: "Pods", icon: "Box" },
   { id: "profiles", label: "Profiles", icon: "Layers" },
   { id: "connection", label: "Gateway", icon: controllerIcon },
 ] as const;
@@ -135,7 +137,7 @@ function blankConnection(id: string, name = ""): NamedConnection {
   return { id, name, gateway: true, controllerUrl: "", tokenFile: "", caFile: "" };
 }
 
-export function SandboxScreen({ theme, layout }: PluginScreenProps) {
+export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
   const settings = useSettings(sandboxSettings);
   const check = useRpc(controllerCheck);
   const list = useRpc(workspacesList);
@@ -229,6 +231,11 @@ export function SandboxScreen({ theme, layout }: PluginScreenProps) {
     status ? [] : (result?.profiles ?? []).map((profile) => ({ connection, profile })),
   );
 
+  const profileControlsDisabled = busy || settings.status !== "ready";
+  const defaultPicker = tab === "profiles" && <DefaultExecutionPicker config={config} rows={profileRows} theme={theme}
+    disabled={profileControlsDisabled}
+    onChange={(defaultExecution) => void action(() => save({ ...config, defaultExecution }))} />;
+
   return (
     <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
       <View style={{ paddingHorizontal: pad, paddingTop: pad, gap: 14, borderBottomWidth: 1, borderBottomColor: theme.colors.border }}>
@@ -266,6 +273,8 @@ export function SandboxScreen({ theme, layout }: PluginScreenProps) {
       <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: pad }}>
         <View style={{ width: "100%", maxWidth: tab === "connection" ? 820 : undefined, marginHorizontal: "auto", gap: 20 }}>
           {(error || settings.saveError) && <Text accessibilityRole="alert" style={{ ...text, color: theme.colors.statusDanger }}>{error ?? settings.saveError}</Text>}
+          {tab === "pods" && <PodsPage hostId={host.id} theme={theme} revision={revision}
+            configured={config.connections.some(isConfigured)} />}
           {tab === "connection" && <Card theme={theme} icon="Shield" title="Execution policy" description="Applies to new launches on this Paseo host.">
             <SettingsSwitch label="Require a sandbox profile"
               hint="Require an authorized profile for workspace agent sessions, terminals and setup commands. Existing sessions and unassigned workspace history and teardown stay available."
@@ -338,24 +347,26 @@ export function SandboxScreen({ theme, layout }: PluginScreenProps) {
             )}
           </Card>}
 
-          {tab === "profiles" && <Card theme={theme} icon="Layers" title="Profiles" description="Profiles authorized by your Gateway credential, one at a time: its overview, container resources and mounts.">
-            <DefaultExecutionPicker config={config} rows={profileRows} theme={theme}
-              disabled={busy || settings.status !== "ready"}
-              onChange={(defaultExecution) => void action(() => save({ ...config, defaultExecution }))} />
-            {config.connections.length === 0 && <Text style={text}>Set up the Gateway to see available profiles.</Text>}
-            {profileRows.length > 0 && <ProfilePage theme={theme} rows={profileRows} config={config} revision={revision}
-              disabled={busy || settings.status !== "ready"}
-              onSetDefault={(defaultExecution) => void action(() => save({ ...config, defaultExecution }))}
-              onRefresh={() => setDiscoveryRun((run) => run + 1)} />}
-            {profileSources.map(({ connection, status }) => status && (
-              <View key={connection.id} style={[table.divider, { borderColor: theme.colors.border, paddingTop: 12, gap: 4 }]}>
-                <Text role="heading" style={[text, table.heading, { color: theme.colors.foreground }]}>
-                  {connection.name} <Text style={text}>{connection.id}</Text>
-                </Text>
-                <Text style={text}>{status}</Text>
-              </View>
-            ))}
-          </Card>}
+          {tab === "profiles" && (
+            <View style={{ width: "100%", maxWidth: 1180, alignSelf: "center" }}>
+              <Card theme={theme} icon="Layers" title="Profiles">
+                {config.connections.length === 0 && <Text style={text}>Set up the Gateway to see available profiles.</Text>}
+                {profileRows.length > 0
+                  ? <ProfilePage theme={theme} rows={profileRows} config={config} revision={revision}
+                      disabled={profileControlsDisabled} defaultPicker={defaultPicker}
+                      onRefresh={() => setDiscoveryRun((run) => run + 1)} />
+                  : defaultPicker}
+                {profileSources.map(({ connection, status }) => status && (
+                  <View key={connection.id} style={[table.divider, { borderColor: theme.colors.border, paddingTop: 12, gap: 4 }]}>
+                    <Text role="heading" style={[text, table.heading, { color: theme.colors.foreground }]}>
+                      {connection.name} <Text style={text}>{connection.id}</Text>
+                    </Text>
+                    <Text style={text}>{status}</Text>
+                  </View>
+                ))}
+              </Card>
+            </View>
+          )}
 
           {tab === "workspaces" && <Card theme={theme} icon="FolderGit2" title="Workspaces" description="Choose a sandbox profile for each workspace.">
             <Button theme={theme} label="Refresh status" disabled={busy || settings.status !== "ready"}

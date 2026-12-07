@@ -1,9 +1,9 @@
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { controllerCheck, executionOptions, prepareCheckout, prepareSettingsSave, profileMounts, readProfileMounts, setProfileMount, sandboxRestarts, sandboxStop, workspaceSetupRetry, workspaceSetupStatus, workspacesList, type SandboxState, type WorkspaceSetup } from "./shared/contracts.js";
+import { podInventory, podsList, controllerCheck, executionOptions, prepareCheckout, prepareSettingsSave, profileMounts, readProfileMounts, setProfileMount, sandboxRestarts, sandboxStop, workspaceSetupRetry, workspaceSetupStatus, workspacesList, type SandboxState, type WorkspaceSetup } from "./shared/contracts.js";
 import { isConfigured, workspaceRoute, sandboxSettings, type Configuration } from "./shared/settings.js";
-import { call, getSandbox, getSandboxFailure, health, profiles, stopSandbox, type SandboxStatus } from "./server/controller.js";
+import { call, ControllerError, getSandbox, getSandboxFailure, health, profiles, stopSandbox, type SandboxStatus } from "./server/controller.js";
 import { createCrashRecovery } from "./server/crash-recovery.js";
 import { serveEnsureSocket } from "./server/ensure-socket.js";
 import { clearEnsureSocket, setEnsureSocket } from "./server/launch.js";
@@ -244,6 +244,28 @@ export default function contribute(server: PluginServerContext) {
   server.handle(setProfileMount, ({ connectionId, profile, id, enabled, revision }) =>
     mountRequest(connectionId, profile, { id, enabled, revision }));
   server.handle(controllerCheck, async (connection) => checkController(connection, { health, profiles }));
+  server.handle(podsList, async () => {
+    const config = await configuration();
+    const results = await Promise.all(config.connections.filter(isConfigured).map(async (connection) => {
+      try {
+        const { pods, unavailable } = podInventory.parse(await call(connection, "GET", "/v1/pods"));
+        return {
+          pods: pods.map((pod) => ({ ...pod, connectionId: connection.id, connectionName: connection.name })),
+          unavailable: unavailable.map((backend) => `${connection.name} · ${backend}`),
+        };
+      } catch (error) {
+        const label = error instanceof ControllerError && error.status === 404
+          ? `${connection.name} · Pod inventory requires a Gateway update`
+          : connection.name;
+        return { pods: [], unavailable: [label] };
+      }
+    }));
+    return {
+      pods: results.flatMap(({ pods }) => pods).sort((a, b) =>
+        a.namespace.localeCompare(b.namespace) || a.name.localeCompare(b.name) || a.controller.localeCompare(b.controller)),
+      unavailable: results.flatMap(({ unavailable }) => unavailable),
+    };
+  });
   server.handle(workspacesList, async (_, { paseo }) => {
     const c = await configuration();
     const list = await paseo.workspaces.list();
