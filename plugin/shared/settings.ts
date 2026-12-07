@@ -37,7 +37,7 @@ export const namedConnectionSchema = connectionSchema.safeExtend({
   name: z.string().trim().min(1).max(80),
 });
 export const profileRequiredMessage =
-  "Select an authorized profile in Kubernetes Sandbox → Workspaces, then retry the launch.";
+  "Select an authorized profile in New workspace → Execution when creating a sandbox workspace.";
 
 export const executionChoice = z.union([
   z.literal("local"),

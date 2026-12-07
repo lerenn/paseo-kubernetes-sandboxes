@@ -6,7 +6,7 @@ import { podsList } from "../shared/contracts.js";
 import { Badge, Button, Card, type Theme } from "./components.js";
 
 const columns = [
-  ["Pod", 320], ["Namespace", 220], ["Assignment", 120], ["Status", 170],
+  ["Pod", 320], ["Namespace", 220], ["Workspace", 220], ["Assignment", 120], ["Status", 170],
 ] as const;
 
 const statusLabels = {
@@ -15,6 +15,12 @@ const statusLabels = {
   terminating: "Terminating",
   terminated: "Terminated",
   unknown: "Unknown",
+} as const;
+
+const setupLabels = {
+  pending: "Setup pending",
+  done: "Setup complete",
+  failed: "Setup failed",
 } as const;
 
 export function PodsPage({ hostId, theme, revision, configured }: {
@@ -31,6 +37,7 @@ export function PodsPage({ hostId, theme, revision, configured }: {
   const text = { color: theme.colors.foregroundMuted, fontSize: 14, lineHeight: 20 };
   const borderColor = theme.colors.border;
   const pods = query.data?.pods ?? [];
+  const waiting = query.data?.waiting ?? [];
   const unavailable = query.data?.unavailable ?? [];
   return (
     <Card theme={theme} icon="Box" title="Pods" description="Current sandbox pods and their Kubernetes status.">
@@ -43,6 +50,17 @@ export function PodsPage({ hostId, theme, revision, configured }: {
       {query.isError && <Text accessibilityRole="alert" style={text}>The pod list could not be refreshed.</Text>}
       {unavailable.length > 0 && <Text accessibilityRole="alert" style={text}>{`Pod inventory unavailable for ${unavailable.join(", ")}.`}</Text>}
       {query.data && pods.length === 0 && unavailable.length === 0 && <Text style={text}>No sandbox pods.</Text>}
+      {waiting.length > 0 && (
+        <View style={{ gap: 6 }}>
+          <Text role="heading" style={[text, { color: theme.colors.foreground, fontWeight: "600" }]}>Workspace setup · no linked pod</Text>
+          {waiting.map((workspace) => (
+            <View key={workspace.id} style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+              <Text style={text}>{workspace.profile ? `${workspace.name} · ${workspace.profile}` : workspace.name}</Text>
+              <Badge theme={theme} label={setupLabels[workspace.setup]} tone="warning" />
+            </View>
+          ))}
+        </View>
+      )}
       {pods.length > 0 && (
         <ScrollView horizontal contentContainerStyle={{ minWidth: "100%" }}>
           <View role="table" accessibilityLabel="Sandbox pods" style={{ flexGrow: 1, borderWidth: 1, borderColor, borderRadius: 8, overflow: "hidden" }}>
@@ -59,8 +77,13 @@ export function PodsPage({ hostId, theme, revision, configured }: {
                   <Text style={text}>{`${pod.profile} · ${pod.connectionName} · ${pod.controller}`}</Text>
                 </View>
                 <Text role="cell" style={[text, { width: columns[1][1], flexGrow: 1, padding: 10 }]} selectable>{pod.namespace}</Text>
-                <Text role="cell" style={[text, { width: columns[2][1], flexGrow: 1, padding: 10 }]}>{pod.warmPool ? "Warm pool" : "In use"}</Text>
-                <View role="cell" style={{ width: columns[3][1], flexGrow: 1, padding: 10, alignItems: "flex-start", gap: 4 }}>
+                <View role="cell" style={{ width: columns[2][1], flexGrow: 1, padding: 10, alignItems: "flex-start", gap: 4 }}>
+                  <Text style={text}>{pod.workspace?.name ?? "—"}</Text>
+                  {pod.workspace?.setup && <Badge theme={theme} label={setupLabels[pod.workspace.setup]}
+                    tone={pod.workspace.setup === "done" ? "success" : "warning"} />}
+                </View>
+                <Text role="cell" style={[text, { width: columns[3][1], flexGrow: 1, padding: 10 }]}>{pod.warmPool ? "Standby" : "Assigned"}</Text>
+                <View role="cell" style={{ width: columns[4][1], flexGrow: 1, padding: 10, alignItems: "flex-start", gap: 4 }}>
                   <Badge theme={theme} label={statusLabels[pod.state]}
                     tone={pod.state === "ready" ? "success" : pod.state === "starting" || pod.state === "terminating" ? "warning" : "muted"} />
                   <Text style={text}>{pod.reason ? `${pod.phase} · ${pod.reason}` : pod.phase}</Text>

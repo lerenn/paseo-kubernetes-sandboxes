@@ -4,9 +4,45 @@ import (
 	"encoding/json"
 	"net/http"
 	"slices"
+	"strings"
+	"unicode/utf16"
+
+	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/podspec"
 )
 
 func (g *Gateway) listPods(w http.ResponseWriter, r *http.Request, principal Principal) error {
+	// Resolve only caller-supplied workspace IDs under this credential's saved routes.
+	type workspaceRoute struct {
+		id, backendWorkspace string
+		route                Route
+	}
+	workspaces := make(map[string][]workspaceRoute)
+	if r.Method == http.MethodPost {
+		input, err := requestJSON(w, r, 1024*1024)
+		var ids []string
+		if err != nil || json.Unmarshal(input["workspaceIds"], &ids) != nil || ids == nil {
+			sendError(w, http.StatusBadRequest, "Invalid workspace IDs.")
+			return nil
+		}
+		slices.Sort(ids)
+		for _, id := range slices.Compact(ids) {
+			if id == "" || len(utf16.Encode([]rune(id))) > 200 || strings.ContainsRune(id, 0) {
+				sendError(w, http.StatusBadRequest, "Invalid workspace ID.")
+				return nil
+			}
+			key := WorkspaceKey(principal.Name, id)
+			record, err := g.store.Load(key)
+			if err != nil {
+				continue
+			}
+			route, ok := principal.Route(record.Alias)
+			if ok && route.Record == record {
+				workspaces[route.Backend] = append(workspaces[route.Backend], workspaceRoute{
+					id, strings.TrimPrefix(SandboxPath(key, route.Alias), "/v1/sandboxes/"), route,
+				})
+			}
+		}
+	}
 	routes := make(map[string][]Route)
 	for _, alias := range principal.aliases {
 		route := principal.routes[alias]
@@ -14,8 +50,9 @@ func (g *Gateway) listPods(w http.ResponseWriter, r *http.Request, principal Pri
 	}
 
 	type inventory struct {
-		backend string
-		pods    []jsonObject
+		backend  string
+		pods     []jsonObject
+		instance string
 	}
 	results := make(chan inventory, len(routes))
 	for backend, allowed := range routes {
@@ -23,10 +60,11 @@ func (g *Gateway) listPods(w http.ResponseWriter, r *http.Request, principal Pri
 			status, body, err := g.backendJSON(r.Context(), allowed[0], http.MethodGet, "/v1/pods", nil)
 			var pods []jsonObject
 			if err == nil && status == http.StatusOK && json.Unmarshal(body["pods"], &pods) == nil {
-				results <- inventory{backend, pods}
+				instance, _ := stringField(body, "instance")
+				results <- inventory{backend, pods, instance}
 				return
 			}
-			results <- inventory{backend, nil}
+			results <- inventory{backend: backend}
 		}()
 	}
 
@@ -37,6 +75,13 @@ func (g *Gateway) listPods(w http.ResponseWriter, r *http.Request, principal Pri
 		if result.pods == nil {
 			unavailable = append(unavailable, result.backend)
 			continue
+		}
+		slots := make(map[string]workspaceRoute)
+		if result.instance != "" {
+			for _, workspace := range workspaces[result.backend] {
+				slot := podspec.SandboxName(workspace.route.Principal, workspace.backendWorkspace, result.instance)
+				slots[slot] = workspace
+			}
 		}
 		for _, pod := range result.pods {
 			profile, _ := stringField(pod, "profile")
@@ -54,6 +99,13 @@ func (g *Gateway) listPods(w http.ResponseWriter, r *http.Request, principal Pri
 			row := keep(pod, "name", "namespace", "warmPool", "state", "phase", "reason")
 			row["profile"] = quoted(allowed[index].Alias)
 			row["controller"] = quoted(result.backend)
+			slot, _ := stringField(pod, "workspaceSlot")
+			warm, known := boolField(pod, "warmPool")
+			if workspace, found := slots[slot]; found && known && !warm &&
+				workspace.route.Profile == profile && workspace.route.Privileged == privileged {
+				row["profile"] = quoted(workspace.route.Alias)
+				row["workspaceId"] = quoted(workspace.id)
+			}
 			rows = append(rows, row)
 		}
 	}

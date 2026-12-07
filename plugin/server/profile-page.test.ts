@@ -42,10 +42,22 @@ test("one profile at a time: selector, default, overview, resources and its moun
   await act(async () => { view = create(render("docker")); });
   t.after(async () => { await act(async () => view.unmount()); client.clear(); });
 
-  // Defaults to the default profile without repeating routing details in the selector.
-  const select = view.root.findByType("select" as ElementType);
-  assert.deepEqual(select.props.options.map(({ label }: { label: string }) => label),
-    ["Pod", "Pod (+ Docker)"]);
+  const trigger = (label: string) => view.root.findAllByType("button" as ElementType)
+    .find((node) => node.props.accessibilityLabel === `Profile, ${label}`);
+  const select = trigger("Pod (+ Docker)");
+  assert.ok(select);
+  assert.equal(select.props.style[0].width, "100%");
+  const selectedName = select.findByType("text" as ElementType);
+  assert.deepEqual(selectedName.children, ["Pod (+ Docker)"]);
+  assert.equal(selectedName.props.numberOfLines, undefined);
+  const selectorRow = select.parent!;
+  const [firstRow, secondRow] = selectorRow.parent!.children;
+  assert.equal(firstRow, selectorRow);
+  assert.ok(secondRow && typeof secondRow !== "string");
+  assert.equal(secondRow.props.style.flexWrap, "wrap");
+  assert.match(JSON.stringify(secondRow.findAllByType("text" as ElementType).map(({ children }) => children)),
+    /Default for new workspaces.*Refresh/);
+
   assert.match(display(), /"Pod \(\+ Docker\)"/);
   assert.doesNotMatch(display(), /\(privileged\)/);
   assert.match(display(), /privileged Docker daemon/);
@@ -53,16 +65,22 @@ test("one profile at a time: selector, default, overview, resources and its moun
   assert.match(display(), /"MCP relay"/);
   assert.doesNotMatch(display(), /Unset/);
   // Switching shows only that profile, and is remembered.
-  await act(async () => select.props.onValueChange(select.props.options[0].value));
+  await act(async () => select.props.onPress());
+  const choices = view.root.findAllByType("button" as ElementType)
+    .filter((node) => node.props.accessibilityRole === "radio");
+  assert.deepEqual(choices.map((node) => node.props.accessibilityLabel), ["Pod", "Pod (+ Docker)"]);
+  assert.equal(choices[1]!.props.accessibilityState.checked, true);
+  await act(async () => choices[0]!.props.onPress());
+  assert.equal(trigger("Pod")?.props.accessibilityState.expanded, false);
   assert.match(display(), /"Pod".*"standard".*"Default sandbox"/);
   assert.match(display(), /"Main".*"250m \/ 2"/);
   assert.doesNotMatch(display(), /Docker sidecar/);
   await act(async () => { view.update(createElement("view")); });
   await act(async () => { view.update(render("docker")); });
-  assert.equal(view.root.findByType("select" as ElementType).props.value, JSON.stringify(["lab", "standard"]));
+  assert.ok(trigger("Pod"));
   // A single profile needs no selector. Refresh still reloads its mounts.
   await act(async () => { view.update(render("standard", [rows[0]!])); });
-  assert.equal(view.root.findAllByType("select" as ElementType).length, 0);
+  assert.equal(trigger("Pod"), undefined);
   assert.match(display(), /Default for new workspaces/);
   const before = reads.length;
   await press("Refresh");

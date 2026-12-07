@@ -747,7 +747,7 @@ Set `controllers.<id>.clusterDisplayName` in shared values or `gateway.backends.
 
 ### Existing workspaces
 
-To route an existing workspace, open **Kubernetes Sandbox → Workspaces** and save a profile. If the first agent failed, return to the same workspace draft and retry after the profile is saved. **Refresh status** shows the pod state. To change profiles, stop the sandbox and wait for **No sandbox**. A stop ends running sessions and discards ephemeral state. Shared files remain on the volume. Reopen agents and terminals to use the new route.
+Choose a sandbox profile in **New workspace → Execution** when creating the workspace. **Kubernetes Sandbox → Workspaces** shows assigned workspaces even before a pod starts or after it stops. **Refresh status** shows the pod state. To change profiles, stop the sandbox and wait for **No sandbox**. A stop ends running sessions and discards ephemeral state. Shared files remain on the volume. Reopen agents and terminals to use the new route.
 
 Assigned workspace launches require the saved Gateway and its profile grant. To require a profile on new workspace launches, enable **Require a sandbox profile** in the Gateway tab.
 

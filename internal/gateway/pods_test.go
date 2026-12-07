@@ -10,6 +10,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/podspec"
 )
 
 func TestGatewayPodInventoryScopesBackendProfiles(t *testing.T) {
@@ -31,6 +33,23 @@ func TestGatewayPodInventoryScopesBackendProfiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	routeStore := RouteStore{Directory: t.TempDir()}
+	principal, ok := policy.Authenticate("Bearer " + token)
+	if !ok {
+		t.Fatal("missing test principal")
+	}
+	route, _ := principal.Route("standard")
+	key := WorkspaceKey(principal.Name, "mine")
+	if err := routeStore.Save(key, route.Record); err != nil {
+		t.Fatal(err)
+	}
+	foreignKey := WorkspaceKey("foreign-daemon", "foreign")
+	if err := routeStore.Save(foreignKey, route.Record); err != nil {
+		t.Fatal(err)
+	}
+	slot := func(key string) string {
+		return podspec.SandboxName(route.Principal, strings.TrimPrefix(SandboxPath(key, route.Alias), "/v1/sandboxes/"), "instance")
+	}
 	upstream := backendFunc(func(_ context.Context, route Route, method, path string, _ io.Reader, _ string) (*http.Response, error) {
 		if method != http.MethodGet || path != "/v1/pods" {
 			t.Errorf("unexpected upstream call: %s %s", method, path)
@@ -41,14 +60,16 @@ func TestGatewayPodInventoryScopesBackendProfiles(t *testing.T) {
 		if route.Principal != "agent" {
 			t.Errorf("unexpected upstream principal: %s", route.Principal)
 		}
-		data := `{"pods":[
+		data := `{"instance":"instance","pods":[
 			{"name":"warm","profile":"pod","privileged":false,"namespace":"sandbox","warmPool":true,"state":"starting","phase":"Pending","private":"hidden"},
-			{"name":"foreign","profile":"hidden","privileged":false},
+			{"name":"claimed","profile":"pod","privileged":false,"warmPool":false,"workspaceSlot":"` + slot(key) + `"},
+			{"name":"other","profile":"pod","privileged":false,"warmPool":false,"workspaceSlot":"` + slot(foreignKey) + `"},
+			{"name":"foreign","profile":"hidden","privileged":false,"workspaceSlot":"` + slot(key) + `"},
 			{"name":"unexpected-privilege","profile":"pod","privileged":true}
 		]}`
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(data))}, nil
 	})
-	handler := NewGateway(policy, RouteStore{}, upstream, nil)
+	handler := NewGateway(policy, routeStore, upstream, nil)
 	req := httptest.NewRequest(http.MethodGet, "/v1/gateway/pods", nil)
 	resp := httptest.NewRecorder()
 	handler.ServeHTTP(resp, req)
@@ -63,9 +84,24 @@ func TestGatewayPodInventoryScopesBackendProfiles(t *testing.T) {
 		Unavailable []string         `json:"unavailable"`
 	}
 	if resp.Code != http.StatusOK || json.Unmarshal(resp.Body.Bytes(), &data) != nil ||
-		len(data.Pods) != 1 || data.Pods[0]["name"] != "warm" || data.Pods[0]["profile"] != "standard" ||
+		len(data.Pods) != 3 || data.Pods[0]["name"] != "warm" || data.Pods[0]["profile"] != "standard" ||
 		data.Pods[0]["controller"] != "standard" || data.Pods[0]["private"] != nil ||
 		len(data.Unavailable) != 1 || data.Unavailable[0] != "offline" {
 		t.Fatalf("unexpected pod inventory: %d %s", resp.Code, resp.Body)
 	}
+	if data.Pods[1]["workspaceId"] != nil || data.Pods[1]["workspaceSlot"] != nil {
+		t.Fatalf("ordinary inventory exposed the correlation: %s", resp.Body)
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/v1/gateway/pods", strings.NewReader(`{"workspaceIds":["mine","foreign"]}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp = httptest.NewRecorder()
+	handler.ServeHTTP(resp, req)
+	data.Pods = nil
+	if resp.Code != http.StatusOK || json.Unmarshal(resp.Body.Bytes(), &data) != nil ||
+		len(data.Pods) != 3 || data.Pods[0]["workspaceId"] != nil ||
+		data.Pods[1]["workspaceId"] != "mine" || data.Pods[1]["workspaceSlot"] != nil || data.Pods[2]["workspaceId"] != nil {
+		t.Fatalf("unexpected workspace correlation: %d %s", resp.Code, resp.Body)
+	}
+
 }

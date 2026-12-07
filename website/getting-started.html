@@ -31,7 +31,7 @@
       <li>In <strong>Kubernetes Sandbox → Gateway</strong>, enter the URL, token file path and optional CA file path provided by your administrator. Select <strong>Check connection</strong>, then <strong>Save Gateway</strong>.</li>
       <li>In <strong>New workspace</strong>, choose a host and open <strong>Execution</strong>. Choose <strong>Local</strong> to run on that host when its policy permits, or choose an authorized profile such as <strong>Pod</strong> or <strong>Pod (+ Docker)</strong>. Sandbox options show the cluster name when the Gateway administrator configures one. The workspace uses the selected profile for setup, agents and terminals in one pod.</li>
     </ol>
-    <p>For an existing workspace, including a workspace whose first agent failed to start, open <strong>Kubernetes Sandbox → Workspaces</strong>, choose <strong>Enable sandbox</strong> or <strong>Change profile</strong>, and save the profile before retrying the agent draft. Stop a running sandbox before changing its profile.</p>
+    <p>Open <strong>Kubernetes Sandbox → Workspaces</strong> to manage assigned workspaces, including those waiting to start or whose pods have stopped. Use <strong>Change profile</strong> to update an assignment. Stop a running sandbox before changing its profile.</p>
     <p>Enable <strong>Require a sandbox profile</strong> in <strong>Gateway</strong> to require an authorized profile on new workspace launches.</p>
     <p>Upgrading from direct connections? Wait for your administrator to confirm the Gateway is ready and the old sandboxes are stopped. Upgrade the existing plugin, then select <strong>Gateway → Migrate to Gateway</strong> to move your saved assignments.</p>
   </section>

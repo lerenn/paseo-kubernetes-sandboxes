@@ -214,6 +214,10 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
   const migrating = needsGatewayMigration(config);
   const gateway = migrating ? undefined : config.connections[0];
   const validated = editor && namedConnectionSchema.safeParse(editor.connection);
+  const sandboxRows = tab === "workspaces" ? rows?.flatMap((row) => {
+    const connection = config.connections.find(({ id }) => id === row.assignedConnection);
+    return connection ? [{ row, connection }] : [];
+  }) : undefined;
   const available = config.connections.filter(({ id }) => checks?.get(id)?.profiles.length);
   const text = { color: theme.colors.foregroundMuted, fontSize: 14, lineHeight: 21 };
   const pad = layout.compact ? 16 : 28;
@@ -368,23 +372,21 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
             </View>
           )}
 
-          {tab === "workspaces" && <Card theme={theme} icon="FolderGit2" title="Workspaces" description="Choose a sandbox profile for each workspace.">
+          {tab === "workspaces" && <Card theme={theme} icon="FolderGit2" title="Workspaces" description="Manage workspaces assigned to a sandbox.">
             <Button theme={theme} label="Refresh status" disabled={busy || settings.status !== "ready"}
               onPress={() => void action(async () => setRows((await list({})).workspaces))} />
-            {rows?.length === 0 && <Text style={text}>No workspaces on this host.</Text>}
-            {!available.length && rows?.length ? <Text style={text}>Save a Gateway credential that grants access to at least one profile.</Text> : null}
-            {rows && rows.length > 0 && <ScrollView horizontal style={profileTable.scroll} contentContainerStyle={profileTable.content}>
+            {sandboxRows?.length === 0 && <Text style={text}>No sandbox workspaces on this host.</Text>}
+            {!available.length && sandboxRows?.length ? <Text style={text}>Save a Gateway credential that grants access to at least one profile.</Text> : null}
+            {sandboxRows && sandboxRows.length > 0 && <ScrollView horizontal style={profileTable.scroll} contentContainerStyle={profileTable.content}>
               <View role="table" accessibilityLabel="Workspaces" style={[table.frame, workspaceTable.frame, { borderColor: theme.colors.border }]}>
                 <View role="row" style={[table.row, workspaceTable.row, { backgroundColor: theme.colors.surface2 }]}>
                   {workspaceColumns.map(([key, label]) => (
                     <Text key={key} role="columnheader" style={[text, table.heading, workspaceTable[key]]}>{label}</Text>
                   ))}
                 </View>
-                {rows.map((row) => {
-                  const connection = config.connections.find(({ id }) => id === row.assignedConnection);
-                  const route = connection ? { connection, workspace: { profile: row.assignedProfile, privileged: row.assignedPrivilege } } : undefined;
-                  const chosen = route && checks?.get(route.connection.id)?.profiles.find(({ id, privileged }) =>
-                    id === route.workspace.profile && (route.workspace.privileged === undefined || privileged === route.workspace.privileged));
+                {sandboxRows.map(({ row, connection }) => {
+                  const chosen = checks?.get(connection.id)?.profiles.find(({ id, privileged }) =>
+                    id === row.assignedProfile && (row.assignedPrivilege === undefined || privileged === row.assignedPrivilege));
                   const choosing = selection?.workspace === row.id ? selection : null;
                   const confirming = confirmation?.id === row.id && confirmation.revision === revision;
                   const title = row.title?.trim() || row.name.trim() || row.directory;
@@ -398,10 +400,10 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
                       <Text role="cell" style={[text, workspaceTable.path]}>{row.directory}</Text>
                       <View role="cell" style={workspaceTable.profile}>
                         {chosen ? <Badge theme={theme} label={chosen.label} tone={chosen.privileged ? "warning" : "muted"} />
-                          : <Text style={text}>{route ? (route.workspace.profile ?? "Choose a profile") : "Local"}</Text>}
+                          : <Text style={text}>{row.assignedProfile ?? "Choose a profile"}</Text>}
                       </View>
                       <View role="cell" style={workspaceTable.status}>
-                        <Badge theme={theme} label={route ? statusLabels[row.sandbox] : config.requireSandboxProfile ? "Profile required" : "Runs on daemon"}
+                        <Badge theme={theme} label={statusLabels[row.sandbox]}
                           tone={row.sandbox === "running" ? "success" : "muted"} />
                         {row.setup && <View style={{ gap: 6, marginTop: 6 }}>
                           <Badge theme={theme} label={setupLabels[row.setup.state]}
@@ -419,19 +421,19 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
                       <View role="cell" style={workspaceTable.actions}>
                         <View style={workspaceTable.buttons}>
                           {!hasSandbox && !choosing && (
-                            <Button theme={theme} label={route ? "Change profile" : "Enable sandbox"}
-                              accessibilityLabel={rowActionLabel(route ? "Change profile" : "Enable sandbox")}
+                            <Button theme={theme} label="Change profile"
+                              accessibilityLabel={rowActionLabel("Change profile")}
                               disabled={busy || !available.length}
                               onPress={() => {
                                 setConfirmation(null);
-                                choose(row.id, route?.connection.id ?? gateway?.id ?? standardConnectionId, chosen?.id);
+                                choose(row.id, connection.id, chosen?.id);
                               }} />
                           )}
-                          {route && hasSandbox && row.sandbox !== "stopping" && row.sandbox !== "stuck" && !confirming && (
-                            <Button theme={theme} label="Stop sandbox" accessibilityLabel={rowActionLabel("Stop sandbox")} disabled={busy || !isConfigured(route.connection)}
+                          {hasSandbox && row.sandbox !== "stopping" && row.sandbox !== "stuck" && !confirming && (
+                            <Button theme={theme} label="Stop sandbox" accessibilityLabel={rowActionLabel("Stop sandbox")} disabled={busy || !isConfigured(connection)}
                               onPress={() => { setSelection(null); if (revision) setConfirmation({ id: row.id, revision }); }} />
                           )}
-                          {route && !hasSandbox && !choosing && !config.requireSandboxProfile && (
+                          {!hasSandbox && !choosing && !config.requireSandboxProfile && (
                             <Button theme={theme} label="Disable sandbox" accessibilityLabel={rowActionLabel("Disable sandbox")} disabled={busy}
                               onPress={() => void action(() => save({
                                 ...config,
@@ -440,7 +442,7 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
                               }), row.id)} />
                           )}
                         </View>
-                        {route && hasSandbox && !confirming && (
+                        {hasSandbox && !confirming && (
                           <Text style={text}>Stop the sandbox and wait for No sandbox before changing its profile.</Text>
                         )}
                         {confirming && (
@@ -468,8 +470,8 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
                             </View>
                             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
                               <Button theme={theme} label="Cancel" accessibilityLabel={rowActionLabel("Cancel")} disabled={busy} onPress={() => setSelection(null)} />
-                              <Button theme={theme} label={route ? "Save workspace route" : "Enable with profile"} primary
-                                accessibilityLabel={rowActionLabel(route ? "Save workspace route" : "Enable with profile")}
+                              <Button theme={theme} label="Save workspace route" primary
+                                accessibilityLabel={rowActionLabel("Save workspace route")}
                                 disabled={busy || !selected || hasSandbox}
                                 onPress={() => void action(async () => {
                                   if (!selected) return;
