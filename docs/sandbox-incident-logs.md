@@ -91,3 +91,13 @@ routing, replaced pods, and pod deletion are tracked in
 Lab acceptance still needs to demonstrate the new events in a real launch and
 verify the supported collection path. Retention and collection settings were
 left as found.
+
+## Setup and warm eligibility
+
+The warm checkout can prepare verified Git files and linked
+submodules only. Workspace setup still runs through Paseo after the checkout is adopted. When
+Git ident or line-ending conversions prevent exact verification, the daemon emits a
+`sandbox.lifecycle` reservation event with outcome `ineligible` and reason `checkout-conversion`.
+Paseo can still create the workspace through the cold path. If setup changes the mount plan before
+launch, the controller compares it with the standby's mounts and starts cold when they differ.
+Those launches report an `incompatible` warm outcome and do not count as autosizing demand.
