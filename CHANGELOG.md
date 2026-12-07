@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.9.6
+
+- Use Paseo’s adaptive dropdown to select a profile and keep its full name visible.
+- Group the workspace default and Refresh controls in the Profiles header.
+
 ## v0.9.5
 
 - Warm eligible Git repositories with verified recursive submodule mounts, including freshly initialized modules.
