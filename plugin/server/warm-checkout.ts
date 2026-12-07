@@ -5,11 +5,11 @@ import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { discoverSubmodules, prepareGitProtection, type Submodule } from "./git.js";
 import type { Reservation } from "./prepared-worktree.js";
-import { localGitConfig, runSafeGit } from "./safe-git.js";
+import { daemonGitConfigValues, localGitConfig, runSafeGit } from "./safe-git.js";
 import { hasVerifiedGitlinks, verifyCheckout, type VerifyResult } from "./verify-checkout.js";
 import type { WorktreeSetupEntry } from "./worktree-setup.js";
 
-export type WarmSubmodulePolicy = { key: string; origin: string; baseBranches?: readonly string[] };
+export type WarmSubmodulePolicy = { key: string; origin: string; baseBranches?: readonly string[]; destinations: ReadonlyMap<string, string> };
 export type PreparedSubmodule = Submodule & {
   checkout: string;
   commit: string;
@@ -22,14 +22,58 @@ function commonDirectory(r: Reservation, module: string) {
   return join(r.commonDir, "modules", module);
 }
 
-// Bind daemon credentials to the origin's host and port. Git's scp syntax uses the SSH default.
+// Keep scp-relative paths distinct from the absolute paths used by SSH URLs.
 function endpoint(url: string) {
-  const scp = /^git@([a-z0-9.-]+):([a-z0-9_./-]+)$/i.exec(url);
-  if (scp) return { host: scp[1]!.toLowerCase(), port: "", path: scp[2]! };
-  const network = /^(https:\/\/|ssh:\/\/git@)[a-z0-9.-]+(?::[0-9]+)?(\/[a-z0-9_./-]+)$/i.exec(url);
-  if (!network) return;
-  const parsed = new URL(url);
-  return { host: parsed.hostname, port: parsed.port, path: network[2]! };
+  const scp = /^git@([a-zA-Z0-9.-]+):([a-zA-Z0-9_./-]+)$/.exec(url);
+  const network = /^(https:\/\/|ssh:\/\/git@)[a-zA-Z0-9.-]+(?::[0-9]+)?(\/[a-zA-Z0-9_./-]+)$/.exec(url);
+  if (!scp && !network) return;
+  const parsed = network ? URL.parse(url) : null;
+  if (network && !parsed) return;
+  const path = (scp ?? network)![2]!;
+  if (path.split("/").some((part) => part === "." || part === "..")) return;
+  const transport = parsed?.protocol === "https:" ? "https" : "ssh";
+  return { host: (parsed?.hostname ?? scp![1]!).toLowerCase(),
+    port: parsed?.port || (transport === "https" ? "443" : "22"), transport, path };
+}
+
+function endpointKey(target: NonNullable<ReturnType<typeof endpoint>>) {
+  return JSON.stringify([target.transport, target.host, target.port, target.path]);
+}
+
+async function approvedDestinations(repo: string, origin: string) {
+  const entries = await daemonGitConfigValues(repo, `paseo.${origin}.warmsubmoduleendpoint`);
+  if (entries.length > 128) throw new Error("Too many approved warm submodule endpoints.");
+  const approved = new Map<string, string>();
+  for (const entry of entries) {
+    const [source, destination = source, extra] = entry.split(" ");
+    const from = source && endpoint(source);
+    if (!from || !destination || !endpoint(destination) || extra !== undefined) {
+      throw new Error("Invalid daemon warm submodule endpoint.");
+    }
+    const key = endpointKey(from);
+    if (approved.has(key)) throw new Error("Ambiguous daemon warm submodule endpoint.");
+    approved.set(key, destination);
+  }
+  return approved;
+}
+
+function resolveDestination(url: string, origin: string, approved: ReadonlyMap<string, string>) {
+  const from = endpoint(origin);
+  const target = endpoint(url);
+  if (!from || !target) throw new Error("Unsafe submodule URL.");
+  const destination = approved.get(endpointKey(target));
+  if (destination) return destination;
+  // A nested project must not implicitly authorize a different project on an alternate host.
+  if (from.transport !== target.transport || from.host !== target.host || from.port !== target.port) {
+    throw new Error("Unapproved submodule destination.");
+  }
+  return url;
+}
+
+function equivalentEndpoints(a: string, b: string) {
+  const left = endpoint(a);
+  const right = endpoint(b);
+  return Boolean(left && right && endpointKey(left) === endpointKey(right));
 }
 
 const gitlinkCache = new Map<string, boolean>();
@@ -45,8 +89,9 @@ export async function warmSubmodulePolicy(entry: WorktreeSetupEntry | undefined,
   if (!hasGitlinks) return;
   const origin = await safeOrigin(r.repo);
   if (!endpoint(origin)) throw new Error("Unsupported origin for warm submodules.");
-  const key = createHash("sha256").update(JSON.stringify([1, entry, origin])).digest("hex");
-  return { key, origin, baseBranches: entry?.baseBranches };
+  const destinations = await approvedDestinations(r.repo, origin);
+  const key = createHash("sha256").update(JSON.stringify([2, entry, origin, [...destinations]])).digest("hex");
+  return { key, origin, baseBranches: entry?.baseBranches, destinations };
 }
 
 async function safeOrigin(cwd: string, gitDir?: string) {
@@ -89,30 +134,28 @@ async function moduleConfig(root: string) {
   return modules;
 }
 
-async function initializeModule(parentOrigin: string, rawUrl: string, commit: string, commonDir: string, checkout: string,
-  existing: boolean, localUrls: string[]) {
-  const parent = endpoint(parentOrigin);
-  const checkUrl = (url: string) => {
-    if (localUrls.length > 1 || (localUrls.length && localUrls[0] !== url)) {
+async function initializeModule(directParentOrigin: string, rawUrl: string, commit: string, commonDir: string, checkout: string,
+  existing: boolean, localUrls: string[], policy: WarmSubmodulePolicy) {
+  const authorized = (url: string) => resolveDestination(url, policy.origin, policy.destinations);
+  const matches = (url: string, destination: string) => equivalentEndpoints(url, destination) ||
+    equivalentEndpoints(authorized(url), destination);
+  const checkOverride = (destination: string) => {
+    if (localUrls.length > 1 || (localUrls.length && !matches(localUrls[0]!, destination))) {
       throw new Error("Local submodule URL differs from the verified URL.");
-    }
-    const target = endpoint(url);
-    if (!parent || !target || target.host !== parent.host || target.port !== parent.port ||
-        target.path.split("/").some((part) => part === "." || part === "..")) {
-      throw new Error("Unsafe or cross-origin submodule URL.");
     }
   };
   const relative = /^\.\.?\/[a-z0-9_./-]+$/i.test(rawUrl);
   async function cachedAt(url: string) {
     if (await realpath(commonDir) !== commonDir) throw new Error("Unexpected submodule Git location.");
     await prepareGitProtection({ root: checkout, commonDir, layout: "linked" });
-    if (await safeOrigin(tmpdir(), commonDir) !== url) throw new Error("Cached submodule origin differs from the verified URL.");
+    if (!matches(await safeOrigin(tmpdir(), commonDir), url)) throw new Error("Cached submodule origin differs from the verified URL.");
     return git(tmpdir(), "--git-dir", commonDir, "cat-file", "-e", `${commit}^{commit}`)
       .then(() => true, () => false);
   }
   if (!relative) {
-    checkUrl(rawUrl);
-    if (existing && await cachedAt(rawUrl)) return rawUrl;
+    const destination = authorized(rawUrl);
+    checkOverride(destination);
+    if (existing && await cachedAt(destination)) return destination;
   }
   const scratch = await mkdtemp(join(dirname(commonDir), ".paseo-module-"));
   const native = (...args: string[]) => runSafeGit(scratch, args, {
@@ -120,18 +163,19 @@ async function initializeModule(parentOrigin: string, rawUrl: string, commit: st
   });
   try {
     await native("init", "--template=", "--object-format=" + (commit.length === 64 ? "sha256" : "sha1"), "-q");
-    await native("remote", "add", "origin", parentOrigin);
+    await native("remote", "add", "origin", directParentOrigin);
     await writeFile(join(scratch, ".gitmodules"), `[submodule "module"]\npath = module\nurl = ${rawUrl}\n`);
     await native("add", "--", ".gitmodules");
     await native("update-index", "--add", "--cacheinfo", `160000,${commit},module`);
     await native("submodule", "init", "--", "module");
-    const url = await native("config", "--local", "--get", "submodule.module.url");
-    checkUrl(url);
+    const url = authorized(await native("config", "--local", "--get", "submodule.module.url"));
+    checkOverride(url);
     if (existing && relative && await cachedAt(url)) return url;
     await native("remote", "add", "paseo-warm-module", url);
     if (await git(scratch, "remote", "get-url", "paseo-warm-module") !== url) {
       throw new Error("Git rewrites the verified submodule URL.");
     }
+    await native("config", "--local", "submodule.module.url", url);
     await native("submodule", "update", "--checkout", "--no-recommend-shallow", "--", "module");
     const initialized = join(scratch, ".git", "modules", "module");
     await native("--git-dir", initialized, "config", "--local", "--unset", "core.worktree");
@@ -177,7 +221,7 @@ async function materializeSubmodule(checkout: string, module: string, commit: st
   }
 }
 
-export async function prepareSubmodules(r: Reservation, origin: string, gitlinks: VerifyResult["gitlinks"], prepared: PreparedSubmodule[]) {
+export async function prepareSubmodules(r: Reservation, policy: WarmSubmodulePolicy, gitlinks: VerifyResult["gitlinks"], prepared: PreparedSubmodule[]) {
   async function populate(root: string, parent: string | undefined, parentOrigin: string, expected: VerifyResult["gitlinks"], depth: number) {
     if (!expected.length) return;
     if (depth > 8 || prepared.length + expected.length > 128) throw new Error("Too many submodule checkouts.");
@@ -213,7 +257,7 @@ export async function prepareSubmodules(r: Reservation, origin: string, gitlinks
       });
       if (existing && !existing.isDirectory()) throw new Error("Unexpected submodule Git directory.");
       const overrides = localModuleUrls(parentConfig, name);
-      const url = await initializeModule(parentOrigin, entry.url, commit, commonDir, checkout, Boolean(existing), overrides);
+      const url = await initializeModule(parentOrigin, entry.url, commit, commonDir, checkout, Boolean(existing), overrides, policy);
       if (await realpath(commonDir) !== commonDir) throw new Error("Unexpected submodule Git location.");
       await prepareGitProtection({ root: checkout, commonDir, layout: "linked" });
       await git(commonDir, "--git-dir", commonDir, "worktree", "add", "--detach", "--quiet", "--no-checkout", checkout, commit);
@@ -231,7 +275,7 @@ export async function prepareSubmodules(r: Reservation, origin: string, gitlinks
       await populate(checkout, module, url, verified.gitlinks, depth + 1);
     }
   }
-  await populate(r.path, undefined, origin, gitlinks, 0);
+  await populate(r.path, undefined, policy.origin, gitlinks, 0);
   await checkPreparedSubmodules(r, prepared);
 }
 
@@ -248,6 +292,10 @@ function localModuleUrls(config: Awaited<ReturnType<typeof submoduleConfig>>, na
 }
 
 export async function checkWarmSubmoduleOrigins(r: Reservation, modules: PreparedSubmodule[]) {
+  const parentOrigin = await safeOrigin(r.repo);
+  const approved = await approvedDestinations(r.repo, parentOrigin);
+  const matches = (url: string, destination: string) => equivalentEndpoints(url, destination) ||
+    equivalentEndpoints(resolveDestination(url, parentOrigin, approved), destination);
   const configs = new Map<string, Awaited<ReturnType<typeof submoduleConfig>>>();
   for (const { module, origin } of modules) {
     if (!origin) throw new Error("Submodule origin was not verified.");
@@ -258,8 +306,8 @@ export async function checkWarmSubmoduleOrigins(r: Reservation, modules: Prepare
       configs.set(parentDir, config);
     }
     const overrides = localModuleUrls(config, origin.name);
-    if (overrides.length > 1 || (overrides.length && overrides[0] !== origin.url) ||
-        await safeOrigin(tmpdir(), commonDirectory(r, module)) !== origin.url) {
+    if (overrides.length > 1 || (overrides.length && !matches(overrides[0]!, origin.url)) ||
+        !matches(await safeOrigin(tmpdir(), commonDirectory(r, module)), origin.url)) {
       throw new Error("A prepared submodule URL changed.");
     }
   }

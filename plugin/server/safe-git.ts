@@ -290,7 +290,7 @@ async function overrides(cwd: string, location: string[], allowProtocols: readon
   }
   const proxy = trusted.filter(({ lower }) => lower === "http.proxy").at(-1)?.value ?? "";
   out.push("-c", `http.proxy=${proxy}`);
-  return { args: out, env, local };
+  return { args: out, env, local, trusted };
 }
 
 export type SafeGitOptions = Options & {
@@ -330,6 +330,11 @@ export async function runSafeGit(cwd: string, args: string[], options: SafeGitOp
 // The repository's local configuration, read the same hardened way (used to refuse unsafe fetches).
 export async function localGitConfig(cwd: string, location: string[] = []) {
   return (await overrides(cwd, location, [])).local;
+}
+
+// The caller can read daemon-only policy without accepting repository or command-scope entries.
+export async function daemonGitConfigValues(cwd: string, key: string) {
+  return (await overrides(cwd, [], [])).trusted.filter((entry) => entry.key === key).map(({ value }) => value);
 }
 
 export const trustFileName = (paseoHome: string) => join(paseoHome, "worktrees", ".sandbox-reservations", "git-trust.json");
