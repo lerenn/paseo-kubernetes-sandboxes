@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.9.10
+
+- Support daemon-approved warm submodule endpoints and aliases, and more Git-valid linked checkout layouts.
+- Report unsupported Git checkout conversions and show warm slots in Pods while their checkouts prepare.
+- Keep compatible warm pods available while replacements prepare, with a bounded surge.
+- Reuse unchanged verified submodules when the warm checkout catches up to a newer base.
+- Keep acknowledged warm pods available while claim verification finishes.
+- Show pod status badges and Kubernetes phases inline.
+- Correlate plugin, Gateway, and controller lifecycle events across launches, warm claims, exec streams, replacements, and cleanup.
+
 ## v0.9.9
 
 - Show cold sandbox launch progress and preserve the original message for Paseo's native launch retry.
