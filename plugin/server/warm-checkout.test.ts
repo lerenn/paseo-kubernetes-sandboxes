@@ -84,9 +84,12 @@ esac
     const updated = git(child, "rev-parse", "HEAD");
     await addLink(repo, "codec", "vendor/codec", updated, "../codecs");
     const refreshed = await store.prepare("audio", repo, "main", pool);
-    assert.equal(refreshed?.submodules?.[0]?.commit, updated);
+    assert.ok(refreshed);
+    assert.equal(refreshed.submodules?.[0]?.commit, updated);
 
     git(repo, "config", "submodule.codec.url", "git@audio.example.test:audio/wrong");
+    store.setPodReady(refreshed.id, true);
+    assert.equal(await store.claim(request, pool), undefined, "a URL override invalidates a prepared claim");
     assert.equal(await store.prepare("audio", repo, "main", pool), undefined);
     git(repo, "config", "--unset", "submodule.codec.url");
     await addLink(repo, "codec", "vendor/codec", commit, "file:///tmp/other");

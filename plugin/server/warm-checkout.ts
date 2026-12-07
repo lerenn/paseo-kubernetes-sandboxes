@@ -10,7 +10,11 @@ import { hasVerifiedGitlinks, verifyCheckout, type VerifyResult } from "./verify
 import type { WorktreeSetupEntry } from "./worktree-setup.js";
 
 export type WarmSubmodulePolicy = { key: string; origin: string; baseBranches?: readonly string[] };
-export type PreparedSubmodule = Submodule & { checkout: string; commit: string };
+export type PreparedSubmodule = Submodule & {
+  checkout: string;
+  commit: string;
+  origin?: { url: string; name: string; parent?: string };
+};
 const git = (cwd: string, ...args: string[]) => runSafeGit(cwd, args, { timeoutMs: 30_000, noPrograms: true });
 const modulePath = /^[A-Za-z0-9_][A-Za-z0-9._-]*(\/[A-Za-z0-9_][A-Za-z0-9._-]*)*$/;
 
@@ -22,9 +26,10 @@ function commonDirectory(r: Reservation, module: string) {
 function endpoint(url: string) {
   const scp = /^git@([a-z0-9.-]+):([a-z0-9_./-]+)$/i.exec(url);
   if (scp) return { host: scp[1]!.toLowerCase(), port: "", path: scp[2]! };
-  if (!/^(https:\/\/|ssh:\/\/git@)[a-z0-9.-]+(?::[0-9]+)?\/[a-z0-9_./-]+$/i.test(url)) return;
+  const network = /^(https:\/\/|ssh:\/\/git@)[a-z0-9.-]+(?::[0-9]+)?(\/[a-z0-9_./-]+)$/i.exec(url);
+  if (!network) return;
   const parsed = new URL(url);
-  return { host: parsed.hostname, port: parsed.port, path: parsed.pathname };
+  return { host: parsed.hostname, port: parsed.port, path: network[2]! };
 }
 
 const gitlinkCache = new Map<string, boolean>();
@@ -153,26 +158,24 @@ async function initializeModule(parentOrigin: string, rawUrl: string, commit: st
 }
 
 export async function prepareSubmodules(r: Reservation, origin: string, gitlinks: VerifyResult["gitlinks"], prepared: PreparedSubmodule[]) {
-  async function populate(root: string, prefix: string, parentOrigin: string, parentGit: string, expected: VerifyResult["gitlinks"], depth: number) {
+  async function populate(root: string, parent: string | undefined, parentOrigin: string, expected: VerifyResult["gitlinks"], depth: number) {
     if (!expected.length) return;
     if (depth > 8 || prepared.length + expected.length > 128) throw new Error("Too many submodule checkouts.");
     const configured = await moduleConfig(root);
     if (configured.size !== expected.length) throw new Error("Submodule configuration differs from the verified gitlinks.");
-    const parentConfig = await localGitConfig(tmpdir(), ["--git-dir", parentGit]);
-    if (parentConfig.some(({ lower }) => lower.startsWith("url.") || /^submodule\..+\.update$/.test(lower))) {
-      throw new Error("Local Git overrides submodule configuration.");
-    }
+    const parentGit = parent ? commonDirectory(r, parent) : r.commonDir;
+    const parentConfig = await submoduleConfig(parentGit);
     for (const { path, commit } of expected) {
       const matching = [...configured].filter(([, entry]) => entry.path === path);
       const [name, entry] = matching.length === 1 ? matching[0]! : [];
       if (!name || !entry?.url || !modulePath.test(path)) throw new Error("Ambiguous or unsupported submodule path.");
-      const module = prefix + name;
+      const module = parent ? parent + "/modules/" + name : name;
       const checkout = join(root, path);
       const commonDir = commonDirectory(r, module);
       if (prepared.some((item) => item.module === module) || await realpath(checkout) !== checkout) {
         throw new Error("Unexpected submodule location.");
       }
-      const parent = dirname(commonDir);
+      const parentDirectory = dirname(commonDir);
       // Create each directory only after checking its parent, without following a planted link.
       let directory = parentGit;
       for (const part of ["modules", ...name.split("/").slice(0, -1)]) {
@@ -184,12 +187,12 @@ export async function prepareSubmodules(r: Reservation, origin: string, gitlinks
           if (error.code !== "ENOENT") throw error;
         })) throw new Error("Unexpected module Git directory.");
       }
-      if (parent !== directory) throw new Error("Unexpected module Git parent.");
+      if (parentDirectory !== directory) throw new Error("Unexpected module Git parent.");
       const existing = await lstat(commonDir).catch((error: NodeJS.ErrnoException) => {
         if (error.code !== "ENOENT") throw error;
       });
       if (existing && !existing.isDirectory()) throw new Error("Unexpected submodule Git directory.");
-      const overrides = parentConfig.filter(({ key }) => key === `submodule.${name}.url`).map(({ value }) => value);
+      const overrides = localModuleUrls(parentConfig, name);
       const url = await initializeModule(parentOrigin, entry.url, commit, commonDir, checkout, Boolean(existing), overrides);
       if (await realpath(commonDir) !== commonDir) throw new Error("Unexpected submodule Git location.");
       await prepareGitProtection({ root: checkout, commonDir, layout: "linked" });
@@ -199,14 +202,44 @@ export async function prepareSubmodules(r: Reservation, origin: string, gitlinks
       if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(admin) || pointer !== `gitdir: ${commonDir}/worktrees/${admin}`) {
         throw new Error("Unexpected submodule worktree metadata.");
       }
-      prepared.push({ module, admin, checkout, commit });
+      prepared.push({ module, admin, checkout, commit, origin: { url, name, parent } });
       await prepareGitProtection({ root: checkout, commonDir, layout: "linked", admin });
       const verified = await verifyCheckout({ worktree: checkout, commit, noPrograms: true });
-      await populate(checkout, module + "/modules/", url, commonDir, verified.gitlinks, depth + 1);
+      await populate(checkout, module, url, verified.gitlinks, depth + 1);
     }
   }
-  await populate(r.path, "", origin, r.commonDir, gitlinks, 0);
+  await populate(r.path, undefined, origin, gitlinks, 0);
   await checkPreparedSubmodules(r, prepared);
+}
+
+async function submoduleConfig(gitDir: string) {
+  const config = await localGitConfig(tmpdir(), ["--git-dir", gitDir]);
+  if (config.some(({ lower }) => lower.startsWith("url.") || /^submodule\..+\.update$/.test(lower))) {
+    throw new Error("Local Git overrides submodule configuration.");
+  }
+  return config;
+}
+
+function localModuleUrls(config: Awaited<ReturnType<typeof submoduleConfig>>, name: string) {
+  return config.filter(({ key }) => key === `submodule.${name}.url`).map(({ value }) => value);
+}
+
+export async function checkWarmSubmoduleOrigins(r: Reservation, modules: PreparedSubmodule[]) {
+  const configs = new Map<string, Awaited<ReturnType<typeof submoduleConfig>>>();
+  for (const { module, origin } of modules) {
+    if (!origin) throw new Error("Submodule origin was not verified.");
+    const parentDir = origin.parent ? commonDirectory(r, origin.parent) : r.commonDir;
+    let config = configs.get(parentDir);
+    if (!config) {
+      config = await submoduleConfig(parentDir);
+      configs.set(parentDir, config);
+    }
+    const overrides = localModuleUrls(config, origin.name);
+    if (overrides.length > 1 || (overrides.length && overrides[0] !== origin.url) ||
+        await safeOrigin(tmpdir(), commonDirectory(r, module)) !== origin.url) {
+      throw new Error("A prepared submodule URL changed.");
+    }
+  }
 }
 
 export async function checkPreparedSubmodules(r: Reservation, prepared: PreparedSubmodule[], checkWorktree = true) {

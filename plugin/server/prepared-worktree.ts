@@ -5,7 +5,7 @@ import type { PluginWorktreeCreateInput } from "@getpaseo/plugin/server";
 import { knowRepository, runSafeGit } from "./safe-git.js";
 import { prepareGitProtection } from "./git.js";
 import { verifyBaseOnOrigin, verifyCheckout } from "./verify-checkout.js";
-import { checkPreparedSubmodules, prepareSubmodules, removePreparedSubmodules, type PreparedSubmodule, type WarmSubmodulePolicy } from "./warm-checkout.js";
+import { checkPreparedSubmodules, checkWarmSubmoduleOrigins, prepareSubmodules, removePreparedSubmodules, type PreparedSubmodule, type WarmSubmodulePolicy } from "./warm-checkout.js";
 
 // Prepared checkouts for New workspace.
 //
@@ -468,7 +468,10 @@ export function createReservationStore(worktreesBase: string, options: {
     try {
       await save(r);
       if (!await owned(r) || !await unpark(r) || !await untouched(r)) throw new Error("Reservation changed.");
-      if (r.submodules) await checkPreparedSubmodules(r, r.submodules);
+      if (r.submodules) {
+        await checkPreparedSubmodules(r, r.submodules);
+        await checkWarmSubmoduleOrigins(r, r.submodules);
+      }
       verified = true;
       // Paseo fetches the base just before creating the worktree; follow it in place so the
       // same checkout, and the same warm pod, serve the new base.
