@@ -5,8 +5,8 @@ import { basename, dirname, join } from "node:path";
 import type { PluginWorktreeCreateInput } from "@getpaseo/plugin/server";
 import { knowRepository, runSafeGit } from "./safe-git.js";
 import { prepareGitProtection } from "./git.js";
-import { UnsupportedCheckoutConversion, verifyBaseOnOrigin, verifyCheckout } from "./verify-checkout.js";
-import { checkPreparedSubmodules, checkWarmSubmoduleOrigins, prepareSubmodules, removePreparedSubmodules, type PreparedSubmodule, type WarmSubmodulePolicy } from "./warm-checkout.js";
+import { UnsupportedCheckoutConversion, verifiedGitlinks, verifyBaseOnOrigin, verifyCheckout } from "./verify-checkout.js";
+import { checkPreparedSubmodules, checkWarmSubmoduleOrigins, prepareSubmodules, prunePreparedSubmodules, removePreparedSubmodules, type PreparedSubmodule, type WarmSubmodulePolicy } from "./warm-checkout.js";
 
 // Prepared checkouts for New workspace.
 //
@@ -39,6 +39,8 @@ export type Reservation = {
   created: number;
   claimedAt?: number;
   setupKey?: string;
+  // A fully verified checkpoint that stayed unpublished while the base moved.
+  checkpoint?: boolean;
   submodules?: PreparedSubmodule[];
   // A base commit the checkout could not move to in place; skipped until the base moves again.
   failedTarget?: string;
@@ -127,6 +129,7 @@ export function createReservationStore(worktreesBase: string, options: {
   const recordsDirectory = join(worktreesBase, ".sandbox-reservations");
   const reservations = new Map<string, Reservation>();
   const readyUntil = new Map<string, number>();
+  const preparingIDs = new Set<string>();
   const readyLeaseMs = 10_000;
   const admin = (r: Reservation) => join(r.commonDir, "worktrees", r.id);
   const parked = (r: Reservation) => join(r.commonDir, parkDirectory, r.id);
@@ -267,6 +270,72 @@ export function createReservationStore(worktreesBase: string, options: {
     delete r.target;
     if (!healthy) return retire(r);
     await save(r).catch(() => undefined);
+  }
+
+  async function catchUpWarmBase(r: Reservation) {
+    const warmSetup = options.warmSetup;
+    if (!warmSetup) throw new Error("Warm preparation policy is unavailable.");
+    // Clear the checkpoint before any mutation. A crash while it is cleared
+    // leaves a fenced checkout that can never be published or adopted.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const currentPolicy = await warmSetup(r);
+      if (currentPolicy?.key !== r.setupKey) throw new Error("The warm setup policy changed.");
+      const next = await resolveCommit(r.repo, r.ref);
+      if (next === r.commit) return true;
+      const nextPolicy = await warmSetup({ ...r, commit: next });
+      const gitlinks = await verifiedGitlinks(r.repo, next);
+      if (gitlinks.length && !nextPolicy) throw new Error("The new base has no trusted submodule policy.");
+      const verification = nextPolicy ?? currentPolicy;
+      if (!verification) {
+        // With no submodules and no setup policy, the normal locked refresh
+        // can safely follow the base without preparing new mounts.
+        return true;
+      }
+      await (options.verifyOrigin ?? verifyBaseOnOrigin)({ sourceCheckout: r.repo, commit: next,
+        expectedOrigin: verification.origin, branches: verification.baseBranches });
+      const previous = [...(r.submodules ?? [])];
+      if (!await parkedOwned(r) || !await untouched(r, true)) throw new Error("The warm checkpoint changed.");
+      await checkPreparedSubmodules(r, previous);
+      if (previous.length) await checkWarmSubmoduleOrigins(r, previous);
+
+      const since = performance.now();
+      lifecycle("reservation", "start", { reservationId: r.id }, { reason: "base-changed" });
+      delete r.checkpoint;
+      await save(r);
+      await prunePreparedSubmodules(r, previous, r.path, undefined, gitlinks);
+      if (!await unpark(r)) throw new Error("The prepared checkout could not be opened.");
+      let checked: Awaited<ReturnType<typeof verifyCheckout>>;
+      try {
+        await runSafeGit(r.path, ["checkout", "--detach", "--quiet", "--no-recurse-submodules", next],
+          { timeoutMs: 10 * 60_000, noPrograms: true });
+        checked = await verifyCheckout({ worktree: r.path, commit: next, commonDir: r.commonDir, noPrograms: true });
+      } finally {
+        await rename(admin(r), parked(r));
+      }
+      r.commit = next;
+      r.setupKey = nextPolicy?.key;
+      r.submodules = nextPolicy ? [] : undefined;
+      if (nextPolicy && r.submodules) {
+        await prepareSubmodules(r, nextPolicy, checked.gitlinks, r.submodules, previous);
+      }
+      r.checkpoint = true;
+      await save(r);
+      lifecycle("reservation", "ready", { reservationId: r.id }, { since, reason: "base-changed" });
+    }
+    const currentPolicy = await warmSetup(r);
+    if (currentPolicy?.key !== r.setupKey) throw new Error("The warm setup policy changed.");
+    if (await resolveCommit(r.repo, r.ref) === r.commit) return true;
+    lifecycle("reservation", "deferred", { reservationId: r.id }, { reason: "base-changed" });
+    return false;
+  }
+
+  async function publishPrepared(r: Reservation, since: number) {
+    if (r.checkpoint && !await catchUpWarmBase(r)) return;
+    r.phase = "ready";
+    delete r.checkpoint;
+    await save(r);
+    lifecycle("reservation", "ready", { reservationId: r.id }, { since });
+    return { ...r };
   }
 
   // Removes an unclaimed checkout only while it is still exactly what was prepared.
@@ -579,7 +648,7 @@ export function createReservationStore(worktreesBase: string, options: {
             knowRepository(r.repo, r.commonDir);
             knowRepository(r.path, r.commonDir);
           }
-          if (r.phase === "preparing") await retire(r);
+          if (r.phase === "preparing" && !r.checkpoint) await retire(r);
           // A refresh interrupted by a crash: keep the checkout if it is on either commit, untouched.
           if (r.phase === "refreshing") {
             const target = r.target;
@@ -725,6 +794,24 @@ export function createReservationStore(worktreesBase: string, options: {
       await sweepOrphans(commonDir, repo);
       const qualified = await qualifyBaseRef(repo, ref);
       if (!qualified) return;
+      const checkpoint = [...reservations.values()].find((r) => r.repo === repo && r.ref === qualified &&
+        r.phase === "preparing" && r.checkpoint && r.pool?.profile === pool?.profile &&
+        r.pool?.connectionId === pool?.connectionId && !preparingIDs.has(r.id));
+      if (checkpoint) {
+        preparingIDs.add(checkpoint.id);
+        try {
+          if (!await parkedOwned(checkpoint) || !await untouched(checkpoint, true)) throw new Error("The warm checkpoint changed.");
+          await checkPreparedSubmodules(checkpoint, checkpoint.submodules ?? []);
+          if (checkpoint.submodules?.length) await checkWarmSubmoduleOrigins(checkpoint, checkpoint.submodules);
+          return await publishPrepared(checkpoint, performance.now());
+        } catch {
+          lifecycle("reservation", "failed", { reservationId: checkpoint.id }, { reason: "base-changed" });
+          await retire(checkpoint);
+          return;
+        } finally {
+          preparingIDs.delete(checkpoint.id);
+        }
+      }
       const commit = await resolveCommit(repo, qualified);
       const projectDirectory = join(worktreesBase, projectHash(dirname(commonDir)));
       await mkdir(projectDirectory, { recursive: true, mode: 0o700 });
@@ -737,6 +824,7 @@ export function createReservationStore(worktreesBase: string, options: {
       const since = performance.now();
       lifecycle("reservation", "start", { reservationId });
       reservations.set(r.id, r);
+      preparingIDs.add(r.id);
       knowRepository(r.path, commonDir);
       try {
         const setup = pool ? await options.warmSetup?.(r) : undefined;
@@ -759,12 +847,10 @@ export function createReservationStore(worktreesBase: string, options: {
         if (setup) {
           r.submodules = [];
           await prepareSubmodules(r, setup, gitlinks, r.submodules);
-          if (!await currentWarmSetup(r)) throw new Error("The warm setup inputs changed during preparation.");
+          r.checkpoint = true;
+          await save(r);
         }
-        r.phase = "ready";
-        await save(r);
-        lifecycle("reservation", "ready", { reservationId }, { since });
-        return { ...r };
+        return await publishPrepared(r, since);
       } catch (error) {
         const identity = { reservationId, connectionId: pool?.connectionId, profile: pool?.profile };
         if (error instanceof UnsupportedCheckoutConversion) {
@@ -773,6 +859,8 @@ export function createReservationStore(worktreesBase: string, options: {
           lifecycle("reservation", "failed", identity, { since });
         }
         await retire(r);
+      } finally {
+        preparingIDs.delete(r.id);
       }
     },
 
@@ -810,7 +898,7 @@ export function createReservationStore(worktreesBase: string, options: {
     retire: async (reservationId: string) => {
       const r = reservations.get(reservationId);
       if (r) await locked(r.id, async () => {
-        if (r.phase !== "preparing" && r.phase !== "claiming") await retire(r);
+        if (!preparingIDs.has(r.id) && r.phase !== "claiming") await retire(r);
       });
     },
   };

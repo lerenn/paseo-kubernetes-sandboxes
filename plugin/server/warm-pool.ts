@@ -169,7 +169,7 @@ export function createWarmPlanner(options: {
     const config = await options.configuration();
     // Fetch the remote-tracking bases of reserved checkouts in the background.
     const fetchTargets = new Map(store.list()
-      .filter((r) => (r.phase === "ready" || r.phase === "refreshing") && r.ref.startsWith("refs/remotes/"))
+      .filter((r) => (["ready", "refreshing", "preparing"].includes(r.phase)) && r.ref.startsWith("refs/remotes/"))
       .map((r) => [JSON.stringify([r.repo, r.ref]), { repo: r.repo, ref: r.ref }]));
     void fetcher?.tick([...fetchTargets.values()]).catch(() => undefined);
     const pools = new Map<string, PoolSettings & { pool: PoolKey; connection: NamedConnection }>();
@@ -255,6 +255,7 @@ export function createWarmPlanner(options: {
           if (slot && slot.count > 0 && !needsReplacement.has(r.id)) {
             slot.count--;
             preferred++;
+            if (r.phase === "preparing" && r.checkpoint) await prepareOnce(slot.target, pool);
           } else {
             extra.push(r);
           }
@@ -266,7 +267,7 @@ export function createWarmPlanner(options: {
         const keep = surge ? Math.max(0, wanted - preferred) +
           Math.min(preferred, Math.max(0, open.length - wanted)) : 0;
         for (const r of extra.splice(keep)) {
-          if (r.phase !== "ready") continue;
+          if (r.phase !== "ready" && !(r.phase === "preparing" && r.checkpoint)) continue;
           if (surge) surplus.add(r.id);
           else await store.retire(r.id);
           dynamic?.preparing.delete(r.id);
@@ -387,7 +388,7 @@ export function createWarmPlanner(options: {
       const orphaned = r.pool !== null && !pools.has(JSON.stringify([r.pool.connectionId, r.pool.profile]));
       const stale = r.pool === null && r.created <= Date.now() - unboundTtlMs;
       const claimedLong = r.phase === "claimed" && (r.claimedAt ?? 0) <= Date.now() - claimedGraceMs;
-      if ((orphaned && r.phase === "ready") || (stale && r.phase === "ready") || claimedLong) await store.retire(r.id);
+      if ((orphaned && (r.phase === "ready" || (r.phase === "preparing" && r.checkpoint))) || (stale && r.phase === "ready") || claimedLong) await store.retire(r.id);
     }
     if (draft && draft.at > Date.now() - draftTtlMs &&
         !store.list().some((r) => sameTarget(r, draft!) && ["ready", "preparing"].includes(r.phase))) {
