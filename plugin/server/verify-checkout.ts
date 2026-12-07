@@ -121,6 +121,8 @@ export async function hasVerifiedGitlinks(repo: string, commit: string) {
   return [...expected.values()].some(({ mode }) => mode === "160000");
 }
 
+export class UnsupportedCheckoutConversion extends Error {}
+
 export async function verifyCheckout({ worktree, commit, commonDir, noPrograms, materialize, timeoutMs = 10 * 60_000 }:
   { worktree: string; commit: string; commonDir?: string; noPrograms?: boolean; timeoutMs?: number;
     // A reserved worktree can populate files from the verified tree before we check them on disk.
@@ -221,7 +223,7 @@ export async function verifyCheckout({ worktree, commit, commonDir, noPrograms, 
   }
   for (const path of expected.keys()) if (!seen.has(path)) differs.push(path);
   if (converted.length && !differs.length) {
-    throw new Error(`Files in the worktree differ from their blobs in ${commit} (${converted.slice(0, 5).join(", ")}` +
+    throw new UnsupportedCheckoutConversion(`Files in the worktree differ from their blobs in ${commit} (${converted.slice(0, 5).join(", ")}` +
       `${converted.length > 5 ? ", …" : ""}). Setup can't tell ident or end-of-line conversion (.gitattributes text, eol, ident, ` +
       "core.autocrlf) from tampering, so it doesn't run on such files: drop the conversion for them, or run setup yourself.");
   }

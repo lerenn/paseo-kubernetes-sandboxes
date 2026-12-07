@@ -2,7 +2,7 @@ import { performance } from "node:perf_hooks";
 
 type Phase = "checkout" | "reservation" | "setup" | "launch" | "provision" | "warm-claim" | "pool" | "stop" | "cleanup";
 type Outcome = "eligible" | "ineligible" | "starting" | "wrapped" | "start" | "ready" | "failed" | "timeout" | "retry" | "deferred" | "hit" | "miss" | "assigned" | "requested" | "retained" | "removed";
-type Reason = "empty" | "incompatible" | "unavailable" | "other" | "pod-starting" | "checkout-mismatch" | "revision-mismatch" | "no-inventory" | "stale-inventory" | "restart" | "archive";
+type Reason = "empty" | "incompatible" | "unavailable" | "other" | "pod-starting" | "checkout-mismatch" | "checkout-conversion" | "revision-mismatch" | "no-inventory" | "stale-inventory" | "restart" | "archive";
 export type Identity = { workspaceId?: string; launchId?: string; reservationId?: string; podUid?: string; connectionId?: string; profile?: string };
 
 const validId = (value?: string) => value && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(value) ? value : undefined;
