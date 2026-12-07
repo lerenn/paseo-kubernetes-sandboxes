@@ -1,16 +1,17 @@
 import { createHash } from "node:crypto";
 import { performance } from "node:perf_hooks";
 
-type Phase = "checkout" | "reservation" | "setup" | "launch" | "provision" | "warm-claim" | "pool" | "stop" | "cleanup";
+type Phase = "checkout" | "checkout-adoption" | "reservation" | "setup" | "launch" | "provision" | "warm-claim" | "pool" | "stop" | "cleanup";
 type Outcome = "updated" | "eligible" | "ineligible" | "starting" | "wrapped" | "start" | "ready" | "failed" | "timeout" | "retry" | "deferred" | "hit" | "miss" | "assigned" | "requested" | "retained" | "removed";
 type Reason = "empty" | "incompatible" | "unavailable" | "other" | "pod-starting" | "checkout-mismatch" | "checkout-conversion" | "revision-mismatch" | "base-changed" | "readiness-timeout" | "pod-create-failed" | "pod-not-live" | "no-inventory" | "stale-inventory" | "restart" | "archive";
+export type AdoptionStep = "lock" | "policy" | "root-checkout" | "submodule-checkouts" | "submodule-origins" | "base" | "branch";
 export type Identity = { workspaceId?: string; launchId?: string; reservationId?: string; podUid?: string; connectionId?: string; profile?: string };
 
 const validId = (value?: string) => value && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(value) ? value : undefined;
 
 export function lifecycle(phase: Phase, outcome: Outcome, identity: Identity,
-  options: { since?: number; reason?: Reason; write?: (line: string) => void } = {}) {
-  const { since, reason, write = console.log } = options;
+  options: { since?: number; reason?: Reason; step?: AdoptionStep; write?: (line: string) => void } = {}) {
+  const { since, reason, step, write = console.log } = options;
   // Copy only typed identifiers. Never serialize requests, exception strings or command output.
   write(JSON.stringify({
     event: "sandbox.lifecycle", version: 1, time: new Date().toISOString(), phase, outcome,
@@ -20,7 +21,7 @@ export function lifecycle(phase: Phase, outcome: Outcome, identity: Identity,
     reservationId: validId(identity.reservationId), podUid: validId(identity.podUid),
     connectionId: validId(identity.connectionId), profile: validId(identity.profile),
     elapsedMs: since === undefined ? undefined : Math.max(0, Math.round(performance.now() - since)),
-    reason,
+    reason, step,
   }));
 }
 

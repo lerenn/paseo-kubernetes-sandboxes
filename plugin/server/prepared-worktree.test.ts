@@ -437,6 +437,24 @@ test("refresh never exposes the reservation to git worktree list and recovers fr
   }
 });
 
+test("a canceled worktree request leaves its reservation available to the next claim", async () => {
+  const f = await fixture();
+  try {
+    const store = createReservationStore(f.base);
+    const reserved = await store.prepare("project", f.repo, "main", null);
+    assert.ok(reserved);
+
+    const abort = new AbortController();
+    const claim = store.claim(f.request("canceled"), null, abort.signal);
+    abort.abort();
+    await assert.rejects(claim, { name: "AbortError" });
+    assert.deepEqual(listed(f.git), [f.repo]);
+    assert.deepEqual(await store.claim(f.request("feature"), null), { type: "created", path: reserved.path });
+  } finally {
+    await f.cleanup();
+  }
+});
+
 test("a claim during a refresh waits for it and adopts the refreshed checkout", async () => {
   const f = await fixture();
   try {
