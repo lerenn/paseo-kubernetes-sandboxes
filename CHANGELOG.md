@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.9.11
+
+- Align Workspaces and Pods with the Profiles panel and place profile controls in the header.
+- Show pod phases and mount backing as badges, and simplify the Ready workspace sidebar badge.
+
 ## v0.9.10
 
 - Support daemon-approved warm submodule endpoints and aliases, and more Git-valid linked checkout layouts.
