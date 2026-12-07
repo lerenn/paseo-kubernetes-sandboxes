@@ -741,7 +741,7 @@ export function createReservationStore(worktreesBase: string, options: {
         await rename(admin(r), parked(r));
         if (setup) {
           r.submodules = [];
-          await prepareSubmodules(r, setup.origin, gitlinks, r.submodules);
+          await prepareSubmodules(r, setup, gitlinks, r.submodules);
           if (!await currentWarmSetup(r)) throw new Error("The warm setup inputs changed during preparation.");
         }
         r.phase = "ready";

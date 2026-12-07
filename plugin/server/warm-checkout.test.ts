@@ -205,3 +205,75 @@ process.exit(result.status ?? 1);
     await rm(root, { force: true, recursive: true });
   }
 });
+
+test("only daemon-approved alternate and aliased endpoints can supply warm checkouts", async () => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), "warm-endpoint-"));
+  const previous = { global: process.env.GIT_CONFIG_GLOBAL, ssh: process.env.GIT_SSH_COMMAND };
+  const global = join(root, "gitconfig");
+  const pool = { connectionId: "test", profile: "standard" };
+  const repo = join(root, "parent");
+  const source = join(root, "module");
+  const parent = "git@primary.example.test:project/parent";
+  const alias = "https://alias.example.test/project/module";
+  const approved = "ssh://git@secondary.example.test/project/module";
+  const cacheAlias = "git@secondary.example.test:/project/module";
+  const policyKey = `paseo.${parent}.warmSubmoduleEndpoint`;
+  const store = createReservationStore(join(root, "worktrees"), {
+    warmSetup: (r) => warmSubmodulePolicy(undefined, r),
+    verifyOrigin: async () => "main",
+  });
+  const request = { kind: "branch-off", repoRoot: repo, sourceCheckout: repo, baseRef: "refs/heads/main",
+    branch: "recording", slug: "recording", path: join(root, "recording"), untrusted: false } as const;
+  try {
+    await mkdir(repo);
+    await mkdir(source);
+    git(repo, "init", "-qb", "main");
+    git(source, "init", "-qb", "main");
+    git(repo, "remote", "add", "origin", parent);
+    await writeFile(join(source, "sample"), "verified module");
+    git(source, "add", ".");
+    git(source, "commit", "-qm", "module");
+    await writeFile(join(repo, ".gitmodules"), `[submodule "samples"]\npath = samples\nurl = ${alias}\n`);
+    git(repo, "add", ".gitmodules");
+    git(repo, "update-index", "--add", "--cacheinfo", `160000,${git(source, "rev-parse", "HEAD")},samples`);
+    git(repo, "commit", "-qm", "superproject");
+
+    const ssh = join(root, "ssh");
+    await writeFile(ssh, `#!/bin/sh
+for arg do last=$arg; done
+case "$*" in *git@secondary.example.test*) ;; *) exit 2;; esac
+case "$last" in
+  "git-upload-pack '/project/module'") exec git-upload-pack '${source}';;
+  *) exit 2;;
+esac
+`, { mode: 0o700 });
+    process.env.GIT_CONFIG_GLOBAL = global;
+    process.env.GIT_SSH_COMMAND = ssh;
+    await writeFile(global, "");
+    git(repo, "config", "--local", policyKey, `${alias} ${approved}`);
+    assert.equal(await store.prepare("endpoints", repo, "main", pool), undefined, "a repository cannot approve its own alias");
+
+    git(repo, "config", "--global", policyKey, `${alias} ${approved}`);
+    const first = await store.prepare("endpoints", repo, "main", pool);
+    assert.ok(first?.submodules?.length === 1, JSON.stringify(store.list()));
+    assert.equal(await readFile(join(first.submodules[0]!.checkout, "sample"), "utf8"), "verified module");
+    const cache = join(repo, ".git", "modules", "samples");
+    git(cache, "remote", "set-url", "origin", cacheAlias);
+    git(repo, "config", "submodule.samples.url", cacheAlias);
+    store.setPodReady(first.id, true);
+    assert.ok(await store.claim(request, pool), "equivalent cached SSH forms remain claimable");
+    const second = await store.prepare("endpoints", repo, "main", pool);
+    assert.ok(second);
+    git(repo, "config", "--global", "--unset-all", policyKey);
+    store.setPodReady(second.id, true);
+    assert.equal(await store.claim({ ...request, path: join(root, "after-revocation") }, pool), undefined);
+    assert.equal(await store.prepare("endpoints", repo, "main", pool), undefined);
+    assert.ok(await store.prepare("endpoints", repo, "main", null), "the normal cold path remains available");
+  } finally {
+    if (previous.global === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+    else process.env.GIT_CONFIG_GLOBAL = previous.global;
+    if (previous.ssh === undefined) delete process.env.GIT_SSH_COMMAND;
+    else process.env.GIT_SSH_COMMAND = previous.ssh;
+    await rm(root, { force: true, recursive: true });
+  }
+});

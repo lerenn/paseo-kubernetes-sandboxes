@@ -82,7 +82,7 @@ test("a reserved checkout prepares and retires nested submodule worktrees withou
     git(join(main, "sub"), "commit", "-qam", "network module URL");
     git(main, "commit", "-qam", "network module URLs");
     const store = createReservationStore(join(dir, "reservations"), {
-      warmSetup: async () => ({ key: "fixture", origin }),
+      warmSetup: async () => ({ key: "fixture", origin, destinations: new Map() }),
       verifyOrigin: async () => "main",
     });
     const reservation = await store.prepare("project", main, "main", { connectionId: "lab", profile: "docker" });
