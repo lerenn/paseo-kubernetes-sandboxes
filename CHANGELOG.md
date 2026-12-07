@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.9.9
+
+- Show cold sandbox launch progress and preserve the original message for Paseo's native launch retry.
+- Record correlated plugin lifecycle events for sandbox incident investigation.
+
 ## v0.9.8
 
 - Preserve the daemon’s path-scoped HTTPS credential lookup when verifying warm submodule origins in isolation.
