@@ -198,7 +198,7 @@ export async function discoverSubmodules(root: string, commonDir: string): Promi
   const modulesRoot = join(commonDir, "modules");
   const walk = async (checkout: string, depth: number) => {
     if (depth > maxSubmoduleDepth) return;
-    const listing = await runSafeGit(tmpdir(), ["config", "--file", join(checkout, ".gitmodules"), "--get-regexp", "^submodule\\..*\\.path$"],
+    const listing = await runSafeGit(tmpdir(), ["config", "--no-includes", "--file", join(checkout, ".gitmodules"), "--get-regexp", "^submodule\\..*\\.path$"],
       { timeoutMs: 10_000 }).catch(() => "");
     for (const line of listing.split("\n").filter(Boolean)) {
       const path = line.slice(line.indexOf(" ") + 1);

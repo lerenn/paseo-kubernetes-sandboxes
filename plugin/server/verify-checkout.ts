@@ -17,7 +17,7 @@ type Entry = { mode: string; oid: string };
 const fullId = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
 
 // Reads objects with `git cat-file --batch`, checking each one's ID against its content.
-async function readVerified(worktree: string, ids: string[], algorithm: "sha1" | "sha256", timeoutMs: number) {
+async function readVerified(git: VerifyGit, ids: string[], algorithm: "sha1" | "sha256") {
   const objects = new Map<string, { type: string; body: Buffer }>();
   let buffer: Buffer = Buffer.alloc(0);
   let current: { oid: string; type: string; size: number; parts: Buffer[]; left: number } | undefined;
@@ -52,7 +52,7 @@ async function readVerified(worktree: string, ids: string[], algorithm: "sha1" |
       current = undefined;
     }
   };
-  await runSafeGit(worktree, ["cat-file", "--batch"], { timeoutMs, input: ids.join("\n") + "\n", onData: feed });
+  await git(["cat-file", "--batch"], { input: ids.join("\n") + "\n", onData: feed });
   if (failures.length || current || ids.some((id) => !objects.has(id))) {
     throw new Error(`Objects of the workspace's base don't match their IDs (${failures.slice(0, 3).join("; ") || "incomplete read"}). ` +
       "A sandbox may have tampered with the repository's objects; setup did not run.");
@@ -81,26 +81,22 @@ function parseTree(body: Buffer, idBytes: number) {
   return entries;
 }
 
-export async function verifyCheckout({ worktree, commit, commonDir, timeoutMs = 10 * 60_000 }:
-  { worktree: string; commit: string; commonDir?: string; timeoutMs?: number }): Promise<VerifyResult> {
-  const started = Date.now();
-  if (!fullId.test(commit)) throw new Error(`${commit} is not a full commit ID.`);
-  const git = (args: string[], options: Parameters<typeof runSafeGit>[2] = {}) =>
-    runSafeGit(worktree, args, { timeoutMs, ...(commonDir && { commonDir }), ...options });
+type VerifyGit = (args: string[], options?: Parameters<typeof runSafeGit>[2]) => Promise<string>;
+
+async function verifiedTree(commit: string, git: VerifyGit) {
+  if (!fullId.test(commit)) throw new Error("Expected a full Git commit ID.");
   const format = await git(["rev-parse", "--show-object-format"]);
   if (format !== "sha1" && format !== "sha256") throw new Error(`Unsupported object format ${format}.`);
-  const head = await git(["rev-parse", "--verify", "HEAD^{commit}"]);
-  if (head !== commit) throw new Error(`The worktree is at ${head}, not at the verified base ${commit}; setup did not run.`);
   const idBytes = format === "sha1" ? 20 : 32;
   // The commit, then its trees level by level, each read and verified here.
-  const [commitObject] = (await readVerified(worktree, [commit], format, timeoutMs)).values();
+  const [commitObject] = (await readVerified(git, [commit], format)).values();
   const tree = commitObject?.type === "commit" ? /^tree ([0-9a-f]+)$/m.exec(commitObject.body.toString("latin1"))?.[1] : undefined;
   if (!tree) throw new Error(`${commit} isn't a commit with a tree; setup did not run.`);
   const expected = new Map<string, Entry>();
   let objects = 1;
   let level: { path: string; oid: string }[] = [{ path: "", oid: tree }];
   while (level.length) {
-    const read = await readVerified(worktree, [...new Set(level.map(({ oid }) => oid))], format, timeoutMs);
+    const read = await readVerified(git, [...new Set(level.map(({ oid }) => oid))], format);
     objects += read.size;
     const next: { path: string; oid: string }[] = [];
     for (const { path, oid } of level) {
@@ -115,6 +111,25 @@ export async function verifyCheckout({ worktree, commit, commonDir, timeoutMs = 
     }
     level = next;
   }
+  return { expected, format, objects };
+}
+
+export async function hasVerifiedGitlinks(repo: string, commit: string) {
+  const timeoutMs = 30_000;
+  const { expected } = await verifiedTree(commit,
+    (args, options) => runSafeGit(repo, args, { timeoutMs, noPrograms: true, ...options }));
+  return [...expected.values()].some(({ mode }) => mode === "160000");
+}
+
+export async function verifyCheckout({ worktree, commit, commonDir, noPrograms, timeoutMs = 10 * 60_000 }:
+  { worktree: string; commit: string; commonDir?: string; noPrograms?: boolean; timeoutMs?: number }): Promise<VerifyResult> {
+  const started = Date.now();
+  if (!fullId.test(commit)) throw new Error(`${commit} is not a full commit ID.`);
+  const git = (args: string[], options: Parameters<typeof runSafeGit>[2] = {}) =>
+    runSafeGit(worktree, args, { timeoutMs, noPrograms, ...(commonDir && { commonDir }), ...options });
+  const head = await git(["rev-parse", "--verify", "HEAD^{commit}"]);
+  if (head !== commit) throw new Error(`The worktree is at ${head}, not at the verified base ${commit}; setup did not run.`);
+  const { expected, format, objects } = await verifiedTree(commit, git);
   // The worktree, read directly: every file and link must be an entry with the same content and mode.
   const hashBlob = (body: Buffer) => createHash(format).update(`blob ${body.length}\0`, "latin1").update(body).digest("hex");
   const differs: string[] = [];
@@ -220,18 +235,20 @@ export async function verifyCheckout({ worktree, commit, commonDir, timeoutMs = 
 // are writable by sandboxes, the remote isn't. The commit is fetched by ID into a throwaway repository,
 // without trees or blobs (one small object), with the daemon's credentials; a remote that doesn't have
 // it, or doesn't let it be fetched, fails. Its content is then proven by verifyCheckout's re-hashing.
-export async function pinToOrigin({ sourceCheckout, commit, timeoutMs = 120_000, allowProtocols }:
-  { sourceCheckout: string; commit: string; timeoutMs?: number; allowProtocols?: readonly string[] }) {
+export async function pinToOrigin({ sourceCheckout, commit, timeoutMs = 120_000, allowProtocols, expectedOrigin }:
+  { sourceCheckout: string; commit: string; timeoutMs?: number; allowProtocols?: readonly string[]; expectedOrigin?: string }) {
   if (!/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(commit)) throw new Error(`${commit} is not a full commit ID.`);
   const origin = await runSafeGit(sourceCheckout, ["config", "--get", "remote.origin.url"], { timeoutMs: 10_000 }).catch(() => "");
+  if (expectedOrigin && origin !== expectedOrigin) throw new Error("The verified origin changed.");
   if (!origin) throw new Error(`${sourceCheckout} has no origin remote, so the workspace's base can't be verified; setup did not run.`);
   const scratch = await mkdtemp(join(tmpdir(), "paseo-pin-"));
   try {
     await runSafeGit(scratch, ["init", "-q"], { timeoutMs: 10_000 });
     // A named remote, so the filtered fetch makes the scratch repository a partial clone of it.
     await runSafeGit(scratch, ["remote", "add", "origin", origin], { timeoutMs: 10_000 });
+    if (expectedOrigin && await runSafeGit(scratch, ["remote", "get-url", "origin"]) !== expectedOrigin) throw new Error("Origin URL rewrite refused.");
     await runSafeGit(scratch, ["fetch", "-q", "--no-tags", "--no-write-fetch-head", "--depth=1", "--filter=tree:0", "origin", commit],
-      { timeoutMs, ...(allowProtocols && { allowProtocols }) });
+      { timeoutMs, ...(allowProtocols && { allowProtocols }), isolatedConfig: Boolean(expectedOrigin) });
     await runSafeGit(scratch, ["cat-file", "-e", `${commit}^{commit}`], { timeoutMs: 10_000 });
   } catch (error) {
     throw new Error(`The workspace's base ${commit} could not be fetched from origin (${error instanceof Error ? error.message : "unknown error"}). ` +
@@ -247,14 +264,15 @@ export async function pinToOrigin({ sourceCheckout, commit, timeoutMs = 120_000,
 // The history comes from a daemon-private, commit-only mirror (no trees or blobs), fetched only from
 // origin and never mounted in sandboxes; "*" in `branches` accepts any commit origin serves.
 const mirrorLocks = new Map<string, Promise<unknown>>();
-export async function verifyBaseOnOrigin({ sourceCheckout, commit, branches, home = homedir(), timeoutMs = 300_000, allowProtocols }:
-  { sourceCheckout: string; commit: string; branches?: readonly string[]; home?: string; timeoutMs?: number; allowProtocols?: readonly string[] }) {
+export async function verifyBaseOnOrigin({ sourceCheckout, commit, branches, home = homedir(), timeoutMs = 300_000, allowProtocols, expectedOrigin }:
+  { sourceCheckout: string; commit: string; branches?: readonly string[]; home?: string; timeoutMs?: number; allowProtocols?: readonly string[]; expectedOrigin?: string }) {
   if (!/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(commit)) throw new Error(`${commit} is not a full commit ID.`);
-  if (branches?.includes("*")) return pinToOrigin({ sourceCheckout, commit, timeoutMs, ...(allowProtocols && { allowProtocols }) });
+  if (branches?.includes("*")) return pinToOrigin({ sourceCheckout, commit, timeoutMs, expectedOrigin, ...(allowProtocols && { allowProtocols }) });
   const origin = await runSafeGit(sourceCheckout, ["config", "--get", "remote.origin.url"], { timeoutMs: 10_000 }).catch(() => "");
+  if (expectedOrigin && origin !== expectedOrigin) throw new Error("The verified origin changed.");
   if (!origin) throw new Error(`${sourceCheckout} has no origin remote, so the workspace's base can't be verified; setup did not run.`);
   const mirror = join(home, ".paseo-sandbox", "verified", createHash("sha256").update(origin).digest("hex"));
-  const options = { timeoutMs, ...(allowProtocols && { allowProtocols }) };
+  const options = { timeoutMs, ...(allowProtocols && { allowProtocols }), isolatedConfig: Boolean(expectedOrigin) };
   const previous = mirrorLocks.get(mirror) ?? Promise.resolve();
   const run = previous.catch(() => undefined).then(async () => {
     await mkdir(mirror, { recursive: true, mode: 0o700 });
@@ -266,6 +284,7 @@ export async function verifyBaseOnOrigin({ sourceCheckout, commit, branches, hom
       await runSafeGit(mirror, ["init", "-q"], { timeoutMs: 10_000 });
       await runSafeGit(mirror, ["remote", "add", "origin", origin], { timeoutMs: 10_000 });
     }
+    if (expectedOrigin && await runSafeGit(mirror, ["remote", "get-url", "origin"]) !== expectedOrigin) throw new Error("Origin URL rewrite refused.");
     let names = branches ?? [];
     if (!names.length) {
       const symref = await runSafeGit(mirror, ["ls-remote", "--symref", "origin", "HEAD"], options).catch((error: unknown) => {

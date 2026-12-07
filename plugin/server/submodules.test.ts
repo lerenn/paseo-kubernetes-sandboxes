@@ -70,10 +70,19 @@ test("a reserved checkout prepares and retires nested submodule worktrees withou
   const home = process.env.HOME;
   process.env.HOME = dir;
   try {
+    const origin = "git@example.test:demo/main";
+    const sub = "git@example.test:demo/sub";
+    const nest = "git@example.test:demo/nest";
+    git(main, "config", "-f", ".gitmodules", "submodule.sub.url", sub);
+    git(main, "config", "submodule.sub.url", sub);
+    git(join(main, "sub"), "remote", "set-url", "origin", sub);
+    git(join(main, "sub"), "config", "-f", ".gitmodules", "submodule.nest.url", nest);
+    git(join(main, "sub"), "config", "submodule.nest.url", nest);
+    git(join(main, "sub", "nest"), "remote", "set-url", "origin", nest);
+    git(join(main, "sub"), "commit", "-qam", "network module URL");
+    git(main, "commit", "-qam", "network module URLs");
     const store = createReservationStore(join(dir, "reservations"), {
-      warmSetup: async () => ({ key: "fixture", entry: {
-        repository: main, command: ["asdev", "worktree", "adopt"], timeoutSeconds: 30,
-      } }),
+      warmSetup: async () => ({ key: "fixture", origin }),
       verifyOrigin: async () => "main",
     });
     const reservation = await store.prepare("project", main, "main", { connectionId: "lab", profile: "docker" });
