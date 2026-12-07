@@ -80,8 +80,12 @@ export async function checkPreparedSubmodules(r: Reservation, prepared: Prepared
   if (discovered.length !== prepared.length) throw new Error("The prepared submodule mounts changed.");
   for (const { module, admin, checkout, commit } of prepared) {
     const mounted = discovered.some((entry) => entry.module === module && entry.admin === admin && entry.checkout === checkout);
-    if (!mounted || (checkWorktree && (await git(checkout, "rev-parse", "HEAD") !== commit ||
-        await git(checkout, "status", "--porcelain", "--untracked-files=all", "--ignored", "--ignore-submodules=all")))) {
+    if (!mounted) throw new Error("A prepared submodule mount changed.");
+    if (!checkWorktree) continue;
+    if (await git(checkout, "symbolic-ref", "-q", "HEAD").catch(() => "") ||
+        await git(checkout, "rev-parse", "HEAD") !== commit ||
+        await git(checkout, "diff", "--cached", "--name-only", "--ignore-submodules=none") ||
+        await git(checkout, "status", "--porcelain", "--untracked-files=all", "--ignored", "--ignore-submodules=all")) {
       throw new Error("A prepared submodule changed.");
     }
   }
@@ -90,6 +94,8 @@ export async function checkPreparedSubmodules(r: Reservation, prepared: Prepared
 export async function removePreparedSubmodules(r: Reservation, modules: PreparedSubmodule[]) {
   for (const sub of [...modules].reverse()) {
     const commonDir = commonDirectory(r, sub.module);
-    await git(commonDir, "--git-dir", commonDir, "worktree", "remove", sub.checkout);
+    // Git refuses normal removal when the index contains gitlinks, even after nested worktrees
+    // are removed. The caller has checked ownership, detached HEAD and every checkout's status.
+    await git(commonDir, "--git-dir", commonDir, "worktree", "remove", "--force", sub.checkout);
   }
 }

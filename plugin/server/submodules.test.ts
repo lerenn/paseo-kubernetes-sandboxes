@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { discoverSubmodules } from "./git.js";
 import { resolveRepo } from "./repo.js";
+import { createReservationStore } from "./prepared-worktree.js";
 
 // A superproject with a submodule that has its own nested submodule, checked out in a linked worktree
 // whose submodules are linked worktrees of the shared repositories in .git/modules, as
@@ -58,6 +59,29 @@ test("submodule worktrees of the shared repositories are found recursively and v
     // A .gitmodules path outside the workspace is ignored.
     writeFileSync(join(wt, ".gitmodules"), `[submodule "x"]\n\tpath = ../other/sub\n\turl = x\n`);
     assert.deepEqual(await discoverSubmodules(wt, common), []);
+  } finally {
+    process.env.HOME = home;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a reserved checkout prepares and retires nested submodule worktrees without touching the source", async () => {
+  const { dir, main, git } = superproject();
+  const home = process.env.HOME;
+  process.env.HOME = dir;
+  try {
+    const store = createReservationStore(join(dir, "reservations"), {
+      warmSetup: async () => ({ key: "fixture", entry: {
+        repository: main, command: ["asdev", "worktree", "adopt"], timeoutSeconds: 30,
+      } }),
+      verifyOrigin: async () => "main",
+    });
+    const reservation = await store.prepare("project", main, "main", { connectionId: "lab", profile: "docker" });
+    assert.ok(reservation);
+    assert.deepEqual(reservation.submodules?.map(({ module }) => module), ["sub", "sub/modules/nest"]);
+    await store.retire(reservation.id);
+    assert.deepEqual(store.list(), []);
+    assert.equal(git(join(main, "sub", "nest"), "rev-parse", "--show-toplevel"), join(main, "sub", "nest"));
   } finally {
     process.env.HOME = home;
     rmSync(dir, { recursive: true, force: true });

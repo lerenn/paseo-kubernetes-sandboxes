@@ -174,6 +174,7 @@ export function createReservationStore(worktreesBase: string, options: {
   async function untouched(r: Reservation, parkedState = false, commit = r.commit) {
     return !await inCheckout(r, parkedState, "symbolic-ref", "-q", "HEAD").catch(() => "") &&
       await inCheckout(r, parkedState, "rev-parse", "HEAD") === commit &&
+      (!r.submodules || !await inCheckout(r, parkedState, "diff", "--cached", "--name-only", "--ignore-submodules=none")) &&
       await inCheckout(r, parkedState, "status", "--porcelain", "--untracked-files=all", "--ignored",
         ...(r.submodules ? ["--ignore-submodules=all"] : [])) === "";
   }
@@ -267,10 +268,11 @@ export function createReservationStore(worktreesBase: string, options: {
       }
       if (await owned(r) && await unpark(r) && await untouched(r)) {
         if (r.submodules?.length) {
+          if (!r.setupKey) throw new Error("The submodule preparation did not finish.");
           await checkPreparedSubmodules(r, r.submodules);
           await removePreparedSubmodules(r, r.submodules);
         }
-        await git(r.repo, "worktree", "remove", r.path);
+        await git(r.repo, "worktree", "remove", ...(r.submodules?.length ? ["--force"] : []), r.path);
         return drop(r);
       }
     } catch {
