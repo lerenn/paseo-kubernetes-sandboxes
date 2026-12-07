@@ -414,10 +414,16 @@ for (const [git, change] of [
   dryRun(changed, { denied: policyDenial });
 }
 // Submodule repositories: objects, refs and this workspace's admin directory writable, reflogs pod-local,
-// the rest read-only; exactly seven mounts each.
+// the rest read-only; exactly eight mounts each.
 const submodules = [{ module: "sub", admin: "example" }, { module: "sub/modules/nest", admin: "example" }];
 const withSubmodules = () => pod(gitPath, profile, { layout: "linked", admin: "example", submodules });
 dryRun(withSubmodules());
+const layoutVariants = [
+  { module: ".audio library (+)", admin: "worktree preview" },
+  { module: ".audio library (+)/modules/nested (+)", admin: "gitdir" },
+  { module: "test helper", admin: "logs" },
+];
+dryRun(pod(gitPath, profile, { layout: "linked", admin: "example", submodules: layoutVariants }));
 // At the 128-submodule cap (nested), admission stays within the CEL cost budget.
 const manyCount = Number(process.env.SUBMODULES ?? 128);
 const many = Array.from({ length: manyCount }, (_, i) => ({ module: i < manyCount / 2 ? `m${i}` : `m${i - Math.floor(manyCount / 2)}/modules/n${i}`, admin: "example" }));
@@ -434,6 +440,16 @@ for (const change of [
     subPath: `${subMount(p, "sub/objects").subPath.slice(0, -"/objects".length)}/config` }); },
   (p) => { const m = subMount(p, "sub/logs"); m.name = "repository"; m.subPath = subMount(p, "sub/objects").subPath.replace(/objects$/, "logs"); },
   (p) => { p.metadata.annotations["paseo.dev/git-submodules"] = "sub:example"; },
+  (p) => {
+    const prior = "sub/modules/nest";
+    const overlap = "sub/refs/nest";
+    p.metadata.annotations["paseo.dev/git-submodules"] =
+      p.metadata.annotations["paseo.dev/git-submodules"].replace(prior, overlap);
+    for (const mount of p.spec.containers[0].volumeMounts) {
+      mount.mountPath = mount.mountPath.replace(prior, overlap);
+      if (mount.subPath) mount.subPath = mount.subPath.replace(prior, overlap);
+    }
+  },
   (p) => { subMount(p, "sub/logs").mountPath = `${gitPath}/modules/sub/../sub/logs`; },
   (p) => { delete subMount(p, "sub/refs/replace").readOnly; },
   (p) => { const m = p.spec.containers[0].volumeMounts.find(({ mountPath }) => mountPath === `${gitPath}/refs/replace`); delete m.readOnly; },

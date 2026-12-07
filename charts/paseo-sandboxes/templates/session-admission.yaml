@@ -108,17 +108,12 @@ spec:
     # builds them in that order), compared as lists so the check stays linear.
     - name: subPaths
       expression: >-
-        variables.mainMounts.filter(m, m.mountPath.startsWith((variables.repositoryPath + '/modules/'))).map(m, m.mountPath)
+        variables.mainMounts.filter(m, m.mountPath.startsWith((variables.repositoryPath + '/modules/'))).map(m, m.mountPath.substring(size(string(variables.repositoryPath) + '/modules/')))
+    - name: subNames
+      expression: "variables.submodules.map(e, e.split(':')[0])"
     - name: subBound
       expression: >-
-        ['/objects', '/refs', '/refs/replace', '/commondir', '/gitdir'].all(k, variables.subPaths.filter(p, p.endsWith(k)) ==
-          variables.submodules.map(e, (variables.repositoryPath + '/modules/') + e.split(':')[0] + (k == '/commondir' || k == '/gitdir' ? '/worktrees/' + e.split(':')[1] : '') + k)) &&
-        variables.subPaths.filter(p, p.endsWith('/logs') && !p.contains('/worktrees/')) ==
-          variables.submodules.map(e, (variables.repositoryPath + '/modules/') + e.split(':')[0] + '/logs') &&
-        variables.subPaths.filter(p, p.endsWith('/logs') && p.contains('/worktrees/')) ==
-          variables.submodules.map(e, (variables.repositoryPath + '/modules/') + e.split(':')[0] + '/worktrees/' + e.split(':')[1] + '/logs') &&
-        variables.subPaths.filter(p, p.contains('/worktrees/') && !p.endsWith('/commondir') && !p.endsWith('/gitdir') && !p.endsWith('/logs')) ==
-          variables.submodules.map(e, (variables.repositoryPath + '/modules/') + e.split(':')[0] + '/worktrees/' + e.split(':')[1])
+        {{- include "sandbox.submodulePathsBound" . | nindent 8 }}
     - name: emptyDirs
       expression: "object.spec.volumes.filter(v, has(v.emptyDir)).map(v, v.name)"
     - name: wMounts
@@ -171,12 +166,10 @@ spec:
           size(variables.submodules) <= 128 &&
           size(variables.mainMounts.filter(m, m.mountPath.startsWith((variables.repositoryPath + '/modules/')))) == 8 * size(variables.submodules) &&
           variables.subBound &&
-          ['/objects', '/refs', '/refs/replace', '/commondir', '/gitdir'].all(e, size(variables.mainMounts.filter(m, m.mountPath.startsWith((variables.repositoryPath + '/modules/')) &&
-            m.mountPath.endsWith(e))) == size(variables.submodules)) &&
-          variables.mainMounts.all(m, !m.mountPath.startsWith((variables.repositoryPath + '/modules/')) || (!m.mountPath.matches('/[.][.]?(/|$)') && m.mountPath.substring(size((variables.repositoryPath + '/modules/'))).matches('^[A-Za-z0-9_][A-Za-z0-9._/-]*/(objects|refs|refs/replace|logs|worktrees/[A-Za-z0-9][A-Za-z0-9._-]{0,127}(/(commondir|gitdir|logs))?)$') &&
-            (m.mountPath.endsWith('/logs') ? (m.name == 'git-submodule-logs' && m.name in variables.emptyDirs) :
+          variables.mainMounts.all(m, !m.mountPath.startsWith((variables.repositoryPath + '/modules/')) || (
+            (m.mountPath.endsWith('/logs') && !m.mountPath.matches('/worktrees/[^/]+$') ? (m.name == 'git-submodule-logs' && m.name in variables.emptyDirs) :
               (m.name == variables.gName && has(m.subPath) && m.subPath == (variables.gSub + '/modules/') + m.mountPath.substring(size((variables.repositoryPath + '/modules/'))) &&
-                (has(m.readOnly) && m.readOnly) == (m.mountPath.endsWith('/commondir') || m.mountPath.endsWith('/gitdir') || m.mountPath.endsWith('/refs/replace'))))))))
+                (has(m.readOnly) && m.readOnly) == (m.mountPath.matches('/worktrees/[^/]+/(commondir|gitdir)$') || m.mountPath.endsWith('/refs/replace'))))))))
     - name: sandbox
       expression: >-
         request.userInfo.username == {{ printf "system:serviceaccount:%s:%s" .Release.Namespace $controller | toJson }} &&

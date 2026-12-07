@@ -29,10 +29,10 @@ type GitLayout struct {
 }
 
 var (
-	gitAdminName  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
-	modulePath    = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9_][A-Za-z0-9._-]*)*$`)
-	gitConfigName = regexp.MustCompile(`^GIT_CONFIG_(COUNT|KEY_[0-9]+|VALUE_[0-9]+)$`)
-	gitCount      = regexp.MustCompile(`^(0|[1-9][0-9]?)$`)
+	gitAdminName   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+	gitPathSegment = regexp.MustCompile(`^[A-Za-z0-9._+() @-]{1,255}$`)
+	gitConfigName  = regexp.MustCompile(`^GIT_CONFIG_(COUNT|KEY_[0-9]+|VALUE_[0-9]+)$`)
+	gitCount       = regexp.MustCompile(`^(0|[1-9][0-9]?)$`)
 )
 
 func ParseGitLayout(raw, gitDir json.RawMessage) (GitLayout, error) {
@@ -60,16 +60,46 @@ func ParseGitLayout(raw, gitDir json.RawMessage) (GitLayout, error) {
 		}
 		seen := make(map[string]bool, len(layout.Submodules))
 		for _, sub := range layout.Submodules {
-			if !modulePath.MatchString(sub.Module) || !gitAdminName.MatchString(sub.Admin) || seen[sub.Module] {
+			if !validModulePath(sub.Module) || !validModuleAdmin(sub.Admin) || seen[sub.Module] {
 				return layout, errors.New("invalid or duplicate Git submodule layout")
 			}
 			seen[sub.Module] = true
+		}
+		for _, sub := range layout.Submodules {
+			parts := strings.Split(sub.Module, "/")
+			for i := 1; i < len(parts); i++ {
+				if seen[strings.Join(parts[:i], "/")] && (parts[i] != "modules" || i == len(parts)-1) {
+					return layout, errors.New("overlapping Git submodule layout")
+				}
+			}
 		}
 		slices.SortFunc(layout.Submodules, func(a, b Submodule) int { return compareModule(a.Module, b.Module) })
 	default:
 		return layout, errors.New("this controller requires the workspace's Git layout")
 	}
 	return layout, nil
+}
+
+// Keep the comma and colon annotation delimiters outside the path grammar.
+func validGitPathSegment(segment string) bool {
+	return gitPathSegment.MatchString(segment) && strings.TrimSpace(segment) == segment &&
+		segment != "." && segment != ".." && !strings.EqualFold(segment, ".git")
+}
+
+func validModuleAdmin(admin string) bool {
+	return len(admin) <= 128 && validGitPathSegment(admin)
+}
+
+func validModulePath(path string) bool {
+	if len(path) > 1024 {
+		return false
+	}
+	for _, segment := range strings.Split(path, "/") {
+		if !validGitPathSegment(segment) || segment == "worktrees" {
+			return false
+		}
+	}
+	return true
 }
 
 // Module paths are validated ASCII. Match the JS order of punctuation and

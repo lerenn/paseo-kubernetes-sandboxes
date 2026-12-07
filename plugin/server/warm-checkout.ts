@@ -6,6 +6,7 @@ import { pathToFileURL } from "node:url";
 import { discoverSubmodules, prepareGitProtection, type Submodule } from "./git.js";
 import type { Reservation } from "./prepared-worktree.js";
 import { daemonGitConfigValues, localGitConfig, runSafeGit } from "./safe-git.js";
+import { maxSubmoduleDepth, maxSubmodules, validModuleAdmin, validModuleCheckout, validModulePath } from "./submodule-paths.js";
 import { hasVerifiedGitlinks, verifiedGitlinks, verifyCheckout, type VerifyResult } from "./verify-checkout.js";
 import type { WorktreeSetupEntry } from "./worktree-setup.js";
 
@@ -16,7 +17,6 @@ export type PreparedSubmodule = Submodule & {
   origin?: { url: string; name: string; parent?: string };
 };
 const git = (cwd: string, ...args: string[]) => runSafeGit(cwd, args, { timeoutMs: 30_000, noPrograms: true });
-const modulePath = /^[A-Za-z0-9_][A-Za-z0-9._-]*(\/[A-Za-z0-9_][A-Za-z0-9._-]*)*$/;
 
 function commonDirectory(r: Reservation, module: string) {
   return join(r.commonDir, "modules", module);
@@ -116,7 +116,7 @@ async function moduleConfig(root: string) {
   const modules = new Map<string, { path?: string; url?: string }>();
   for (const record of listing.split("\0").filter(Boolean)) {
     const field = /^submodule\.(.+)\.(path|url|branch|update|ignore|fetchrecursesubmodules|shallow)\n([^\r\n]*)$/.exec(record);
-    if (!field || !modulePath.test(field[1]!)) throw new Error("Unsupported submodule configuration.");
+    if (!field || !validModulePath(field[1]!)) throw new Error("Unsupported submodule configuration.");
     const [, name, key, value] = field;
     if (key === "update" && !["checkout", "merge", "rebase", "none"].includes(value!)) throw new Error("Unsafe submodule update mode.");
     if (key !== "path" && key !== "url") continue;
@@ -242,7 +242,7 @@ export async function prepareSubmodules(r: Reservation, policy: WarmSubmodulePol
   prepared: PreparedSubmodule[], previous: PreparedSubmodule[] = []) {
   async function populate(root: string, parent: string | undefined, parentOrigin: string, expected: VerifyResult["gitlinks"], depth: number) {
     if (!expected.length) return;
-    if (depth > 8 || prepared.length + expected.length > 128) throw new Error("Too many submodule checkouts.");
+    if (depth >= maxSubmoduleDepth || prepared.length + expected.length > maxSubmodules) throw new Error("Too many submodule checkouts.");
     const configured = await moduleConfig(root);
     if (configured.size !== expected.length) throw new Error("Submodule configuration differs from the verified gitlinks.");
     const parentGit = parent ? commonDirectory(r, parent) : r.commonDir;
@@ -250,11 +250,13 @@ export async function prepareSubmodules(r: Reservation, policy: WarmSubmodulePol
     for (const { path, commit } of expected) {
       const matching = [...configured].filter(([, entry]) => entry.path === path);
       const [name, entry] = matching.length === 1 ? matching[0]! : [];
-      if (!name || !entry?.url || !modulePath.test(path)) throw new Error("Ambiguous or unsupported submodule path.");
+      if (!name || !entry?.url || !validModuleCheckout(path)) throw new Error("Ambiguous or unsupported submodule path.");
       const module = parent ? parent + "/modules/" + name : name;
       const checkout = join(root, path);
       const commonDir = commonDirectory(r, module);
-      if (prepared.some((item) => item.module === module)) throw new Error("Duplicate submodule repository.");
+      if (!validModulePath(module) || prepared.some((item) => item.module === module)) {
+        throw new Error("Invalid or duplicate submodule repository.");
+      }
       const atPath = previous.find((item) => item.checkout === checkout);
       if (atPath && atPath.module !== module) {
         await removePreparedSubtree(r, previous, checkout);
@@ -287,33 +289,34 @@ export async function prepareSubmodules(r: Reservation, policy: WarmSubmodulePol
       await prepareGitProtection({ root: checkout, commonDir, layout: "linked" });
       const reusable = previous.find((item) => item.module === module && item.checkout === checkout);
       if (reusable) {
-        if (!reusable.origin || !equivalentEndpoints(reusable.origin.url, url)) {
-          throw new Error("A prepared submodule's verified origin changed.");
+        if (!reusable.origin || !equivalentEndpoints(reusable.origin.url, url) || !validModuleAdmin(reusable.admin)) {
+          throw new Error("A prepared submodule's verified origin or metadata changed.");
         }
         await prepareGitProtection({ root: checkout, commonDir, layout: "linked", admin: reusable.admin });
-        let children = await verifiedGitlinks(commonDir, commit);
         if (reusable.commit !== commit) {
+          const children = await verifiedGitlinks(commonDir, commit);
           await prunePreparedSubmodules(r, previous, checkout, module, children);
           await git(checkout, "checkout", "--detach", "--quiet", "--no-recurse-submodules", commit);
-          ({ gitlinks: children } = await verifyCheckout({ worktree: checkout, commit, noPrograms: true }));
         }
+        const { gitlinks: children } = await verifyCheckout({ worktree: checkout, commit, noPrograms: true });
         prepared.push({ ...reusable, commit, origin: { url, name, parent } });
         await populate(checkout, module, url, children, depth + 1);
-      } else {
-        await git(commonDir, "--git-dir", commonDir, "worktree", "add", "--detach", "--quiet", "--no-checkout", checkout, commit);
-        const pointer = (await readFile(join(checkout, ".git"), "utf8")).trim();
-        const admin = pointer.slice(`gitdir: ${commonDir}/worktrees/`.length);
-        if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(admin) || pointer !== `gitdir: ${commonDir}/worktrees/${admin}`) {
-          throw new Error("Unexpected submodule worktree metadata.");
-        }
-        await prepareGitProtection({ root: checkout, commonDir, layout: "linked", admin });
-        const verified = await verifyCheckout({
-          worktree: checkout, commit, noPrograms: true,
-          materialize: (paths) => materializeSubmodule(checkout, module, commit, paths),
-        });
-        prepared.push({ module, admin, checkout, commit, origin: { url, name, parent } });
-        await populate(checkout, module, url, verified.gitlinks, depth + 1);
+        continue;
       }
+
+      await git(commonDir, "--git-dir", commonDir, "worktree", "add", "--detach", "--quiet", "--no-checkout", checkout, commit);
+      const pointer = (await readFile(join(checkout, ".git"), "utf8")).trim();
+      const admin = pointer.slice(`gitdir: ${commonDir}/worktrees/`.length);
+      if (!validModuleAdmin(admin) || pointer !== `gitdir: ${commonDir}/worktrees/${admin}`) {
+        throw new Error("Unexpected submodule worktree metadata.");
+      }
+      await prepareGitProtection({ root: checkout, commonDir, layout: "linked", admin });
+      const verified = await verifyCheckout({
+        worktree: checkout, commit, noPrograms: true,
+        materialize: (paths) => materializeSubmodule(checkout, module, commit, paths),
+      });
+      prepared.push({ module, admin, checkout, commit, origin: { url, name, parent } });
+      await populate(checkout, module, url, verified.gitlinks, depth + 1);
     }
   }
   await populate(r.path, undefined, policy.origin, gitlinks, 0);

@@ -134,6 +134,12 @@ for (const [make, change] of [
   const submodules = [{ module: "sub", admin: "example" }, { module: "sub/modules/nest", admin: "example" }];
   const withSubmodules = () => sandbox({ layout: "linked", admin: "example", submodules }, gitDir);
   dryRun(withSubmodules(), users.controller);
+  const layoutVariants = [
+    { module: ".audio library (+)", admin: "worktree preview" },
+    { module: ".audio library (+)/modules/nested (+)", admin: "gitdir" },
+    { module: "test helper", admin: "logs" },
+  ];
+  dryRun(sandbox({ layout: "linked", admin: "example", submodules: layoutVariants }, gitDir), users.controller);
   const manyCount = Number(process.env.SUBMODULES ?? 128);
   const many = Array.from({ length: manyCount }, (_, i) => ({ module: i < manyCount / 2 ? `m${i}` : `m${i - Math.floor(manyCount / 2)}/modules/n${i}`, admin: "example" }));
   const started = Date.now();
@@ -146,6 +152,16 @@ for (const [make, change] of [
     (p) => { p.spec.containers[0].volumeMounts.splice(p.spec.containers[0].volumeMounts.indexOf(subMount(p, "sub/worktrees/example")), 1); },
     (p) => { p.spec.containers[0].volumeMounts.push({ name: "repository", mountPath: `${gitDir}/modules/sub/hooks`,
       subPath: subMount(p, "sub/objects").subPath.replace(/objects$/, "hooks") }); },
+    (p) => {
+      const prior = "sub/modules/nest";
+      const overlap = "sub/refs/nest";
+      p.metadata.annotations["paseo.dev/git-submodules"] =
+        p.metadata.annotations["paseo.dev/git-submodules"].replace(prior, overlap);
+      for (const mount of p.spec.containers[0].volumeMounts) {
+        mount.mountPath = mount.mountPath.replace(prior, overlap);
+        if (mount.subPath) mount.subPath = mount.subPath.replace(prior, overlap);
+      }
+    },
     (p) => { subMount(p, "sub/logs").mountPath = `${gitDir}/modules/sub/../sub/logs`; },
     (p) => { delete subMount(p, "sub/refs/replace").readOnly; },
     (p) => { const m = p.spec.containers[0].volumeMounts.find(({ mountPath }) => mountPath === `${gitDir}/refs/replace`); delete m.readOnly; },

@@ -58,9 +58,9 @@ case "$last" in
 esac
 `, { mode: 0o700 });
     process.env.GIT_SSH_COMMAND = ssh;
-    await addLink(child, "samples", "data/samples", git(leaf, "rev-parse", "HEAD"), "../samples");
+    await addLink(child, ".samples (+)", "data/audio samples", git(leaf, "rev-parse", "HEAD"), "../samples");
     const commit = git(child, "rev-parse", "HEAD");
-    await addLink(repo, "codec", "vendor/codec", commit, "../codecs");
+    await addLink(repo, "v2/audio codec (+)", "vendor/audio codec", commit, "../codecs");
 
     const request = { kind: "branch-off", repoRoot: repo, sourceCheckout: repo, baseRef: "refs/heads/main",
       branch: "recording", slug: "recording", path: join(root, "recording"), untrusted: false } as const;
@@ -69,7 +69,7 @@ esac
     await store.refresh(empty.id);
 
     const reservation = await store.prepare("audio", repo, "main", pool);
-    assert.deepEqual(reservation?.submodules?.map(({ module }) => module), ["codec", "codec/modules/samples"]);
+    assert.deepEqual(reservation?.submodules?.map(({ module }) => module), ["v2/audio codec (+)", "v2/audio codec (+)/modules/.samples (+)"]);
     const cached = await store.prepare("audio", repo, "main", pool);
     assert.deepEqual(cached?.submodules?.map(({ commit }) => commit), [commit, git(leaf, "rev-parse", "HEAD")]);
 
@@ -82,21 +82,29 @@ esac
 
     git(child, "commit", "-qm", "new codec release", "--allow-empty");
     const updated = git(child, "rev-parse", "HEAD");
-    await addLink(repo, "codec", "vendor/codec", updated, "../codecs");
+    await addLink(repo, "v2/audio codec (+)", "vendor/audio codec", updated, "../codecs");
     const refreshed = await store.prepare("audio", repo, "main", pool);
     assert.ok(refreshed);
     assert.equal(refreshed.submodules?.[0]?.commit, updated);
 
-    git(repo, "config", "submodule.codec.url", "git@audio.example.test:audio/wrong");
+    git(repo, "config", "submodule.v2/audio codec (+).url", "git@audio.example.test:audio/wrong");
     store.setPodReady(refreshed.id, true);
     assert.equal(await store.claim(request, pool), undefined, "a URL override invalidates a prepared claim");
     assert.equal(await store.prepare("audio", repo, "main", pool), undefined);
-    git(repo, "config", "--unset", "submodule.codec.url");
-    await addLink(repo, "codec", "vendor/codec", commit, "file:///tmp/other");
+    git(repo, "config", "--unset", "submodule.v2/audio codec (+).url");
+    await addLink(repo, "v2/audio codec (+)", "vendor/audio codec", commit, "file:///tmp/other");
     assert.equal(await store.prepare("audio", repo, "main", pool), undefined);
     const cold = await store.prepare("audio", repo, "main", null);
     assert.ok(cold);
     assert.equal(cold.submodules, undefined);
+    await writeFile(join(child, ".gitattributes"), "README text eol=crlf\n");
+    await writeFile(join(child, "README"), "line one\nline two\n");
+    git(child, "add", ".gitattributes", "README");
+    git(child, "commit", "-qm", "converted checkout");
+    await addLink(repo, "v2/audio codec (+)", "vendor/audio codec", git(child, "rev-parse", "HEAD"), "../codecs");
+    assert.equal(await store.prepare("audio", repo, "main", pool), undefined,
+      "content requiring a newline conversion must still fall back to cold");
+
   } finally {
     if (previous === undefined) delete process.env.GIT_SSH_COMMAND;
     else process.env.GIT_SSH_COMMAND = previous;
@@ -278,6 +286,48 @@ esac
   }
 });
 
+test("linked modules can warm through ten nesting levels", async () => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), "warm-deep-modules-"));
+  const pool = { connectionId: "test", profile: "standard" };
+  const names = Array.from({ length: 11 }, (_, i) => `level-${i}`);
+  const repo = join(root, names[0]!);
+  const origin = (name: string) => `git@deep.example.test:project/${name}`;
+  const store = createReservationStore(join(root, "worktrees"), {
+    warmSetup: (r) => warmSubmodulePolicy(undefined, r),
+    verifyOrigin: async () => "main",
+  });
+  try {
+    let child: string | undefined;
+    for (const name of [...names].reverse()) {
+      const current = join(root, name);
+      git(root, "init", "-qb", "main", name);
+      git(current, "remote", "add", "origin", origin(name));
+      if (child) {
+        const commit = git(join(root, child), "rev-parse", "HEAD");
+        await writeFile(join(current, ".gitmodules"), `[submodule "${child}"]\npath = child\nurl = ${origin(child)}\n`);
+        git(current, "add", ".gitmodules");
+        git(current, "update-index", "--add", "--cacheinfo", `160000,${commit},child`);
+      }
+      git(current, "commit", "-qm", "module", "--allow-empty");
+      child = name;
+    }
+    let cached = join(repo, ".git");
+    for (const name of names.slice(1)) {
+      await mkdir(join(cached, "modules"));
+      cached = join(cached, "modules", name);
+      git(root, "clone", "-q", "--bare", "--no-hardlinks", join(root, name), cached);
+      git(cached, "remote", "set-url", "origin", origin(name));
+    }
+    const reservation = await store.prepare("deep", repo, "main", pool);
+    assert.equal(reservation?.submodules?.length, 10);
+    assert.equal(reservation.submodules.at(-1)?.module, names.slice(1).join("/modules/"));
+    await store.retire(reservation.id);
+    assert.deepEqual(store.list(), []);
+  } finally {
+    await rm(root, { force: true, recursive: true });
+  }
+});
+
 test("moving origin/main reuses verified nested worktrees and resumes only complete checkpoints", async () => {
   const root = await mkdtemp(join(await realpath(tmpdir()), "warm-catch-up-"));
   const previousSSH = process.env.GIT_SSH_COMMAND;
@@ -398,6 +448,17 @@ esac
     store.setPodReady(ready!.id, true);
     assert.equal(await store.claim(request, pool), undefined);
     assert.ok(store.list().every((r) => r.phase !== "ready"));
+
+    const sixth = await links(repo, [parentLink.path], []);
+    git(repo, "commit", "--allow-empty", "-qm", "advance without gitlinks");
+    const seventh = git(repo, "rev-parse", "HEAD");
+    moves.push(sixth, seventh);
+    const plain = await store.prepare("project", repo, ref, pool);
+    assert.equal(plain?.commit, seventh);
+    assert.equal(plain?.phase, "ready");
+    assert.equal(plain?.submodules, undefined);
+    assert.equal(plain?.checkpointPolicy, undefined);
+    assert.deepEqual(verified.slice(-3), [fifth, sixth, seventh], "each new revision stays origin-verified after the last gitlink is removed");
   } finally {
     if (previousSSH === undefined) delete process.env.GIT_SSH_COMMAND;
     else process.env.GIT_SSH_COMMAND = previousSSH;
