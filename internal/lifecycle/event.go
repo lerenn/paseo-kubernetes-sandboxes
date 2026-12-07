@@ -168,6 +168,8 @@ func allowedReason(reason string) bool {
 	case "empty", "incompatible", "unavailable", "disabled", "pod-starting", "assigned",
 		"reservation-gone", "inventory-expired", "inventory-invalid",
 		"no-inventory-after-restart", "pod-not-live", "checkout-mismatch", "revision-mismatch",
+		"base-changed", "readiness-timeout", "pod-create-failed", "reservation-assigned",
+		"checkout-replaced", "revision-replaced", "duplicate-standby",
 		"idle-timeout", "stranded-claim", "deleted-by-request", "pod-failed",
 		"profile-changed", "controller-updated", "disconnected", "rejected",
 		"transport", "nonzero", "protocol", "complete", "writer-unconfirmed":

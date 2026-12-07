@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/lifecycle"
 	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/podspec"
 
 	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
@@ -456,6 +457,7 @@ func (w *warmPool) reconcile(ctx context.Context, current *warmInventory) (map[s
 				return nil, ctx.Err()
 			}
 			current.retry(entry.id, warmProblem{Reason: "pod-create-failed"})
+			controllerEvent(lifecycle.Identity{ReservationID: entry.id}, "pool", "failed", "pod-create-failed")
 			continue
 		}
 		if pod != nil {
@@ -470,6 +472,12 @@ func (w *warmPool) reconcile(ctx context.Context, current *warmInventory) (map[s
 				c.transition(pod, "pool", "replenished", old.Reason)
 			}
 			delete(current.discarded, entry.id)
+		} else if pod != nil && previous[entry.id].Metadata.Name != "" {
+			c.transition(pod, "pool", "replenished", "revision-mismatch")
+		} else if pod != nil && slices.ContainsFunc(current.reservations, func(outgoing reservation) bool {
+			return outgoing.retireFor == entry.id
+		}) {
+			c.transition(pod, "pool", "replenished", "checkout-replaced")
 		} else if pod != nil && replenishing {
 			c.transition(pod, "pool", "replenished", "assigned")
 		}
