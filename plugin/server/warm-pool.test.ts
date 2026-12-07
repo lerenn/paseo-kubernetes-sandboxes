@@ -487,10 +487,12 @@ test("preparation rows follow active warm reservations and omit local and retire
   const warm = reservations.get(pooled!.id)!;
   reservations.get(local!.id)!.phase = "preparing";
   warm.phase = "preparing";
-  const expected = { reservationId: warm.id, ...pool };
+  const expected = { reservationId: warm.id, ...pool, startedAt: warm.created };
   assert.deepEqual(planner.preparations(), [{ ...expected, status: "checkout" }]);
   warm.submodules = [];
   assert.deepEqual(planner.preparations(), [{ ...expected, status: "submodules" }]);
+  warm.checkpoint = true;
+  assert.equal(planner.preparations()[0]?.startedAt, undefined);
   warm.phase = "retained";
   assert.deepEqual(planner.preparations(), []);
   warm.phase = "claimed";
@@ -503,7 +505,9 @@ test("autosized checkout surge retains a Ready fallback and honors a lower targe
   t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
   const advance = (ms: number) => t.mock.timers.setTime(Date.now() + ms);
   const { store } = fakeStore();
-  const connection = { id: "lab", name: "Lab", controllerUrl: "https://gateway.test", tokenFile: "/token", gateway: true };
+  const connection = { id: "lab", name: "Lab", controllerUrl: "https://gateway.test", tokenFile: join(root, "token"), caFile: "", gateway: true };
+  await writeFile(connection.tokenFile, "test token\n");
+  const bounds = { min: 1, max: 4 };
   const execution = { connectionId: "lab", profile: "standard" };
   type Publish = { standbyTarget: number; reservations: { id: string; retireFor?: string }[] };
   const published: Publish[] = [];
@@ -517,7 +521,7 @@ test("autosized checkout surge retains a Ready fallback and honors a lower targe
     configuration: async () => ({ connections: [connection] }) as unknown as Configuration,
     discover: async () => [{
       id: "standard", label: "Standard", privileged: false, warmPoolCount: 2,
-      warmPoolSizing: { min: 1, max: 4 }, warmPoolSurge: true,
+      warmPoolSizing: bounds, warmPoolSurge: true,
     }],
     publish: async (_connection, body) => {
       const request = body as Publish;
@@ -545,8 +549,15 @@ test("autosized checkout surge retains a Ready fallback and honors a lower targe
     await run(2);
     const old = store.list().map(({ id }) => id);
     assert.equal(old.length, 2);
+    const starting = await planner.observation(connection, "standard", 2, bounds);
+    assert.deepEqual(starting, { target: 2, ready: 0, preparing: 2, demandPerMinute: undefined, p90LeadMs: undefined });
     old.forEach((id) => ready.add(id));
     await run(2);
+    const settled = await planner.observation(connection, "standard", 2, bounds);
+    assert.equal(settled?.ready, 2);
+    assert.equal(settled?.preparing, 0);
+    assert.ok(settled?.p90LeadMs);
+    assert.equal(await planner.observation(connection, "not-authorized", 2, bounds), undefined);
 
     await planner.created("project", repo, "new-a", execution);
     advance(1000);
@@ -575,6 +586,13 @@ test("autosized checkout surge retains a Ready fallback and honors a lower targe
     retired.add(fallback.id);
     await run(2);
     assert.deepEqual(store.list().map(({ id }) => id), [fallback.retireFor]);
+    assert.ok(await planner.observation(connection, "standard", 2, bounds));
+    await writeFile(connection.tokenFile, "rotated token\n");
+    assert.equal(await planner.observation(connection, "standard", 2, bounds), undefined);
+    await run(1);
+    assert.equal((await planner.observation(connection, "standard", 2, bounds))?.p90LeadMs, undefined);
+    advance(11_000);
+    assert.equal(await planner.observation(connection, "standard", 2, bounds), undefined);
   } finally {
     await planner.stop();
     await rm(root, { recursive: true, force: true });

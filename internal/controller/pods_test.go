@@ -35,6 +35,8 @@ func TestPodInventoryReportsLifecycleAndFiltersOwnership(t *testing.T) {
 	terminating := makePod("terminating", "paseo", "standard", "owner")
 	now := time.Now()
 	terminating.Metadata.DeletionTimestamp = &now
+	warm.Metadata.CreationTimestamp = &now
+	claimed.Metadata.CreationTimestamp = &now
 	terminated := makePod("terminated", "paseo", "standard", "owner")
 	terminated.Status.Phase = "Failed"
 	client := &stubSandboxClient{items: []leadership.SandboxPod{
@@ -63,6 +65,9 @@ func TestPodInventoryReportsLifecycleAndFiltersOwnership(t *testing.T) {
 	}
 	if pods[0].WorkspaceSlot != "" || pods[1].WorkspaceSlot != "workspace" || pods[2].WorkspaceSlot != "terminating" {
 		t.Fatalf("unexpected workspace slots: %+v", pods)
+	}
+	if pods[0].CreatedAt == nil || !pods[0].CreatedAt.Equal(now) || pods[1].CreatedAt != nil {
+		t.Fatalf("unexpected startup timestamps: %+v", pods)
 	}
 	if pods[0].Reason != "ContainerCreating" {
 		t.Errorf("missing transition reason: %+v", pods[0])

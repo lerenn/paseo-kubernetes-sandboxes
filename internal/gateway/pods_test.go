@@ -61,7 +61,7 @@ func TestGatewayPodInventoryScopesBackendProfiles(t *testing.T) {
 			t.Errorf("unexpected upstream principal: %s", route.Principal)
 		}
 		data := `{"instance":"instance","pods":[
-			{"name":"warm","profile":"pod","privileged":false,"namespace":"sandbox","warmPool":true,"reservationId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","state":"starting","phase":"Pending","private":"hidden"},
+			{"name":"warm","profile":"pod","privileged":false,"namespace":"sandbox","warmPool":true,"reservationId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","state":"starting","phase":"Pending","createdAt":"2026-12-07T09:59:47Z","private":"hidden"},
 			{"name":"claimed","reservationId":"invalid","profile":"pod","privileged":false,"warmPool":false,"workspaceSlot":"` + slot(key) + `"},
 			{"name":"other","profile":"pod","privileged":false,"warmPool":false,"workspaceSlot":"` + slot(foreignKey) + `"},
 			{"name":"foreign","profile":"hidden","privileged":false,"workspaceSlot":"` + slot(key) + `"},
@@ -86,6 +86,7 @@ func TestGatewayPodInventoryScopesBackendProfiles(t *testing.T) {
 	if resp.Code != http.StatusOK || json.Unmarshal(resp.Body.Bytes(), &data) != nil ||
 		len(data.Pods) != 3 || data.Pods[0]["name"] != "warm" || data.Pods[0]["profile"] != "standard" ||
 		data.Pods[0]["controller"] != "standard" || data.Pods[0]["reservationId"] != strings.Repeat("a", 32) || data.Pods[0]["private"] != nil ||
+		data.Pods[0]["createdAt"] != "2026-12-07T09:59:47Z" ||
 		len(data.Unavailable) != 1 || data.Unavailable[0] != "offline" {
 		t.Fatalf("unexpected pod inventory: %d %s", resp.Code, resp.Body)
 	}
