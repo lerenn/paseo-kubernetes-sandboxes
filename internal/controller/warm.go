@@ -403,10 +403,14 @@ func (w *warmPool) claim(ctx context.Context, call Request, profile controllerPr
 			continue
 		}
 		summary = "no warm pod was built for this checkout"
-		candidates := slices.ContainsFunc(current.reservations, func(entry reservation) bool { return entry.id == pod.Metadata.Labels[reservationLabel] })
+		index := slices.IndexFunc(current.reservations, func(entry reservation) bool { return entry.id == pod.Metadata.Labels[reservationLabel] })
 		problem := warmMismatch(&pod, desired, rev, components)
-		if !candidates {
+		if index < 0 {
 			problem = &warmProblem{Reason: "reservation-gone"}
+		} else if problem == nil {
+			if fields := checkoutMismatch(&pod, current.reservations[index].staged); len(fields) > 0 {
+				problem = &warmProblem{Reason: "checkout-mismatch", Detail: strings.Join(fields, ", ")}
+			}
 		}
 		if problem != nil {
 			fields := checkoutMismatch(&pod, desired)
@@ -418,6 +422,10 @@ func (w *warmPool) claim(ctx context.Context, call Request, profile controllerPr
 				own = warmMiss(problem)
 			}
 			w.controller.reportPod(&pod, problem.Reason, problem.Detail, "skipped")
+			continue
+		}
+		if !podStatus(&pod).Ready {
+			own = "the matching warm pod is still starting"
 			continue
 		}
 		claimed, err := w.client.ClaimSandbox(ctx, &pod, map[string]string{assignmentLabel: workspace}, nil)

@@ -3,6 +3,10 @@ import { lstat, mkdir, readFile, readdir, realpath, rename, rm, unlink, writeFil
 import { basename, dirname, join } from "node:path";
 import type { PluginWorktreeCreateInput } from "@getpaseo/plugin/server";
 import { knowRepository, runSafeGit } from "./safe-git.js";
+import { prepareGitProtection } from "./git.js";
+import { verifyBaseOnOrigin, verifyCheckout } from "./verify-checkout.js";
+import { checkPreparedSubmodules, prepareSubmodules, removePreparedSubmodules, type PreparedSubmodule } from "./warm-checkout.js";
+import type { WorktreeSetupEntry } from "./worktree-setup.js";
 
 // Prepared checkouts for New workspace.
 //
@@ -34,6 +38,8 @@ export type Reservation = {
   phase: Phase;
   created: number;
   claimedAt?: number;
+  setupKey?: string;
+  submodules?: PreparedSubmodule[];
   // A base commit the checkout could not move to in place; skipped until the base moves again.
   failedTarget?: string;
   // The commit a persisted refresh is moving to, for recovery after a crash.
@@ -113,9 +119,14 @@ export function createReservationStore(worktreesBase: string, options: {
   parallel?: boolean;
   // Test hook: wait this long before starting a background update.
   updateDelayMs?: number;
+  // Production warm policy. null means setup exists but cannot be prepared in advance.
+  warmSetup?: (r: Reservation) => Promise<{ key: string; entry: WorktreeSetupEntry } | null | undefined>;
+  verifyOrigin?: typeof verifyBaseOnOrigin;
 } = {}) {
   const recordsDirectory = join(worktreesBase, ".sandbox-reservations");
   const reservations = new Map<string, Reservation>();
+  const readyUntil = new Map<string, number>();
+  const readyLeaseMs = 10_000;
   const admin = (r: Reservation) => join(r.commonDir, "worktrees", r.id);
   const parked = (r: Reservation) => join(r.commonDir, parkDirectory, r.id);
   // Claim, refresh and retirement of one reservation never overlap.
@@ -143,6 +154,7 @@ export function createReservationStore(worktreesBase: string, options: {
 
   async function drop(r: Reservation) {
     reservations.delete(r.id);
+    readyUntil.delete(r.id);
     await unlink(join(recordsDirectory, `${r.id}.json`)).catch(() => undefined);
   }
 
@@ -162,7 +174,8 @@ export function createReservationStore(worktreesBase: string, options: {
   async function untouched(r: Reservation, parkedState = false, commit = r.commit) {
     return !await inCheckout(r, parkedState, "symbolic-ref", "-q", "HEAD").catch(() => "") &&
       await inCheckout(r, parkedState, "rev-parse", "HEAD") === commit &&
-      await inCheckout(r, parkedState, "status", "--porcelain", "--untracked-files=all", "--ignored") === "";
+      await inCheckout(r, parkedState, "status", "--porcelain", "--untracked-files=all", "--ignored",
+        ...(r.submodules ? ["--ignore-submodules=all"] : [])) === "";
   }
 
   async function parkedOwned(r: Reservation) {
@@ -201,10 +214,17 @@ export function createReservationStore(worktreesBase: string, options: {
     }
   }
 
+  async function currentWarmSetup(r: Reservation) {
+    const setup = r.pool ? await options.warmSetup?.(r) : undefined;
+    if (setup === null || setup?.key !== r.setupKey) return false;
+    return !r.setupKey || await resolveCommit(r.repo, r.ref) === r.commit;
+  }
+
   // Keeps a reserved checkout on the current commit of its base without touching its warm pod.
   // The checkout stays parked throughout, so Paseo never sees it as an existing worktree.
   async function refresh(r: Reservation) {
     if (r.phase !== "ready") return;
+    if (!await currentWarmSetup(r).catch(() => false)) return retire(r);
     const target = await resolveCommit(r.repo, r.ref).catch(() => "");
     if (!target || target === r.commit || target === r.failedTarget) return;
     let healthy = false;
@@ -236,6 +256,7 @@ export function createReservationStore(worktreesBase: string, options: {
     // One retirement at a time, and claims skip a reservation being retired.
     if (r.phase === "retiring") return;
     r.phase = "retiring";
+    readyUntil.delete(r.id);
     try {
       if (!await exists(r.path)) {
         await rm(parked(r), { recursive: true, force: true });
@@ -245,6 +266,10 @@ export function createReservationStore(worktreesBase: string, options: {
         return drop(r);
       }
       if (await owned(r) && await unpark(r) && await untouched(r)) {
+        if (r.submodules?.length) {
+          await checkPreparedSubmodules(r, r.submodules);
+          await removePreparedSubmodules(r, r.submodules);
+        }
         await git(r.repo, "worktree", "remove", r.path);
         return drop(r);
       }
@@ -428,17 +453,29 @@ export function createReservationStore(worktreesBase: string, options: {
   // while the reservation and its warm pod are kept, or undefined to try the next candidate.
   async function claimOne(r: Reservation, request: PluginWorktreeCreateInput & { kind: "branch-off" }, prefer?: PoolKey | null) {
     if (r.phase !== "ready") return;
+    if (r.pool && options.warmSetup) {
+      if (!await currentWarmSetup(r).catch(() => false)) {
+        readyUntil.delete(r.id);
+        return;
+      }
+      if (JSON.stringify(r.pool) !== JSON.stringify(prefer) || (readyUntil.get(r.id) ?? 0) <= Date.now()) return;
+    }
     r.phase = "claiming";
     let verified = false;
     try {
       await save(r);
       if (!await owned(r) || !await unpark(r) || !await untouched(r)) throw new Error("Reservation changed.");
+      if (r.submodules) await checkPreparedSubmodules(r, r.submodules);
       verified = true;
       // Paseo fetches the base just before creating the worktree; follow it in place so the
       // same checkout, and the same warm pod, serve the new base.
       const target = await resolveCommit(r.repo, r.ref);
       // Move in the background, so the workspace and its warm pod are handed over right away,
       // unless the project configuration Paseo reads for setup differs between the two commits.
+      if (r.setupKey && target !== r.commit) {
+        verified = false;
+        throw new Error("The verified warm base changed.");
+      }
       const parallel = target !== r.commit && options.parallel !== false && await configUnchanged(r, target);
       if (target !== r.commit && !parallel && !await moveTo(r, target, false)) {
         throw new Error("The base could not be updated in place.");
@@ -481,6 +518,11 @@ export function createReservationStore(worktreesBase: string, options: {
 
   return {
     list: () => [...reservations.values()].map((r) => ({ ...r })),
+
+    setPodReady(id: string, ready: boolean) {
+      if (ready && reservations.get(id)?.phase === "ready") readyUntil.set(id, Date.now() + readyLeaseMs);
+      else readyUntil.delete(id);
+    },
 
     refresh: (reservationId: string) => {
       const r = reservations.get(reservationId);
@@ -647,15 +689,33 @@ export function createReservationStore(worktreesBase: string, options: {
       reservations.set(r.id, r);
       knowRepository(r.path, commonDir);
       try {
+        const setup = pool ? await options.warmSetup?.(r) : undefined;
+        if (setup === null) return drop(r);
         await save(r);
+        if (setup) {
+          await (options.verifyOrigin ?? verifyBaseOnOrigin)({ sourceCheckout: repo, commit,
+            ...(setup.entry.baseBranches && { branches: setup.entry.baseBranches }) });
+        }
         await git(repo, "worktree", "add", "--detach", "--quiet", r.path, commit);
         if (!await owned(r)) throw new Error("Git chose another admin directory.");
+        let gitlinks: Awaited<ReturnType<typeof verifyCheckout>>["gitlinks"] = [];
+        if (setup) {
+          await prepareGitProtection({ root: r.path, commonDir, layout: "linked", admin: r.id });
+          ({ gitlinks } = await verifyCheckout({ worktree: r.path, commit, commonDir }));
+        }
         await mkdir(join(commonDir, parkDirectory), { recursive: true, mode: 0o700 });
         await rename(admin(r), parked(r));
+        if (setup) {
+          r.submodules = [];
+          await prepareSubmodules(r, gitlinks, r.submodules);
+          r.setupKey = setup.key;
+          if (!await currentWarmSetup(r)) throw new Error("The warm setup inputs changed during preparation.");
+        }
         r.phase = "ready";
         await save(r);
         return { ...r };
-      } catch {
+      } catch (error) {
+        if (pool) console.error(`Kubernetes Sandbox could not prepare a warm checkout for ${r.path}:`, error);
         await retire(r);
       }
     },

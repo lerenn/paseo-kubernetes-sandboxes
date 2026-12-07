@@ -1,12 +1,16 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { Configuration } from "../shared/settings.js";
 import type { PoolKey, Reservation, ReservationStore } from "./prepared-worktree.js";
 import { createWarmPlanner } from "./warm-pool.js";
+import { createReservationStore } from "./prepared-worktree.js";
+import { resolveRepo } from "./repo.js";
+import { createSetupGate } from "./worktree-setup.js";
+import { warmSetupKey } from "./warm-checkout.js";
 
 function fakeStore() {
   const reservations = new Map<string, Reservation>();
@@ -318,5 +322,103 @@ test("the daemon log says when the controller replaced a warm pod and when publi
   } finally {
     process.env.HOME = home;
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("the verified Anyshift plan reaches the controller with all 46 linked modules before claim", async () => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), "warm-modules-"));
+  const repo = join(root, "repo");
+  const moduleSource = join(root, "module");
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, "-c", "user.name=Test",
+    "-c", "user.email=test@example.test", ...args], { stdio: "pipe" }).toString().trim();
+  const pool = { connectionId: "lab", profile: "docker" };
+  const entry = { repository: repo, command: ["bash", join(repo, ".paseo", "setup-worktree.sh")], timeoutSeconds: 30 };
+  const origin = "git@github.com:anyshift-io/anyshift-monorepo.git";
+  const setupLog = join(root, "setup.log");
+  let verified = 0;
+  let policy = entry;
+  let podState = "starting";
+  const publications: { id: string; submodules?: { module: string; admin: string }[] }[][] = [];
+  const store = createReservationStore(join(root, "worktrees"), {
+    async warmSetup(r) {
+      const key = await warmSetupKey(policy, r, origin);
+      return key ? { entry: policy, key } : null;
+    },
+    async verifyOrigin() { verified++; return "main"; },
+  });
+  const planner = createWarmPlanner({
+    store, fetcher: false, stateDirectory: join(root, "planner"), intervalMs: 3_600_000,
+    configuration: async () => ({
+      connections: [{ id: "lab", name: "Lab", controllerUrl: "https://gateway.test", tokenFile: "/token", gateway: true }],
+    }) as Configuration,
+    discover: async () => [{ id: "docker", label: "Docker", privileged: true, warmPoolCount: 1 }],
+    credentialRevision: async () => "0".repeat(64), syncCredentials: async () => {},
+    publish: async (_connection, body) => {
+      const { reservations } = body as { reservations: (typeof publications)[number] };
+      publications.push(reservations);
+      return { reservations: reservations.map(({ id }) => ({ id, state: podState })) };
+    },
+  });
+  try {
+    await mkdir(repo);
+    await mkdir(moduleSource);
+    git(repo, "init", "-qb", "main");
+    git(moduleSource, "init", "-qb", "main");
+    git(moduleSource, "commit", "-qm", "module", "--allow-empty");
+    const commit = git(moduleSource, "rev-parse", "HEAD");
+    await mkdir(join(repo, ".git", "modules"));
+    const names = Array.from({ length: 46 }, (_, i) => `m${String(i).padStart(2, "0")}`);
+    for (const name of names) {
+      git(root, "clone", "-q", "--bare", "--no-hardlinks", moduleSource, join(repo, ".git", "modules", name));
+      git(repo, "update-index", "--add", "--cacheinfo", `160000,${commit},${name}`);
+    }
+    await writeFile(join(repo, ".gitmodules"), names.map((name) =>
+      `[submodule "${name}"]\n\tpath = ${name}\n\turl = https://example.test/${name}\n`).join(""));
+    await mkdir(join(repo, ".paseo"));
+    const wrapperContents = `printf 'setup\\n' >> "${setupLog}"\n`;
+    await writeFile(entry.command[1]!, wrapperContents);
+    await writeFile(join(repo, "paseo.json"), '{"scripts":{"setup":"exit 90"}}');
+    git(repo, "add", ".gitmodules", ".paseo", "paseo.json");
+    git(repo, "commit", "-qm", "project");
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD");
+    // A plain linked checkout gives the cold plan before the daemon initializes submodules.
+    const empty = (await store.prepare("project", repo, "main", null))!;
+    const request = { kind: "branch-off", repoRoot: repo, sourceCheckout: repo, baseRef: "refs/heads/main",
+      branch: "feature", slug: "feature", path: join(root, "feature"), untrusted: false } as const;
+    const cold = await store.claim({ ...request, branch: "cold" }, null);
+    assert.ok(cold);
+    assert.deepEqual((await resolveRepo(empty.path)).git, { layout: "linked", admin: empty.id });
+    await planner.draft("project", repo, "main", pool);
+    await planner.reconcileNow();
+    const [staged] = publications.at(-1)!;
+    assert.equal(verified, 1);
+    assert.deepEqual(staged?.submodules?.map(({ module }) => module), names);
+    assert.equal(await store.claim(request, pool), undefined);
+    await assert.rejects(readFile(setupLog), { code: "ENOENT" });
+    podState = "ready";
+    await planner.reconcileNow();
+    policy = { ...entry, timeoutSeconds: 31 };
+    assert.equal(await store.claim(request, pool), undefined, "a changed setup policy invalidates readiness");
+    policy = entry;
+    await writeFile(entry.command[1]!, "# wrapper input changed\n");
+    assert.equal(await store.claim(request, pool), undefined);
+    await writeFile(entry.command[1]!, wrapperContents);
+    await planner.reconcileNow();
+    const claimed = await store.claim(request, pool);
+    assert.equal(claimed?.type, "created");
+    if (claimed?.type !== "created") throw new Error("Missing claim.");
+    const launch = await resolveRepo(claimed.path);
+    assert.equal(launch.git.layout, "linked");
+    if (launch.git.layout !== "linked") throw new Error("Missing linked Git layout.");
+    assert.deepEqual(launch.git.submodules, staged?.submodules);
+    const gate = createSetupGate({ home: root });
+    const job = async () => ({ sourceCheckout: repo, worktree: claimed.path, entry });
+    const setup = gate.schedule("workspace", job, async () => {});
+    assert.equal(gate.schedule("workspace", job, async () => {}), setup);
+    await setup;
+    assert.equal(await readFile(setupLog, "utf8"), "setup\n");
+  } finally {
+    planner.stop();
+    await rm(root, { force: true, recursive: true });
   }
 });
