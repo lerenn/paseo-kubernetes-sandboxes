@@ -2,21 +2,23 @@ package controller
 
 import (
 	"context"
+	"time"
 
 	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
 )
 
 type podInventoryRow struct {
-	Name          string `json:"name"`
-	Namespace     string `json:"namespace"`
-	Profile       string `json:"profile"`
-	Privileged    bool   `json:"privileged"`
-	ReservationID string `json:"reservationId,omitempty"`
-	WorkspaceSlot string `json:"workspaceSlot,omitempty"`
-	WarmPool      bool   `json:"warmPool"`
-	State         string `json:"state"`
-	Phase         string `json:"phase"`
-	Reason        string `json:"reason,omitempty"`
+	Name          string     `json:"name"`
+	Namespace     string     `json:"namespace"`
+	Profile       string     `json:"profile"`
+	Privileged    bool       `json:"privileged"`
+	ReservationID string     `json:"reservationId,omitempty"`
+	WorkspaceSlot string     `json:"workspaceSlot,omitempty"`
+	WarmPool      bool       `json:"warmPool"`
+	State         string     `json:"state"`
+	Phase         string     `json:"phase"`
+	Reason        string     `json:"reason,omitempty"`
+	CreatedAt     *time.Time `json:"createdAt,omitempty"`
 }
 
 func (c *Controller) Pods(ctx context.Context, call Request) (any, error) {
@@ -62,6 +64,7 @@ func inventoryRow(pod *leadership.SandboxPod, profile string, privileged bool) p
 		row.State = "unknown"
 	default:
 		row.State = "starting"
+		row.CreatedAt = pod.Metadata.CreationTimestamp
 	}
 	return row
 }

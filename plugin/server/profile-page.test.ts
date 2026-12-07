@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { createElement, type ElementType } from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { readWarmPool } from "../shared/contracts.js";
 
 test("one profile at a time: selector, default, overview, resources and its mounts", async (t) => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
@@ -10,14 +11,20 @@ test("one profile at a time: selector, default, overview, resources and its moun
   t.mock.module("@getpaseo/plugin/client/ui", { namedExports: { Icon: "icon", TextInput: "input", ScrollView: "scroll", Select: "select", SettingsSelect: "settings-select" } });
   const reads: unknown[] = [];
   t.mock.module("@getpaseo/plugin/client", { namedExports: {
-    useRpc: () => async (request: unknown) => { reads.push(request); return { required: [], optional: [], editable: false, warm: false }; },
+    useRpc: (contract: unknown) => async (request: { profile: string }) => {
+      reads.push(request);
+      if (contract === readWarmPool) return request.profile === "standard"
+        ? { mode: "auto", min: 1, max: 6, ready: 2, target: 3, preparing: 1, demandPerMinute: 0, p90LeadMs: 42_500 }
+        : { mode: "fixed", target: 2 };
+      return { required: [], optional: [], editable: false, warm: false };
+    },
   } });
   const { ProfilePage } = await import("../client/profile-details.js");
   const connection = { id: "lab", name: "Lab", controllerUrl: "https://g", tokenFile: "/t", gateway: true };
   const rows = [
-    { connection, profile: { id: "standard", label: "Pod", privileged: false, description: "Default sandbox",
+    { connection, profile: { id: "standard", label: "Pod", privileged: false, warmPoolSizing: { min: 1, max: 6 }, description: "Default sandbox",
       resources: [{ kind: "main" as const, name: "main", requests: { cpu: "250m" }, limits: { cpu: "2", memory: "2Gi" } }] } },
-    { connection, profile: { id: "docker", label: "Pod (+ Docker) (privileged)", privileged: true,
+    { connection, profile: { id: "docker", label: "Pod (+ Docker) (privileged)", privileged: true, warmPoolCount: 2,
       resources: [{ kind: "main" as const, name: "main", requests: {}, limits: {} },
         { kind: "sidecar" as const, name: "docker", requests: { memory: "512Mi" }, limits: {} },
         { kind: "sidecar" as const, name: "mcp-relay", requests: {}, limits: {} }] } },
@@ -25,7 +32,11 @@ test("one profile at a time: selector, default, overview, resources and its moun
   let refreshes = 0;
   const config = (profile: string) => ({ connections: [connection], defaultExecution: { connectionId: "lab", profile, privileged: profile === "docker" } }) as never;
   const theme = { colors: new Proxy({}, { get: () => "#eeeeee" }) };
-  const client = new QueryClient({ defaultOptions: { queries: { gcTime: 0 } } });
+  const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, gcTime: Infinity } } });
+  client.setQueryData(["paseo-sandboxes.profile-warm-pool", "r", "lab", "docker"], { mode: "fixed", target: 2 });
+  client.setQueryData(["paseo-sandboxes.profile-warm-pool", "r", "lab", "standard"], {
+    mode: "auto", min: 1, max: 6, ready: 2, target: 3, preparing: 1, demandPerMinute: 0, p90LeadMs: 42_500,
+  });
   let view!: ReactTestRenderer;
   const render = (defaultProfile: string, shown = rows, disabled = false) => createElement(QueryClientProvider, { client }, createElement(ProfilePage as ElementType, {
     theme, rows: shown, config: config(defaultProfile), revision: "r", disabled,
@@ -80,12 +91,20 @@ test("one profile at a time: selector, default, overview, resources and its moun
   assert.match(display(), /"Docker sidecar".*"512Mi \/ —"/);
   assert.match(display(), /"MCP relay"/);
   assert.doesNotMatch(display(), /Unset/);
+  assert.match(display(), /Target: 2 · Ready unavailable/);
+  assert.match(display(), /Preparing unavailable/);
+  assert.doesNotMatch(display(), /Warm-up p90/);
   // Switching shows only that profile, and is remembered.
   await act(async () => select.props.onValueChange({ value: '["lab","standard"]' }));
   assert.equal(dropdown()[0]?.props.value, '["lab","standard"]');
   assert.match(display(), /"Pod".*"standard".*"Default sandbox"/);
   assert.match(display(), /"Main".*"250m \/ 2"/);
   assert.doesNotMatch(display(), /Docker sidecar/);
+  assert.match(display(), /2\/3 Ready/);
+  assert.match(display(), /1 preparing/);
+  assert.match(display(), /Min 1 · Max 6/);
+  assert.match(display(), /Demand: 0\.0 eligible workspaces\/min/);
+  assert.match(display(), /Warm-up p90: 42\.5 s/);
   await act(async () => { view.update(createElement("view")); });
   await act(async () => { view.update(render("docker")); });
   assert.equal(dropdown()[0]?.props.value, '["lab","standard"]');

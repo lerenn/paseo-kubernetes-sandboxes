@@ -82,6 +82,7 @@ export async function listPods(
     };
   }));
   return {
+    observedAt: Date.now(),
     pods: results.flatMap(({ pods }) => pods).sort((a, b) =>
       a.namespace.localeCompare(b.namespace) || a.name.localeCompare(b.name) || a.controller.localeCompare(b.controller)),
     preparations: results.flatMap((result) => result.preparations),

@@ -99,7 +99,7 @@ func (g *Gateway) listPods(w http.ResponseWriter, r *http.Request, principal Pri
 			if index < 0 {
 				continue
 			}
-			row := keep(pod, "name", "namespace", "warmPool", "state", "phase", "reason")
+			row := keep(pod, "name", "namespace", "warmPool", "state", "phase", "reason", "createdAt")
 			if id, _ := stringField(pod, "reservationId"); inventoryReservationID.MatchString(id) {
 				row["reservationId"] = quoted(id)
 			}

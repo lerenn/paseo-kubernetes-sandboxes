@@ -1,7 +1,9 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { StyleSheet, Text, View } from "react-native";
 import { Icon, ScrollView, Select } from "@getpaseo/plugin/client/ui";
-import { displayLabel, type SandboxProfile } from "../shared/contracts.js";
+import { useQuery } from "@tanstack/react-query";
+import { useRpc } from "@getpaseo/plugin/client";
+import { displayLabel, readWarmPool, type SandboxProfile } from "../shared/contracts.js";
 import type { Configuration, NamedConnection } from "../shared/settings.js";
 import { Badge, Button, Card, type Theme } from "./components.js";
 import { MountDetails } from "./profile-mounts.js";
@@ -94,6 +96,8 @@ function ProfileDetails({ theme, selected, label, revision, refreshToken }: {
         {profile.privileged && <Text style={text}>Runs a privileged Docker daemon. Use only for trusted workspaces.</Text>}
       </View>
 
+      <WarmPoolDetails theme={theme} selected={selected} revision={revision} refreshToken={refreshToken} />
+
       <View style={styles.section}>
         <Text role="heading" style={heading}>Resources</Text>
         {profile.resources?.length ? (
@@ -126,6 +130,54 @@ function ProfileDetails({ theme, selected, label, revision, refreshToken }: {
         <MountDetails key={keyOf(selected)} theme={theme} revision={revision} refreshToken={refreshToken}
           target={{ connectionId: connection.id, profile: profile.id }} />
       </View>
+    </View>
+  );
+}
+
+function WarmPoolDetails({ theme, selected, revision, refreshToken }: {
+  theme: Theme; selected: Row; revision: string | null; refreshToken: number;
+}) {
+  const read = useRpc(readWarmPool);
+  const target = { connectionId: selected.connection.id, profile: selected.profile.id };
+  const enabled = revision !== null && Boolean(selected.profile.warmPoolSizing || selected.profile.warmPoolCount);
+  const query = useQuery({
+    queryKey: ["paseo-sandboxes.profile-warm-pool", revision, target.connectionId, target.profile],
+    queryFn: () => read(target),
+    enabled, refetchInterval: 10_000, retry: false,
+  });
+  const { refetch } = query;
+  useEffect(() => {
+    if (enabled && refreshToken) void refetch();
+  }, [enabled, refreshToken, refetch]);
+  if (!enabled) return null;
+
+  const data = query.isError ? undefined : query.data;
+  const text = { color: theme.colors.foregroundMuted, fontSize: 13, lineHeight: 19 };
+  const heading = { color: theme.colors.foreground, fontSize: 15, fontWeight: "600" as const };
+  const ready = data?.ready;
+  const count = data?.target;
+  const demand = data?.demandPerMinute;
+  const lead = data?.p90LeadMs;
+  return (
+    <View style={styles.section}>
+      <Text role="heading" style={heading}>Warm pool</Text>
+      {query.isError && <Text style={text}>Warm pool metrics unavailable.</Text>}
+      {query.isPending && <Text style={text}>Loading warm pool metrics…</Text>}
+      {data && (
+        <View style={styles.titleRow}>
+          <Badge theme={theme} label={data.mode === "auto" ? "Auto" : "Fixed"} tone="muted" />
+          <Text style={text}>{ready !== undefined && count !== undefined ? `${ready}/${count} Ready`
+            : count !== undefined ? `Target: ${count} · Ready unavailable` : "Ready and target unavailable"}</Text>
+          <Text style={text}>{data.preparing === undefined ? "Preparing unavailable" : `${data.preparing} preparing`}</Text>
+          {data.mode === "auto" && <>
+            <Text style={text}>{`Min ${data.min} · Max ${data.max}`}</Text>
+            <Text style={text}>{demand === undefined ? (ready === undefined ? "Demand unavailable" : "Demand: no 5-minute observation")
+              : `Demand: ${demand.toFixed(1)} eligible workspaces/min (5 min)`}</Text>
+            <Text style={text}>{lead === undefined ? (ready === undefined ? "Warm-up unavailable" : "Warm-up: no recent samples")
+              : `Warm-up p90: ${(lead / 1_000).toFixed(1)} s (preparation start to claimable Ready)`}</Text>
+          </>}
+        </View>
+      )}
     </View>
   );
 }

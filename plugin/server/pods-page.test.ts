@@ -10,12 +10,14 @@ test("Pods shows standby, assignments and setup, lifecycle state, and partial in
   t.mock.module("@getpaseo/plugin/client/ui", {
     namedExports: { Icon: "icon", TextInput: "input", ScrollView: "scroll" },
   });
+  const observedAt = Date.parse("2026-12-07T10:00:00Z");
   const result = {
+    observedAt,
     pods: [
       { name: "warm-pod", namespace: "standard-ns", connectionId: "lab", connectionName: "Lab",
-        controller: "standard", profile: "standard", warmPool: true, state: "starting", phase: "Pending", reason: "ContainerCreating" },
+        controller: "standard", profile: "standard", warmPool: true, state: "starting", phase: "Pending", reason: "ContainerCreating", createdAt: "2026-12-07T09:59:47Z" },
       { name: "ready-pod", namespace: "standard-ns", connectionId: "lab", connectionName: "Lab",
-        controller: "standard", profile: "standard", warmPool: true, state: "ready", phase: "Running" },
+        controller: "standard", profile: "standard", warmPool: true, state: "ready", phase: "Running", createdAt: "2026-12-07T09:59:39Z" },
       { name: "used-pod", namespace: "docker-ns", connectionId: "lab", connectionName: "Lab",
         controller: "docker", profile: "docker", warmPool: false, state: "terminated", phase: "Failed",
         workspace: { name: "Docker workspace", setup: "done" } },
@@ -24,7 +26,7 @@ test("Pods shows standby, assignments and setup, lifecycle state, and partial in
     ],
     preparations: [{
       reservationId: "a".repeat(32), connectionId: "lab", connectionName: "Lab",
-      profile: "standard", status: "submodules",
+      profile: "standard", status: "submodules", startedAt: observedAt - 9_000,
     }],
     waiting: [{ id: "test-id", name: "test", profile: "standard", setup: "pending" }],
     unavailable: ["Lab · alternate"],
@@ -70,9 +72,12 @@ test("Pods shows standby, assignments and setup, lifecycle state, and partial in
     ));
     const standby = rows.find((row) => row.includes("warm-pod"));
     assert.ok(standby);
+    assert.match(standby, /Pod startup: 13 s elapsed/);
+    assert.doesNotMatch(display, /Pod startup: 21 s elapsed/);
     assert.doesNotMatch(standby, /Assigned|Docker workspace|Setup pending/);
     const preparing = rows.find((row) => row.includes("Unassigned warm slot"));
     assert.ok(preparing);
+    assert.match(preparing, /Checkout preparation: 9 s elapsed/);
     assert.doesNotMatch(preparing, /warm-pod|standard-ns|Docker workspace/);
     assert.doesNotMatch(display, /a{32}/);
   } finally {

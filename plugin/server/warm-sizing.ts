@@ -9,7 +9,7 @@ export type WarmBounds = { min: number; max: number };
 export type WarmOutcome = "hit" | "empty" | "incompatible" | "unavailable";
 
 // Timestamps use the daemon clock, from the start of preparation through the first Ready ACK.
-export function createWarmSizing() {
+export function createWarmSizing(observingSince = Date.now()) {
   const launches = new Map<string, { at: number; outcome: WarmOutcome }>();
   const leads: { at: number; duration: number }[] = [];
   let target: number | undefined;
@@ -50,7 +50,10 @@ export function createWarmSizing() {
           lowerSince = undefined;
         }
       }
-      return { target, eligible, p90 };
+      return {
+        target, eligible, p90,
+        demandPerMinute: now - observingSince >= demandWindow ? eligible / (demandWindow / 60_000) : undefined,
+      };
     },
   };
 }
