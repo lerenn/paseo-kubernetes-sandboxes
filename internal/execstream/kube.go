@@ -17,7 +17,10 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-const channelProtocol = "v5.channel.k8s.io"
+const (
+	channelProtocol = "v5.channel.k8s.io"
+	maxKubeStdin    = 64 << 10
+)
 
 type kubeSocket struct{ *websocket.Conn }
 
@@ -33,10 +36,31 @@ func (s kubeSocket) Read() (byte, []byte, error) {
 	}
 }
 func (s kubeSocket) Send(channel byte, data []byte) error {
+	// Kubernetes' channel decoder can treat each WebSocket frame as a separate
+	// channel message. Keep each stdin chunk in one frame with its own channel byte.
+	for channel == 0 && len(data) > maxKubeStdin {
+		if err := s.sendMessage(channel, data[:maxKubeStdin]); err != nil {
+			return err
+		}
+		data = data[maxKubeStdin:]
+	}
+	return s.sendMessage(channel, data)
+}
+
+func (s kubeSocket) sendMessage(channel byte, data []byte) error {
 	message := make([]byte, len(data)+1)
 	message[0] = channel
 	copy(message[1:], data)
 	return s.WriteMessage(websocket.BinaryMessage, message)
+}
+
+func kubeDialer(roots *x509.CertPool) websocket.Dialer {
+	return websocket.Dialer{
+		Subprotocols:     []string{channelProtocol},
+		HandshakeTimeout: 10 * time.Second,
+		WriteBufferSize:  maxKubeStdin + 1, // Gorilla includes the channel byte in its write buffer.
+		TLSClientConfig:  &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12},
+	}
 }
 
 func InCluster(namespace string) (Opener, error) {
@@ -59,10 +83,7 @@ func InCluster(namespace string) (Opener, error) {
 	if !roots.AppendCertsFromPEM(ca) {
 		return nil, errors.New("invalid Kubernetes CA")
 	}
-	dialer := websocket.Dialer{
-		Subprotocols: []string{channelProtocol}, HandshakeTimeout: 10 * time.Second,
-		TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12},
-	}
+	dialer := kubeDialer(roots)
 	base := "wss://" + net.JoinHostPort(host, port) + "/api/v1/namespaces/" + url.PathEscape(namespace) + "/pods/"
 	return func(ctx context.Context, command PodCommand) (Socket, error) {
 		token, err := os.ReadFile(filepath.Join(serviceAccount, "token"))
