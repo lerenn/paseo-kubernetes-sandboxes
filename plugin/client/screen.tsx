@@ -199,7 +199,7 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
           if (current) setRows(workspaces);
         }, () => {
           if (current) setRows((previous) => previous?.map((row) => ({
-            ...row, sandbox: "unknown", setup: undefined, checkout: undefined,
+            ...row, sandbox: "unknown", sandboxLookupError: undefined, setup: undefined, checkout: undefined,
           })) ?? null);
         }).finally(() => { if (current) poll(); });
       }, 5_000);

@@ -1,10 +1,10 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import {
   usePaseo, useRpc, useSettings, type PluginWorkspaceRowBadgeItemProps,
 } from "@getpaseo/plugin/client";
 import { WorkspaceRowBadge } from "@getpaseo/plugin/client/ui";
-import { displayLabel, executionOptions, workspaceLaunchStatus } from "../shared/contracts.js";
+import { displayLabel, executionOptions, workspaceLaunchStatus, type WorkspaceProgress } from "../shared/contracts.js";
 import { launchLabel } from "./worktree-setup.js";
 import { sandboxRestarts } from "../shared/contracts.js";
 import { createRestartPoller, type Restart } from "./restart-poller.js";
@@ -30,6 +30,9 @@ function restartPoller(hostId: string): HostPoller {
 }
 
 const profileBadgeIcon = { svg: kubernetesIcon.svg.replace('stroke="currentColor"', 'stroke="#326CE5"') };
+
+const statusPollIntervalMs = 5_000;
+type BadgeProgress = WorkspaceProgress & { reconnectUntil?: number };
 
 export function SandboxWorkspaceBadge({ host, workspaceId }: PluginWorkspaceRowBadgeItemProps) {
   const settings = useSettings(sandboxSettings);
@@ -63,14 +66,32 @@ export function SandboxWorkspaceBadge({ host, workspaceId }: PluginWorkspaceRowB
   const connectionId = route?.connectionId;
   const profileId = route?.profile;
   const readProgress = useRpc(workspaceLaunchStatus);
-  const progress = useQuery({
-    queryKey: ["sandbox-launch", host.id, workspaceId, revision],
-    queryFn: () => readProgress({ workspaceId }),
+  const queryClient = useQueryClient();
+  const statusKey = ["sandbox-launch", host.id, workspaceId, revision, connectionId, profileId, route?.privileged];
+  const progress = useQuery<BadgeProgress>({
+    queryKey: statusKey,
+    queryFn: async () => {
+      const current = await readProgress({ workspaceId });
+      const previous = queryClient.getQueryData<BadgeProgress>(statusKey);
+      // The next regular poll confirms the failure. Continuing failures never renew the window.
+      if (current.sandboxLookupError === "transient" && previous?.sandboxLookupError !== "transient") {
+        return { ...current, reconnectUntil: Date.now() + 2 * statusPollIntervalMs };
+      }
+      return current;
+    },
     enabled: Boolean(profileId),
-    refetchInterval: 5_000,
+    refetchInterval: statusPollIntervalMs,
     retry: false,
   });
-  const phase = progress.isError ? undefined : launchLabel(progress.data);
+  const reconnectUntil = progress.data?.reconnectUntil;
+  const [expiredReconnect, setExpiredReconnect] = useState<number>();
+  useEffect(() => {
+    if (reconnectUntil === undefined || progress.isError) return;
+    const timer = setTimeout(() => setExpiredReconnect(reconnectUntil), Math.max(0, reconnectUntil - Date.now()));
+    return () => clearTimeout(timer);
+  }, [reconnectUntil, progress.isError]);
+  const reconnecting = reconnectUntil !== undefined && reconnectUntil !== expiredReconnect && Date.now() < reconnectUntil;
+  const phase = launchLabel(progress.isError ? { sandbox: "unknown" } : progress.data, reconnecting);
   const [label, setLabel] = useState<{ key: string; value: string; privileged: boolean }>();
   const key = JSON.stringify([host.id, revision, connectionId, profileId, route?.privileged]);
   const privileged = route?.privileged;

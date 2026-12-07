@@ -99,6 +99,7 @@ export const checkoutState = z.enum(["moving", "failed"]);
 export const workspaceProgress = z.object({
   checkout: checkoutState.optional(),
   sandbox: sandboxState,
+  sandboxLookupError: z.enum(["transient", "unauthorized", "controller-draining"]).optional(),
   setup: z.lazy(() => workspaceSetup).optional(),
 });
 export type WorkspaceProgress = z.infer<typeof workspaceProgress>;
