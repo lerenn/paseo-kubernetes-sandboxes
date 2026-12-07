@@ -90,9 +90,9 @@ func (c *Controller) reportPod(pod *leadership.SandboxPod, reason, detail, actio
 	c.event(pod, event, "Deleted: "+description+". Reason: "+reason+".", "Normal")
 }
 
-func (c *Controller) reportCold(call Request, workspace, summary string) {
+func (c *Controller) reportCold(call Request, workspace, summary, outcome string) {
 	fmt.Println(string(wireJSON(map[string]string{
-		"msg": "cold start: " + summary, "action": "cold-start", "principal": call.Principal, "profile": call.Profile, "workspace": workspace, "summary": summary,
+		"msg": "cold start: " + summary, "action": "cold-start", "principal": call.Principal, "profile": call.Profile, "workspace": workspace, "summary": summary, "reason": outcome,
 	})))
 	c.event(nil, "ColdStart", fmt.Sprintf("Workspace %s (profile %s) started cold: %s.", workspace, call.Profile, summary), "Normal")
 }

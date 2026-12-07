@@ -16,6 +16,7 @@ type claimLookup struct {
 	warmClient
 	standbyErr, recheckErr error
 	assigned               *leadership.SandboxPod
+	standbys               []leadership.SandboxPod
 	selectors              []string
 }
 
@@ -25,7 +26,7 @@ func (l *claimLookup) ListSandboxPods(_ context.Context, selector string) ([]lea
 	case 1:
 		return nil, nil
 	case 2:
-		return nil, l.standbyErr
+		return l.standbys, l.standbyErr
 	case 3:
 		if l.assigned != nil {
 			return []leadership.SandboxPod{*l.assigned}, nil
@@ -61,7 +62,7 @@ func TestWarmStandbyLookupFailureRechecksAssignment(t *testing.T) {
 			controller := &Controller{writers: writerManager{serviceName: "service", serviceUID: "owner"}}
 			pool := &warmPool{client: lookup, controller: controller, inventory: make(map[string]*warmInventory)}
 			pool.set(&warmInventory{principal: principal, name: profile, until: time.Now().Add(time.Minute)})
-			pod, cold, err := pool.claim(context.Background(), Request{Principal: principal, Profile: profile}, controllerProfile{}, workspace, podManifest{}, "")
+			pod, cold, _, err := pool.claim(context.Background(), Request{Principal: principal, Profile: profile}, controllerProfile{}, workspace, podManifest{}, "")
 			if !errors.Is(err, tc.err) || cold != tc.cold {
 				t.Fatalf("claim = %+v, %q, %v; want %q and %v", pod, cold, err, tc.cold, tc.err)
 			}
@@ -104,14 +105,14 @@ func TestWarmClaimRequiresReadyPodAndMatchingPublishedSubmoduleMounts(t *testing
 	}
 	withModules := strings.Join(submodules, ",")
 	for _, tc := range []struct {
-		name, actual, staged, want, cold string
-		ready, claim                     bool
+		name, actual, staged, want, cold, outcome string
+		ready, claim                              bool
 	}{
-		{name: "ready 46 matches 46", actual: withModules, staged: withModules, want: withModules, ready: true, claim: true},
-		{name: "starting 46 matches 46", actual: withModules, staged: withModules, want: withModules, cold: "the matching warm pod is still starting"},
-		{name: "ready zero cannot supply 46", staged: withModules, want: withModules, ready: true, cold: "the warm pod was built with other submodule mounts"},
-		{name: "stale pod matching old launch is rejected", staged: withModules, ready: true, cold: "the warm pod was built with other submodule mounts"},
-		{name: "ready fixture without submodules", ready: true, claim: true},
+		{name: "ready 46 matches 46", actual: withModules, staged: withModules, want: withModules, ready: true, claim: true, outcome: "hit"},
+		{name: "starting 46 matches 46", actual: withModules, staged: withModules, want: withModules, cold: "the matching warm pod is still starting", outcome: "empty"},
+		{name: "ready zero cannot supply 46", staged: withModules, want: withModules, ready: true, cold: "the warm pod was built with other submodule mounts", outcome: "incompatible"},
+		{name: "stale pod matching old launch is rejected", staged: withModules, ready: true, cold: "the warm pod was built with other submodule mounts", outcome: "incompatible"},
+		{name: "ready fixture without submodules", ready: true, claim: true, outcome: "hit"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			manifest := func(subs string) podManifest {
@@ -138,10 +139,60 @@ func TestWarmClaimRequiresReadyPodAndMatchingPublishedSubmoduleMounts(t *testing
 			lookup.pod.Metadata.Annotations = manifest(tc.actual).annotations
 			revision, _, _ := pool.revision(inventory, "")
 			lookup.pod.Metadata.Annotations[poolRevision] = revision
-			pod, cold, err := pool.claim(context.Background(), Request{Principal: principal, Profile: profile},
+			pod, cold, outcome, err := pool.claim(context.Background(), Request{Principal: principal, Profile: profile},
 				controllerProfile{}, workspace, manifest(tc.want), "")
-			if err != nil || (pod != nil) != tc.claim || (lookup.claims == 1) != tc.claim || cold != tc.cold {
-				t.Fatalf("claim = (%v, %q, %v), assignments = %d", pod != nil, cold, err, lookup.claims)
+			if err != nil || (pod != nil) != tc.claim || (lookup.claims == 1) != tc.claim || cold != tc.cold || outcome != tc.outcome {
+				t.Fatalf("claim = (%v, %q, %q, %v), assignments = %d", pod != nil, cold, outcome, err, lookup.claims)
+			}
+		})
+	}
+}
+
+func TestWarmMissSeparatesCapacityAndMountCompatibility(t *testing.T) {
+	const principal, profile, workspace, reservationName = "person", "standard", "workspace", "reservation"
+	desired := podManifest{annotations: map[string]string{
+		worktreeAnnotation: "/worktrees/current", repositoryAnnotation: "/repo/.git",
+		gitLayoutAnnotation: "linked", gitAdminAnnotation: "worktrees/current",
+		sshAnnotation: "[]", submodulesAnnotation: "[]",
+	}}
+	for _, tc := range []struct {
+		name      string
+		standby   bool
+		otherPath bool
+		outcome   string
+	}{
+		{name: "empty", outcome: "empty"},
+		{name: "different checkout", standby: true, otherPath: true, outcome: "empty"},
+		{name: "same checkout with other mounts", standby: true, outcome: "incompatible"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lookup := &claimLookup{}
+			if tc.standby {
+				pod := leadership.SandboxPod{}
+				pod.Metadata.Owners = []leadership.Owner{{UID: "owner"}}
+				pod.Metadata.Labels = map[string]string{
+					managedLabel: managedBy, instanceLabel: "service", principalLabel: principal, reservationLabel: reservationName,
+				}
+				pod.Metadata.Annotations = map[string]string{}
+				for key, value := range desired.annotations {
+					pod.Metadata.Annotations[key] = value
+				}
+				pod.Metadata.Annotations[submodulesAnnotation] = "different"
+				if tc.otherPath {
+					pod.Metadata.Annotations[worktreeAnnotation] = "/worktrees/other"
+				}
+				lookup.standbys = []leadership.SandboxPod{pod}
+			}
+			controller := &Controller{
+				writers: writerManager{serviceName: "service", serviceUID: "owner"},
+			}
+			pool := &warmPool{client: lookup, controller: controller, inventory: make(map[string]*warmInventory)}
+			pool.set(&warmInventory{principal: principal, name: profile, until: time.Now().Add(time.Minute),
+				reservations: []reservation{{id: reservationName}}})
+			_, _, outcome, err := pool.claim(context.Background(), Request{Principal: principal, Profile: profile},
+				controllerProfile{}, workspace, desired, "")
+			if err != nil || outcome != tc.outcome {
+				t.Fatalf("outcome = %q, err = %v; want %q", outcome, err, tc.outcome)
 			}
 		})
 	}

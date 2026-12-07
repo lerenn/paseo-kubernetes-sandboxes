@@ -4,6 +4,7 @@ import { ensureSandbox, getSandbox, keptFailure, profiles, stopSandbox, type San
 import { credentialRevision } from "./provider-files.js";
 import { syncCredentialMirror } from "./credential-mirror.js";
 import { resolveRepo, type RepoInfo } from "./repo.js";
+import type { WarmOutcome } from "./warm-sizing.js";
 import { buildWrap, forwardableEnv, type Wrap } from "./launch.js";
 
 export type HookDeps = {
@@ -31,6 +32,7 @@ export type HookDeps = {
   // A launch was refused because the replacement pod crashed too and was kept.
   crashKept?: (workspaceId: string, failure: SandboxFailure) => void;
   // The controller started (or confirmed) the sandbox for this launch.
+  warmLaunch?: (connectionId: string, profile: string, workspaceId: string, gitDir: string, outcome: WarmOutcome) => void;
   ensured?: (workspaceId: string) => void;
 };
 
@@ -115,7 +117,14 @@ export async function wrapFor(deps: HookDeps, input: LaunchInput): Promise<Wrap 
       const ensure = () => (deps.ensure ?? ensureSandbox)(
         privileged === undefined ? target : { ...target, privileged },
         input.workspaceId!, { root: repo.root, gitDir: repo.gitDir, git: repo.git, ...(ssh && { ssh }) },
-        { timeoutMs: deadline - Date.now(), ...(revision ? { credentialRevision: revision } : {}) },
+        {
+          timeoutMs: deadline - Date.now(), ...(revision ? { credentialRevision: revision } : {}),
+          ...(repo.gitDir && deps.warmLaunch && {
+            onStart: ({ warmOutcome }: SandboxStart) => {
+              if (warmOutcome) deps.warmLaunch?.(connection.id, workspace.profile!, input.workspaceId!, repo.gitDir!, warmOutcome);
+            },
+          }),
+        },
       );
       const logCold = (start: Awaited<ReturnType<typeof ensure>>) => {
         if (start?.replaced) deps.restarted?.(input.workspaceId!, start.replaced);

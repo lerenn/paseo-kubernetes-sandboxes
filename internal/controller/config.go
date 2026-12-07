@@ -46,9 +46,13 @@ func loadProfiles(raw map[string]json.RawMessage, owner leadership.Metadata, rel
 			return nil, 0, err
 		}
 		profileRevision, settingsRevision := profile.Revisions()
+		warmCount := profile.WarmPoolCount
+		if profile.WarmPoolSizing != nil {
+			warmCount = *profile.WarmPoolSizing.Max
+		}
 		profiles[name] = controllerProfile{
 			info: profile.Info(name), requiredMounts: required,
-			idle: idle, docker: profile.Privileged(), warmCount: profile.WarmPoolCount, immediate: profile.ProfileChange == "immediate",
+			idle: idle, docker: profile.Privileged(), warmCount: warmCount, dynamicWarm: profile.WarmPoolSizing != nil, immediate: profile.ProfileChange == "immediate",
 			settingsRevision: settingsRevision, profileRevision: profileRevision, mappings: storage.Mappings(), optional: approvedMounts(optional),
 			build: func(podName, principal string, request map[string]json.RawMessage, optional []mountMapping) (podManifest, error) {
 				selected := make([]podspec.Mount, 0, len(optional))

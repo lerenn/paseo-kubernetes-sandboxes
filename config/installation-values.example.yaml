@@ -95,6 +95,10 @@ controllers:
     # optionalMounts or sidecars.
     profile:
       id: standard
+      # Opt in to dynamic warm capacity for Standard. The fixed warmPoolCount remains the fallback.
+      # warmPoolSizing:
+      #   min: 1
+      #   max: 6
       label: Pod
       description: A plain workspace pod
       container:

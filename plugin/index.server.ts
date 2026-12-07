@@ -182,12 +182,12 @@ export default function contribute(server: PluginServerContext) {
       const config = await configuration();
       const id = input.workspaceId;
       if (config.workspaces.some((workspace) => workspace.id === id) || config.localWorkspaces.includes(id)) {
-        return await wrapFor({ configuration: async () => config, ...options, restarted, crashKept, ensured }, input);
+        return await wrapFor({ configuration: async () => config, ...options, restarted, crashKept, ensured, warmLaunch: planner.launch }, input);
       }
       const workspace = await paseo.workspaces.ref(id).refresh();
       if (!workspace) throw new Error("Kubernetes Sandbox could not read the workspace execution route.");
       const effective = withWorkspaceExecution(config, [workspace]);
-      return await wrapFor({ configuration: async () => effective, ...options, restarted, crashKept, ensured }, input);
+      return await wrapFor({ configuration: async () => effective, ...options, restarted, crashKept, ensured, warmLaunch: planner.launch }, input);
     } finally {
       routingOperations--;
     }

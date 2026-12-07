@@ -22,6 +22,25 @@ test -z "$(yq 'select(.kind == "Deployment" and .metadata.annotations."paseo.dev
 config < "$dir/enabled" | yq -e '.profiles.standard.warmPoolCount == 2' - > /dev/null
 config < "$dir/default" | yq -e '.profiles.standard | has("warmPoolCount") | not' - > /dev/null
 
+render --set controller.profile.warmPoolCount=2 \
+  --set-json 'controller.profile.warmPoolSizing={"min":1,"max":6}' > "$dir/dynamic"
+config < "$dir/dynamic" | yq -e '.profiles.standard.warmPoolCount == 2' - > /dev/null
+config < "$dir/dynamic" | yq -e '.profiles.standard.warmPoolSizing.min == 1' - > /dev/null
+config < "$dir/dynamic" | yq -e '.profiles.standard.warmPoolSizing.max == 6' - > /dev/null
+for invalid in '{"min":0,"max":6}' '{"min":7,"max":6}' '{"min":1,"max":65}' '{"min":1}' '{"min":"1","max":6}' null; do
+  if render --set-json "controller.profile.warmPoolSizing=$invalid" > "$dir/invalid" 2>&1; then
+    echo "Unexpectedly accepted warmPoolSizing=$invalid" >&2
+    exit 1
+  fi
+  grep -Fq 'warmPoolSizing' "$dir/invalid"
+done
+if scripts/helm-installation config/installation-values.example.yaml docker template docker "$chart" \
+  --set-json 'controller.profile.warmPoolSizing={"min":1,"max":6}' > "$dir/invalid" 2>&1; then
+  echo "Unexpectedly accepted warmPoolSizing for Docker" >&2
+  exit 1
+fi
+grep -Fq 'warmPoolSizing is available on the standard profile' "$dir/invalid"
+
 # Docker accepts a positive count together with chart-generated admission.
 scripts/helm-installation config/installation-values.example.yaml docker template docker "$chart" \
   --set controller.profile.warmPoolCount=1 > "$dir/docker"

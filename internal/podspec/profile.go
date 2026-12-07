@@ -93,6 +93,11 @@ func (s *Sessions) Mappings() []sessionstorage.Mapping {
 	return result
 }
 
+type WarmPoolSizing struct {
+	Min *int `json:"min"`
+	Max *int `json:"max"`
+}
+
 type Profile struct {
 	Image                  string           `json:"image"`
 	Label                  string           `json:"label"`
@@ -100,6 +105,7 @@ type Profile struct {
 	AppendPrivilegedSuffix *bool            `json:"appendPrivilegedSuffix"`
 	IdleMinutes            *int             `json:"idleMinutes"`
 	WarmPoolCount          int              `json:"warmPoolCount"`
+	WarmPoolSizing         *WarmPoolSizing  `json:"warmPoolSizing"`
 	ProfileChange          string           `json:"profileChange"`
 	Worktree               Volume           `json:"worktree"`
 	Repository             *Volume          `json:"repository"`
@@ -281,7 +287,7 @@ func DecodeProfile(id string, input json.RawMessage) (Profile, error) {
 		return p, err
 	}
 	for _, key := range []string{"label", "description", "idleMinutes", "appendPrivilegedSuffix", "profileChange",
-		"warmPoolCount", "sharedHome", "ssh", "optionalMounts", "sessionPersistence", "mcpRelay"} {
+		"warmPoolCount", "warmPoolSizing", "sharedHome", "ssh", "optionalMounts", "sessionPersistence", "mcpRelay"} {
 		if bytes.Equal(fields[key], []byte("null")) {
 			return p, fmt.Errorf("profile %s cannot be null", key)
 		}
@@ -304,6 +310,13 @@ func DecodeProfile(id string, input json.RawMessage) (Profile, error) {
 	if (p.IdleMinutes != nil && *p.IdleMinutes < 0) || p.WarmPoolCount < 0 || p.WarmPoolCount > 64 {
 		return p, errors.New("idleMinutes and warmPoolCount must be within their supported ranges")
 	}
+	if sizing := p.WarmPoolSizing; sizing != nil {
+		if strict(fields["warmPoolSizing"], sizing) != nil || id != "standard" || sizing.Min == nil || sizing.Max == nil ||
+			*sizing.Min < 1 || *sizing.Min > *sizing.Max || *sizing.Max > 64 {
+			return p, errors.New("warmPoolSizing requires the standard profile and integer bounds 1 <= min <= max <= 64")
+		}
+	}
+
 	if p.Docker != nil {
 		var docker map[string]json.RawMessage
 		if err := json.Unmarshal(fields["docker"], &docker); err != nil {
@@ -705,8 +718,13 @@ func (p Profile) Info(id string) Object {
 	if p.SSH != nil {
 		result["ssh"] = Object{"path": p.SSH.Path, "hosts": p.SSH.Hosts}
 	}
-	if p.WarmPoolCount > 0 {
-		result["warmPoolCount"] = p.WarmPoolCount
+	warmCount := p.WarmPoolCount
+	if sizing := p.WarmPoolSizing; sizing != nil {
+		warmCount = min(*sizing.Max, max(*sizing.Min, warmCount))
+		result["warmPoolSizing"] = sizing
+	}
+	if warmCount > 0 {
+		result["warmPoolCount"] = warmCount
 	}
 	return result
 }

@@ -777,6 +777,20 @@ listener is reachable.
 For pre-0.5 clone-mode workspaces, preserve pod-local changes and move the checkout to shared storage before enabling launches. Inventory earlier pods, RBAC, SSH Secrets and per-sandbox PVCs before removal.
 
 ## Warm pods and prepared checkouts
+
+Standard can opt in to dynamic sizing with `controller.profile.warmPoolSizing: {min: 1, max: 6}`.
+Both bounds are required and must be integers with `1 <= min <= max <= 64`. Omit the setting for
+fixed sizing. Until the plugin has a complete lead-time sample, it uses `warmPoolCount` within the bounds.
+
+The plugin multiplies the rate of unique eligible workspace launches over five minutes by the p90 lead
+time, rounds up, and clamps to the bounds. A lead-time sample starts before preparing a checkout and
+ends when the controller first acknowledges its pod is Ready. Samples expire after 30 minutes. Ready
+and preparing slots count toward capacity. The plugin grows on the next reconciliation and requires
+two minutes of sustained lower demand before shrinking. Warm hits and empty-pool misses for recent
+targets count toward demand. Incompatible mounts and unavailable inventories are reported separately
+in controller cold-start logs. The daemon logs changes to the target, the eligible launch count, and
+the measured p90.
+
 <a name="warm-pods"></a><a name="prepared-checkouts"></a>
 
 Every profile, Standard or Docker, uses one lifecycle:

@@ -369,35 +369,41 @@ func (w *warmPool) publish(ctx context.Context, call Request, profile controller
 	return map[string]any{"reservations": result}, nil
 }
 
-func (w *warmPool) claim(ctx context.Context, call Request, profile controllerProfile, workspace string, desired podManifest, credential string) (*leadership.SandboxPod, string, error) {
+func (w *warmPool) claim(ctx context.Context, call Request, profile controllerProfile, workspace string, desired podManifest, credential string) (*leadership.SandboxPod, string, string, error) {
 	release, err := w.controller.profileLocks.acquire(ctx, profileKey(call.Principal, call.Profile))
 	if err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
 	defer release()
 	existing, err := w.assigned(ctx, call.Principal, workspace)
 	if err != nil {
-		return w.recoverClaim(ctx, call.Principal, workspace, err)
+		pod, summary, err := w.recoverClaim(ctx, call.Principal, workspace, err)
+		return pod, summary, "unavailable", err
 	}
 	if existing != nil {
-		return existing, "", nil
+		return existing, "", "", nil
 	}
 	current := w.item(call.Principal, call.Profile)
 	switch {
 	case current == nil:
-		return nil, "the Paseo daemon has not published a warm pool since the controller started", nil
+		return nil, "the Paseo daemon has not published a warm pool since the controller started", "unavailable", nil
 	case current.invalid != "":
-		return nil, "the Paseo daemon published an invalid warm pool (" + current.invalid + ")", nil
+		return nil, "the Paseo daemon published an invalid warm pool (" + current.invalid + ")", "unavailable", nil
 	case !current.until.After(time.Now()):
-		return nil, "the Paseo daemon has not refreshed its warm pool recently", nil
+		return nil, "the Paseo daemon has not refreshed its warm pool recently", "unavailable", nil
 	}
 	rev, components, _ := w.revision(current, credential)
 	pods, err := w.list(ctx, call.Principal, poolLabel+"="+call.Profile+",!"+assignmentLabel)
 	if err != nil {
-		return w.recoverClaim(ctx, call.Principal, workspace, err)
+		pod, summary, err := w.recoverClaim(ctx, call.Principal, workspace, err)
+		return pod, summary, "unavailable", err
 	}
 	summary := "no warm pod was available for this profile"
 	own := ""
+	outcome := "empty"
+	if credential != "" && credential != current.credential {
+		outcome = "incompatible"
+	}
 	for _, pod := range pods {
 		if !w.controller.writers.owns(&pod, call.Principal) {
 			continue
@@ -418,8 +424,13 @@ func (w *warmPool) claim(ctx context.Context, call Request, profile controllerPr
 			for _, field := range fields {
 				onlyFlexible = onlyFlexible && (field == "ssh-files" || field == "git-submodules")
 			}
-			if onlyFlexible && own == "" {
-				own = warmMiss(problem)
+			if onlyFlexible {
+				if problem.Reason == "checkout-mismatch" || problem.Reason == "revision-mismatch" {
+					outcome = "incompatible"
+				}
+				if own == "" {
+					own = warmMiss(problem)
+				}
 			}
 			w.controller.reportPod(&pod, problem.Reason, problem.Detail, "skipped")
 			continue
@@ -430,18 +441,19 @@ func (w *warmPool) claim(ctx context.Context, call Request, profile controllerPr
 		}
 		claimed, err := w.client.ClaimSandbox(ctx, &pod, map[string]string{assignmentLabel: workspace}, nil)
 		if err == nil && claimed != nil {
-			return claimed, "", nil
+			return claimed, "", "hit", nil
 		}
 		if errors.Is(err, leadership.ErrConflict) || (err == nil && claimed == nil) {
 			own = "another launch claimed the warm pod"
 			continue
 		}
-		return w.recoverClaim(ctx, call.Principal, workspace, err)
+		pod, summary, err := w.recoverClaim(ctx, call.Principal, workspace, err)
+		return pod, summary, "unavailable", err
 	}
 	if own != "" {
 		summary = own
 	}
-	return nil, summary, nil
+	return nil, summary, outcome, nil
 }
 
 // A failed warm lookup or PATCH can leave an assignment that already landed.

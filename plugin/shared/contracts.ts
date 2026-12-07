@@ -25,6 +25,8 @@ export const sandboxProfile = z.object({
   }).optional().catch(undefined),
   description: z.string().trim().min(1).max(200).regex(/^[^\p{Cc}]*$/u).optional().catch(undefined),
   privileged: z.boolean(),
+  warmPoolSizing: z.object({ min: z.number().int().min(1), max: z.number().int().max(64) })
+    .refine(({ min, max }) => min <= max).optional(),
   warmPoolCount: z.number().int().positive().optional(),
   resources: z.array(z.object({
     kind: z.enum(["main", "sidecar", "init"]),
