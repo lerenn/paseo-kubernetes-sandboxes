@@ -62,27 +62,40 @@ export function WorktreeSetupCard({ theme, entries, disabled, onSave }: {
   const result = draft && parseEntry(draft);
   return (
     <Card theme={theme} icon="Terminal" title="Worktree setup"
-      description="A command run once in each new workspace of a repository, before anything runs in its sandbox.">
-      <Text accessibilityRole="alert" style={[text, { color: theme.colors.statusWarning }]}>
-        This runs repository code on the daemon, outside any sandbox, with the daemon user's Git credentials. It runs only on a base in the history of origin's base branches (protect them), after checking every file against that commit, because sandboxes can write the repository's branches and objects. "*" accepts any commit origin serves, including ones a sandbox pushed.
-      </Text>
+      description="Run a command once per new workspace, before the sandbox starts."
+      headerActions={!draft && (
+        <Button theme={theme} label="Add setup" icon="Plus" primary disabled={disabled || entries.length >= 50}
+          onPress={() => setDraft({ repository: "", command: "", profiles: "", timeout: "600", baseBranches: "" })} />
+      )}>
+      <View style={{ borderLeftWidth: 3, borderColor: theme.colors.statusWarning, paddingLeft: 12, gap: 6 }}>
+        <Text style={[text, { color: theme.colors.statusWarning, fontWeight: "600" }]}>
+          Setup runs on the daemon with its Git credentials.
+        </Text>
+        <Text style={text}>
+          Paseo verifies checkout files against the base commit and requires the commit to come from an allowed origin branch’s history. Protect those branches. A wildcard (*) allows any commit origin serves, including commits pushed by a sandbox.
+        </Text>
+      </View>
       {entries.length === 0 && !draft && <Text style={text}>No worktree setup is configured.</Text>}
       {entries.map((entry, index) => (
-        <View key={`${entry.repository}-${index}`} style={{ gap: 6, borderTopWidth: index ? 1 : 0, borderColor: theme.colors.border, paddingTop: index ? 12 : 0 }}>
-          <Text style={{ color: theme.colors.foreground, fontWeight: "600", fontSize: 14 }}>{entry.repository}</Text>
-          <Text selectable style={[text, { fontFamily: "monospace" }]}>{argvText(entry.command)}</Text>
+        <View key={`${entry.repository}-${index}`} style={{ gap: 10, borderTopWidth: 1, borderColor: theme.colors.border, paddingTop: 16 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+            <Text selectable style={{ flexGrow: 1, flexShrink: 1, color: theme.colors.foreground, fontWeight: "600", fontSize: 14 }}>
+              {entry.repository}
+            </Text>
+            <Button theme={theme} label="Remove" danger accessibilityLabel={`Remove the worktree setup of ${entry.repository}`} disabled={disabled}
+              onPress={() => void onSave(entries.filter((_, i) => i !== index))} />
+          </View>
+          <Text selectable style={[text, { fontFamily: "monospace", backgroundColor: theme.colors.surface2, borderRadius: 8, padding: 10 }]}>
+            {argvText(entry.command)}
+          </Text>
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
             <Badge theme={theme} label={entry.profiles?.length ? `Profiles: ${entry.profiles.join(", ")}` : "All sandbox profiles"} />
-            <Badge theme={theme} label={`Times out after ${entry.timeoutSeconds} s`} />
-            <Badge theme={theme} label={entry.baseBranches?.length ? `Bases from origin's ${entry.baseBranches.join(", ")}` : "Bases from origin's default branch"}
+            <Badge theme={theme} label={`Timeout: ${entry.timeoutSeconds % 60 === 0 ? `${entry.timeoutSeconds / 60} min` : `${entry.timeoutSeconds} s`}`} />
+            <Badge theme={theme} label={entry.baseBranches?.length ? `Base branches: ${entry.baseBranches.join(", ")}` : "Origin’s default branch"}
               tone={entry.baseBranches?.includes("*") ? "warning" : "muted"} />
           </View>
-          <Button theme={theme} label="Remove" accessibilityLabel={`Remove the worktree setup of ${entry.repository}`} disabled={disabled}
-            onPress={() => void onSave(entries.filter((_, i) => i !== index))} />
         </View>
       ))}
-      {!draft && <Button theme={theme} label="Add worktree setup" disabled={disabled || entries.length >= 50}
-        onPress={() => setDraft({ repository: "", command: "", profiles: "", timeout: "600", baseBranches: "" })} />}
       {draft && (
         <View style={{ gap: 12 }}>
           <Field theme={theme} label="Repository" value={draft.repository} disabled={disabled}
