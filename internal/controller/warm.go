@@ -240,6 +240,7 @@ func (w *warmPool) reconcile(ctx context.Context, current *warmInventory) (map[s
 		}
 	}
 	states := map[string]string{}
+	replenishing := false
 	pods, err := w.list(ctx, current.principal, poolLabel+"="+current.name)
 	if err != nil {
 		return nil, err
@@ -253,6 +254,7 @@ func (w *warmPool) reconcile(ctx context.Context, current *warmInventory) (map[s
 		if pod.Metadata.Labels[assignmentLabel] != "" {
 			if found {
 				states[id] = "assigned"
+				replenishing = true
 			}
 			delete(pending, id)
 			continue
@@ -270,6 +272,7 @@ func (w *warmPool) reconcile(ctx context.Context, current *warmInventory) (map[s
 		}
 		if problem == nil {
 			states[id] = "starting"
+			c.observeReadiness(&pod)
 			if podStatus(&pod).Ready {
 				states[id] = "ready"
 			}
@@ -280,9 +283,10 @@ func (w *warmPool) reconcile(ctx context.Context, current *warmInventory) (map[s
 			if errors.Is(err, leadership.ErrConflict) {
 				continue
 			}
+			c.transition(&pod, "pool", "failed", problem.Reason)
 			return nil, err
 		}
-		c.reportPod(&pod, problem.Reason, problem.Detail, "discarded")
+		c.reportPod(&pod, problem.Reason, "discarded")
 		if found {
 			current.discarded[id] = *problem
 		}
@@ -304,13 +308,22 @@ func (w *warmPool) reconcile(ctx context.Context, current *warmInventory) (map[s
 		for field, value := range components {
 			manifest.annotations[field] = value
 		}
-		if _, err := c.createWithSlot(ctx, manifest); err != nil {
+		pod, err := c.createWithSlot(ctx, manifest)
+		if err != nil {
 			return nil, err
+		}
+		if pod != nil {
+			c.transition(pod, "pool", "enqueued", "")
 		}
 		states[entry.id] = "starting"
 		if old, ok := current.discarded[entry.id]; ok {
 			current.replaced[entry.id] = old
+			if pod != nil {
+				c.transition(pod, "pool", "replenished", old.Reason)
+			}
 			delete(current.discarded, entry.id)
+		} else if pod != nil && replenishing {
+			c.transition(pod, "pool", "replenished", "assigned")
 		}
 	}
 	return states, nil
@@ -432,14 +445,13 @@ func (w *warmPool) claim(ctx context.Context, call Request, profile controllerPr
 					own = warmMiss(problem)
 				}
 			}
-			w.controller.reportPod(&pod, problem.Reason, problem.Detail, "skipped")
 			continue
 		}
 		if !podStatus(&pod).Ready {
 			own = "the matching warm pod is still starting"
 			continue
 		}
-		claimed, err := w.client.ClaimSandbox(ctx, &pod, map[string]string{assignmentLabel: workspace}, nil)
+		claimed, err := w.client.ClaimSandbox(ctx, &pod, map[string]string{assignmentLabel: workspace}, launchAnnotations(call.Identity))
 		if err == nil && claimed != nil {
 			return claimed, "", "hit", nil
 		}
@@ -486,7 +498,9 @@ func (w *warmPool) tick(ctx context.Context) error {
 			if w.item(principal, name) == nil {
 				err = w.client.DeleteSandbox(ctx, &pod, true)
 				if err == nil {
-					c.reportPod(&pod, "no-inventory-after-restart", "", "discarded")
+					c.reportPod(&pod, "no-inventory-after-restart", "discarded")
+				} else if !errors.Is(err, leadership.ErrConflict) {
+					c.transition(&pod, "pool", "failed", "no-inventory-after-restart")
 				}
 			}
 			release()

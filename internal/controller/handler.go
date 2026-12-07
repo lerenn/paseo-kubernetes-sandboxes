@@ -22,6 +22,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
+	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/lifecycle"
 )
 
 const (
@@ -59,6 +60,7 @@ type Request struct {
 	Workspace string
 	Profile   string
 	Body      map[string]json.RawMessage
+	Identity  lifecycle.Identity
 }
 
 type Operations interface {
@@ -263,6 +265,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reject(w, http.StatusNotFound, "Unknown endpoint.")
 		return
 	}
+	viaGateway := verifiedGateway(r.TLS, h.principals[principal].GatewayIdentity)
+	if request.Workspace != "" {
+		if viaGateway {
+			request.Identity = lifecycle.Incoming(r.Header)
+		}
+		if request.Identity.WorkspaceKey == "" {
+			request.Identity.WorkspaceKey = lifecycle.WorkspaceKey(request.Workspace)
+		}
+	}
 	if exec {
 		if r.ProtoMajor != 2 {
 			reject(w, http.StatusHTTPVersionNotSupported, "Command streaming requires HTTP/2.")
@@ -288,6 +299,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			reject(w, http.StatusBadRequest, message)
 			return
+		}
+		if request.Workspace != "" && !viaGateway {
+			var launchID string
+			if json.Unmarshal(request.Body["launchId"], &launchID) == nil {
+				request.Identity.LaunchID = (lifecycle.Identity{LaunchID: launchID}).Sanitized().LaunchID
+			}
 		}
 		if path == "/v1/warm-pool" || request.Workspace != "" {
 			if value := request.Body["profile"]; len(bytes.TrimSpace(value)) != 0 {
