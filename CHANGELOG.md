@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.9.4
+
+- Prepare verified submodule checkouts and their mounts before warming Anyshift workspaces.
+- Require Ready pods with matching mount plans before warm assignment.
+
 ## v0.9.3
 
 - Give the sandbox Profile selector the full row width.
