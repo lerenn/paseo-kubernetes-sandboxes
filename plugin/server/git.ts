@@ -2,6 +2,9 @@ import { lstat, mkdir, readFile, readdir, realpath, stat } from "node:fs/promise
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { runSafeGit } from "./safe-git.js";
+import {
+  maxSubmoduleDepth, maxSubmodules, overlapsModuleMetadata, validModuleAdmin, validModuleCheckout, validModulePath,
+} from "./submodule-paths.js";
 
 // The Git layout a launch reports, so the pod mounts the Git paths that would run code as the daemon
 // read-only (internal/podspec), and the checks a launch makes first. Every Git
@@ -52,7 +55,7 @@ const parkDirectory = "paseo-sandbox-reserved";
 
 const inside = (parent: string, path: string) => {
   const rel = relative(parent, path);
-  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+  return rel === "" || (rel !== ".." && !rel.startsWith("../") && !isAbsolute(rel));
 };
 
 // Before a launch or a warm pod. Refuses what would still let a sandbox run code as the daemon, warns
@@ -185,8 +188,6 @@ export async function prepareGitProtection(
 }
 
 export type Submodule = { module: string; admin: string };
-const maxSubmodules = 128;
-const maxSubmoduleDepth = 8;
 
 // The workspace's submodule checkouts that are linked worktrees of repositories under
 // <commonDir>/modules (as a daemon-side worktree setup such as `asdev worktree adopt` makes them),
@@ -196,24 +197,31 @@ const maxSubmoduleDepth = 8;
 export async function discoverSubmodules(root: string, commonDir: string): Promise<(Submodule & { checkout: string })[]> {
   const found: (Submodule & { checkout: string })[] = [];
   const modulesRoot = join(commonDir, "modules");
-  const walk = async (checkout: string, depth: number) => {
-    if (depth > maxSubmoduleDepth) return;
-    const listing = await runSafeGit(tmpdir(), ["config", "--no-includes", "--file", join(checkout, ".gitmodules"), "--get-regexp", "^submodule\\..*\\.path$"],
+  const walk = async (checkout: string, parentGit: string, depth: number) => {
+    if (depth >= maxSubmoduleDepth) return;
+    const moduleFile = join(checkout, ".gitmodules");
+    const metadata = await lstat(moduleFile).catch(() => undefined);
+    if (!metadata?.isFile() || metadata.size > 256 * 1024) return;
+    const listing = await runSafeGit(tmpdir(), ["config", "--no-includes", "--null", "--file", moduleFile, "--get-regexp", "^submodule\\..*\\.path$"],
       { timeoutMs: 10_000 }).catch(() => "");
-    for (const line of listing.split("\n").filter(Boolean)) {
-      const path = line.slice(line.indexOf(" ") + 1);
-      if (isAbsolute(path) || path.split("/").some((part) => part === "" || part === "." || part === "..")) continue;
+    for (const record of listing.split("\0").filter(Boolean)) {
+      const match = /^submodule\.(.+)\.path\n([^\r\n]+)$/.exec(record);
+      if (!match) continue;
+      const name = match[1]!;
+      const path = match[2]!;
+      if (!validModulePath(name) || !validModuleCheckout(path)) continue;
       const directory = join(checkout, path);
       if (await realpath(directory).catch(() => "") !== directory || !inside(root, directory)) continue;
       const pointerFile = await lstat(join(directory, ".git")).catch(() => undefined);
       if (!pointerFile?.isFile()) continue;
       const pointer = /^gitdir:\s*(.+?)\s*$/m.exec(await readFile(join(directory, ".git"), "utf8"))?.[1];
-      if (!pointer || !isAbsolute(pointer) || !inside(modulesRoot, pointer)) continue;
+      if (!pointer || !isAbsolute(pointer) || !inside(modulesRoot, pointer) || await realpath(pointer).catch(() => "") !== pointer) continue;
       const admin = basename(pointer);
       const repository = dirname(dirname(pointer));
-      if (basename(dirname(pointer)) !== "worktrees" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(admin)) continue;
+      if (repository !== join(parentGit, "modules", name) ||
+          basename(dirname(pointer)) !== "worktrees" || !validModuleAdmin(admin)) continue;
       const module = relative(modulesRoot, repository);
-      if (!module || module.split("/").some((part) => !/^[A-Za-z0-9_][A-Za-z0-9._-]*$/.test(part))) continue;
+      if (!validModulePath(module)) continue;
       const back = (await readFile(join(pointer, "gitdir"), "utf8").catch(() => "")).trim();
       const common = (await readFile(join(pointer, "commondir"), "utf8").catch(() => "")).trim();
       if (back !== join(directory, ".git") || !common ||
@@ -224,9 +232,13 @@ export async function discoverSubmodules(root: string, commonDir: string): Promi
         throw new Error(`This workspace has more than ${maxSubmodules} submodule repositories; sandboxes support at most ${maxSubmodules}.`);
       }
       found.push({ module, admin, checkout: directory });
-      await walk(directory, depth + 1);
+      await walk(directory, repository, depth + 1);
     }
   };
-  await walk(root, 0);
+  await walk(root, commonDir, 0);
+  const names = new Set(found.map(({ module }) => module));
+  if (names.size !== found.length || found.some(({ module }) => overlapsModuleMetadata(module, names))) {
+    throw new Error("Overlapping submodule repository metadata.");
+  }
   return found;
 }
