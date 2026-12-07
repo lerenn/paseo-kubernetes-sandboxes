@@ -3,17 +3,19 @@ package controller
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"sync"
 	"time"
 	"unicode/utf16"
 
 	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
+	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/lifecycle"
 )
 
 type notices struct {
-	mu       sync.Mutex
-	failures map[string]bool
-	stuck    map[string]time.Time
+	mu          sync.Mutex
+	transitions map[string]map[transitionKey]string
+	stuck       map[string]time.Time
 }
 
 var discardReasons = map[string]string{
@@ -46,65 +48,125 @@ func (c *Controller) event(pod *leadership.SandboxPod, reason, message, eventTyp
 	}()
 }
 
-func (c *Controller) reportPod(pod *leadership.SandboxPod, reason, detail, action string) {
-	msg := "sandbox deleted"
-	switch action {
-	case "discarded":
-		msg = "warm pod discarded"
-	case "skipped":
-		msg = "warm pod skipped"
-	case "failed":
-		msg = "sandbox failed"
+const (
+	workspaceKeyAnnotation = "paseo.dev/lifecycle-workspace"
+	launchIDAnnotation     = "paseo.dev/lifecycle-launch"
+)
+
+type transitionKey struct{ phase, reason string }
+
+func launchAnnotations(id lifecycle.Identity) map[string]string {
+	id = id.Sanitized()
+	annotations := make(map[string]string, 2)
+	if id.WorkspaceKey != "" {
+		annotations[workspaceKeyAnnotation] = id.WorkspaceKey
 	}
-	profile := pod.Metadata.Labels[poolLabel]
-	if profile == "" {
-		profile = pod.Metadata.Annotations[profileAnnotation]
+	if id.LaunchID != "" {
+		annotations[launchIDAnnotation] = id.LaunchID
 	}
-	record := map[string]string{"msg": msg, "action": action, "pod": pod.Metadata.Name, "profile": profile,
-		"principal": pod.Metadata.Labels[principalLabel], "reason": reason}
-	if reservation := pod.Metadata.Labels[reservationLabel]; reservation != "" {
-		record["reservation"] = reservation
+	return annotations
+}
+
+func podIdentity(pod *leadership.SandboxPod) lifecycle.Identity {
+	if pod == nil {
+		return lifecycle.Identity{}
 	}
-	if detail != "" {
-		record["detail"] = detail
+	return (lifecycle.Identity{
+		WorkspaceKey:  pod.Metadata.Annotations[workspaceKeyAnnotation],
+		LaunchID:      pod.Metadata.Annotations[launchIDAnnotation],
+		ReservationID: pod.Metadata.Labels[reservationLabel],
+		PodUID:        pod.Metadata.UID, Sandbox: pod.Metadata.Name,
+	}).Sanitized()
+}
+
+func controllerEvent(id lifecycle.Identity, phase, outcome, reason string) {
+	lifecycle.Write(lifecycle.Record{Identity: id, Component: "controller", Phase: phase, Outcome: outcome, Reason: reason})
+}
+
+func (n *notices) changed(uid, phase, outcome, reason string) bool {
+	if uid == "" {
+		return false
 	}
-	fmt.Println(string(wireJSON(record)))
-	if action == "skipped" {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.transitions == nil {
+		n.transitions = make(map[string]map[transitionKey]string)
+	}
+	states := n.transitions[uid]
+	if states == nil {
+		states = make(map[transitionKey]string)
+		n.transitions[uid] = states
+	}
+	key := transitionKey{phase: phase, reason: reason}
+	if states[key] == outcome {
+		return false
+	}
+	states[key] = outcome
+	return true
+}
+
+func (c *Controller) transition(pod *leadership.SandboxPod, phase, outcome, reason string) bool {
+	if !c.notices.changed(pod.Metadata.UID, phase, outcome, reason) {
+		return false
+	}
+	controllerEvent(podIdentity(pod), phase, outcome, reason)
+	return true
+}
+
+func (c *Controller) observeReadiness(pod *leadership.SandboxPod) {
+	if pod == nil || pod.Metadata.DeletionTimestamp != nil {
 		return
 	}
-	if action == "failed" {
-		c.event(pod, "SandboxFailed", "Failed: "+detail+". Reason: "+reason+".", "Warning")
+	outcome := "not-ready"
+	if podStatus(pod).Ready {
+		outcome = "ready"
+	}
+	c.transition(pod, "readiness", outcome, "")
+}
+
+var memoryLimit = regexp.MustCompile(`^[0-9]{1,14}(?:[KMGTPE]i?|[kmun])?$`)
+
+func (c *Controller) reportFailure(pod *leadership.SandboxPod, failure *Failure) {
+	if !c.transition(pod, "pod", "failed", "pod-failed") {
 		return
 	}
-	description := discardReasons[reason]
-	if description == "" {
-		description = reason
+	message := "The sandbox pod failed."
+	if (failure.Reason == "OOMKilled" || failure.LikelyOOM) && failure.Container == "main" && memoryLimit.MatchString(failure.Limit) {
+		safe := Failure{Reason: "OOMKilled", Container: "main", Limit: failure.Limit, LikelyOOM: failure.LikelyOOM}
+		message = "Failed: " + safe.describe() + "."
 	}
-	if detail != "" {
-		description += " (" + detail + ")"
-	}
-	event := "SandboxDeleted"
+	c.event(pod, "SandboxFailed", message, "Warning")
+}
+
+func (c *Controller) reportPod(pod *leadership.SandboxPod, reason, action string) {
+	phase, event, outcome := "deletion", "SandboxDeleted", "requested"
 	if action == "discarded" {
-		event = "WarmPodDiscarded"
+		phase, event, outcome = "pool", "WarmPodDiscarded", action
 	}
-	c.event(pod, event, "Deleted: "+description+". Reason: "+reason+".", "Normal")
+	if c.transition(pod, phase, outcome, reason) {
+		c.event(pod, event, "Deletion requested: "+discardReasons[reason]+". Reason: "+reason+".", "Normal")
+	}
 }
 
 func (c *Controller) reportCold(call Request, workspace, summary, outcome string) {
-	fmt.Println(string(wireJSON(map[string]string{
-		"msg": "cold start: " + summary, "action": "cold-start", "principal": call.Principal, "profile": call.Profile, "workspace": workspace, "summary": summary, "reason": outcome,
-	})))
-	c.event(nil, "ColdStart", fmt.Sprintf("Workspace %s (profile %s) started cold: %s.", workspace, call.Profile, summary), "Normal")
-}
-
-func (c *Controller) reportLoopedOnce(pod *leadership.SandboxPod, failure *Failure) {
-	c.notices.mu.Lock()
-	reported := c.notices.failures[pod.Metadata.UID]
-	c.notices.failures[pod.Metadata.UID] = true
-	c.notices.mu.Unlock()
-	if !reported {
-		c.reportPod(pod, "pod-failed", failure.describe()+"; crashed again soon after a restart, so it is kept", "failed")
+	id := call.Identity
+	id.Sandbox = workspace
+	switch summary {
+	case "no warm pod was built for this checkout":
+		outcome = "checkout-mismatch"
+	case "the matching warm pod is still starting":
+		outcome = "pod-starting"
+	default:
+		if outcome == "unavailable" {
+			summary = "the warm pool was unavailable"
+		} else if outcome == "incompatible" {
+			summary = "the warm pod was incompatible"
+		} else {
+			summary = "no matching warm pod was available"
+		}
 	}
+	controllerEvent(id, "warm-claim", "miss", outcome)
+	c.event(nil, "ColdStart", "Workspace started cold: "+summary+".", "Normal")
 }
 
 func (c *Controller) reportStuck(pod *leadership.SandboxPod) {
@@ -113,10 +175,12 @@ func (c *Controller) reportStuck(pod *leadership.SandboxPod) {
 	if seconds == nil {
 		return
 	}
-	message := fmt.Sprintf("Sandbox pod %s (UID %s) for workspace %s has been Terminating for %d minutes, but Kubernetes has not confirmed that its main container stopped. Its session storage stays bound until an administrator confirms the writer is gone. See docs/setup-advanced.md#recover-a-sandbox-stuck-in-terminating.",
-		pod.Metadata.Name, pod.Metadata.UID, slotWorkspace(pod), *seconds/60)
-	fmt.Println(message)
+	message := fmt.Sprintf("This sandbox has been Terminating for %d minutes without confirmed writer termination. Session storage stays bound until the writer is gone. See docs/setup-advanced.md#recover-a-sandbox-stuck-in-terminating.", *seconds/60)
+	c.transition(pod, "termination", "stuck", "writer-unconfirmed")
 	c.notices.mu.Lock()
+	if c.notices.stuck == nil {
+		c.notices.stuck = make(map[string]time.Time)
+	}
 	last := c.notices.stuck[pod.Metadata.UID]
 	if now.Sub(last) >= time.Hour {
 		c.notices.stuck[pod.Metadata.UID] = now
@@ -134,9 +198,9 @@ func (c *Controller) pruneNotices(pods []leadership.SandboxPod) {
 	for _, pod := range pods {
 		live[pod.Metadata.UID] = true
 	}
-	for uid := range c.notices.failures {
+	for uid := range c.notices.transitions {
 		if !live[uid] {
-			delete(c.notices.failures, uid)
+			delete(c.notices.transitions, uid)
 		}
 	}
 	for uid := range c.notices.stuck {

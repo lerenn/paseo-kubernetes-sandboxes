@@ -1,9 +1,15 @@
 package controller
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
+	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/lifecycle"
 )
 
 type memoryJournal struct{ data json.RawMessage }
@@ -21,7 +27,11 @@ func (j *memoryJournal) ClearHandoff() error { j.data = nil; return nil }
 func TestDurableReplacementFence(t *testing.T) {
 	journal := &memoryJournal{}
 	queue := newReplacementQueue(journal)
-	first := replacementItem{Workspace: "workspace-1", PodName: "pod-1", PodUID: "uid-1", Reason: "SandboxUpdated"}
+	first := replacementItem{
+		Workspace: "workspace-1", PodName: "pod-1", PodUID: "uid-1", Reason: "SandboxUpdated",
+		Identity: lifecycle.Identity{WorkspaceKey: lifecycle.WorkspaceKey("Paseo workspace"),
+			LaunchID: "8aa49f2f-5cd9-4c30-94c8-eebcb0228482", PodUID: "4ee05cf3-40c3-4628-9d6c-7a69fc326469"},
+	}
 	second := replacementItem{Workspace: "workspace-2", PodName: "pod-2", PodUID: "uid-2", Reason: "SandboxUpdated"}
 	queue.enqueue(first)
 	state, _, err := queue.run("", nil, func(item replacementItem, started bool, begin func() error) (replacementResult, error) {
@@ -70,5 +80,79 @@ func TestCrashLoopAfterFailedReplacement(t *testing.T) {
 	tracker.replaced("workspace")
 	if !tracker.died("workspace", "fresh", first) {
 		t.Fatal("release replacement should not count as a crash")
+	}
+}
+
+type deletionTestClient struct {
+	sandboxControllerClient
+	pod    *leadership.SandboxPod
+	err    error
+	events chan string
+}
+
+func (c *deletionTestClient) GetSandbox(context.Context, string) (*leadership.SandboxPod, error) {
+	return c.pod, nil
+}
+
+func (c *deletionTestClient) DeleteSandbox(context.Context, *leadership.SandboxPod, bool) error {
+	return c.err
+}
+
+func (c *deletionTestClient) CreateEvent(_ context.Context, _ *leadership.SandboxPod, _, reason, message, _ string) error {
+	c.events <- reason + " " + message
+	return nil
+}
+
+func TestIdleAndStopDeletionReportFailureThenRetry(t *testing.T) {
+	for _, cause := range []string{"idle-timeout", "deleted-by-request"} {
+		t.Run(cause, func(t *testing.T) {
+			ctx := context.Background()
+			call := Request{Principal: "principal", Workspace: "ws"}
+			pod := &leadership.SandboxPod{}
+			pod.Metadata.UID = "4ee05cf3-40c3-4628-9d6c-7a69fc326469"
+			pod.Metadata.Labels = map[string]string{managedLabel: managedBy, instanceLabel: "controller", principalLabel: call.Principal}
+			pod.Metadata.Annotations = map[string]string{profileAnnotation: "standard", workspaceKeyAnnotation: lifecycle.WorkspaceKey(call.Workspace)}
+			pod.Metadata.Owners = []leadership.Owner{{UID: "owner"}}
+			kube := &deletionTestClient{pod: pod, err: errors.New("sensitive-api-overflow"), events: make(chan string, 1)}
+			c := &Controller{
+				client: kube, writers: writerManager{serviceName: "controller", serviceUID: "owner"},
+				profiles:     map[string]controllerProfile{"standard": {idle: time.Minute}},
+				principals:   map[string]Principal{call.Principal: {Profiles: []string{"standard"}}},
+				replacements: newReplacementQueue(&memoryJournal{}), crashes: newCrashTracker(time.Now),
+			}
+			pod.Metadata.Name = c.workspaceName(call)
+			c.activity = map[string]activityEntry{pod.Metadata.Name: {last: time.Now().Add(-2 * time.Minute)}}
+
+			remove := func() error {
+				if cause == "idle-timeout" {
+					return c.sweepOwned(ctx, pod, pod.Metadata.Name, false)
+				}
+				_, err := c.Stop(ctx, call)
+				return err
+			}
+			if err := remove(); !errors.Is(err, kube.err) {
+				t.Fatalf("deletion returned %v, want the backend error", err)
+			}
+			key := transitionKey{phase: "deletion", reason: cause}
+			if got := c.notices.transitions[pod.Metadata.UID][key]; got != "failed" {
+				t.Fatalf("after the failed attempt: %q", got)
+			}
+
+			kube.err = nil
+			if err := remove(); err != nil {
+				t.Fatal(err)
+			}
+			if got := c.notices.transitions[pod.Metadata.UID][key]; got != "requested" {
+				t.Fatalf("after the successful retry: %q", got)
+			}
+			select {
+			case event := <-kube.events:
+				if !strings.HasPrefix(event, "SandboxDeleted ") || !strings.Contains(event, cause) || strings.Contains(event, "sensitive-api-overflow") {
+					t.Fatalf("unexpected Kubernetes Event: %q", event)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("successful deletion did not write a Kubernetes Event")
+			}
+		})
 	}
 }

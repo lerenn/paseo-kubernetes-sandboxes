@@ -51,6 +51,7 @@ type Options struct {
 	Pod, Root, Workspace string
 	Mappings             []sessionstorage.Mapping
 	KeepEnvironment      []string
+	OnExit               func(ExitClass)
 }
 
 type start struct {
@@ -149,9 +150,21 @@ func writeFrame(out io.Writer, kind byte, payload []byte) error {
 	return err
 }
 
+type ExitClass string
+
+const (
+	ExitComplete     ExitClass = "complete"
+	ExitNonzero      ExitClass = "nonzero"
+	ExitDisconnected ExitClass = "disconnected"
+	ExitTransport    ExitClass = "transport"
+	ExitProtocol     ExitClass = "protocol"
+	ExitRejected     ExitClass = "rejected"
+)
+
 type response struct {
 	code    byte
 	message string
+	exit    ExitClass
 }
 
 func parseStatus(payload []byte) response {
@@ -163,24 +176,24 @@ func parseStatus(payload []byte) response {
 		}
 	}
 	if err := json.Unmarshal(payload, &status); err != nil {
-		return response{125, "Unreadable exec status."}
+		return response{125, "Unreadable exec status.", ExitProtocol}
 	}
 	if status.Status == "Success" {
-		return response{}
+		return response{exit: ExitComplete}
 	}
 	for _, cause := range status.Details.Causes {
 		if cause.Reason == "ExitCode" {
 			code, err := strconv.Atoi(cause.Message)
-			if err != nil || code == 0 {
+			if err != nil || code <= 0 {
 				code = 1
 			}
-			return response{code: byte(min(255, code))}
+			return response{code: byte(min(255, code)), exit: ExitNonzero}
 		}
 	}
 	if status.Message == "" {
 		status.Message = "Sandbox exec failed."
 	}
-	return response{125, status.Message}
+	return response{125, status.Message, ExitProtocol}
 }
 
 type Rejection struct {
@@ -258,6 +271,15 @@ func (o Options) input(body io.Reader, socket Socket, pidFile string) error {
 }
 
 func (o Options) Serve(w http.ResponseWriter, r *http.Request) error {
+	exit := ExitRejected
+	defer func() {
+		if o.OnExit != nil {
+			if exit != ExitComplete && exit != ExitNonzero && r.Context().Err() != nil {
+				exit = ExitDisconnected
+			}
+			o.OnExit(exit)
+		}
+	}()
 	controller := http.NewResponseController(w)
 	_ = controller.SetReadDeadline(time.Now().Add(10 * time.Second))
 	kind, payload, err := frame(r.Body)
@@ -303,19 +325,24 @@ func (o Options) Serve(w http.ResponseWriter, r *http.Request) error {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	if err := controller.Flush(); err != nil {
+		exit = ExitDisconnected
 		return nil
 	}
 	finish := func(result response) {
+		exit = result.exit
 		if result.message != "" {
 			if err := writeFrame(w, 2, []byte(result.message+"\n")); err != nil {
+				exit = ExitDisconnected
 				return
 			}
 		}
-		_ = writeFrame(w, 3, []byte{result.code})
+		if err := writeFrame(w, 3, []byte{result.code}); err != nil {
+			exit = ExitDisconnected
+		}
 	}
 	socket, err := o.Open(r.Context(), PodCommand{Pod: o.Pod, Args: args, TTY: spec.TTY, Stdin: true})
 	if err != nil {
-		finish(response{255, "Lost the connection to the sandbox."})
+		finish(response{255, "Lost the connection to the sandbox.", ExitTransport})
 		return nil
 	}
 	defer socket.Close()
@@ -324,7 +351,7 @@ func (o Options) Serve(w http.ResponseWriter, r *http.Request) error {
 	if spec.TTY {
 		if err := socket.Send(4, spec.Size.payload()); err != nil {
 			o.terminate(pidFile)
-			finish(response{255, "Lost the connection to the sandbox."})
+			finish(response{255, "Lost the connection to the sandbox.", ExitTransport})
 			return nil
 		}
 	}
@@ -348,11 +375,13 @@ loop:
 			for len(data) > 0 {
 				size := min(len(data), maxFrame)
 				if err := writeFrame(w, channel, data[:size]); err != nil {
+					exit = ExitDisconnected
 					break loop
 				}
 				data = data[size:]
 			}
 			if err := controller.Flush(); err != nil {
+				exit = ExitDisconnected
 				break loop
 			}
 		case 3:
@@ -366,17 +395,17 @@ loop:
 		return nil
 	}
 	o.terminate(pidFile)
-	if r.Context().Err() != nil {
+	if exit == ExitDisconnected || r.Context().Err() != nil {
 		return nil
 	}
 	select {
 	case err := <-inputErrors:
 		if strings.HasPrefix(err.Error(), "malformed frame:") {
-			finish(response{125, "Malformed frame."})
+			finish(response{125, "Malformed frame.", ExitProtocol})
 			return nil
 		}
 	default:
 	}
-	finish(response{255, "Lost the connection to the sandbox."})
+	finish(response{255, "Lost the connection to the sandbox.", ExitTransport})
 	return nil
 }

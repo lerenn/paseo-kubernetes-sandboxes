@@ -19,6 +19,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/lifecycle"
 )
 
 func TestPolicyAuthenticatesAndScopesRoutes(t *testing.T) {
@@ -180,6 +182,7 @@ func (l *testLeader) EnterMutation(context.Context) (func(), bool) {
 }
 
 func TestGatewayPreservesWorkspaceRouteAndReleasesPermitAtExecAttach(t *testing.T) {
+	const launchID = "8aa49f2f-5cd9-4c30-94c8-eebcb0228482"
 	token := strings.Repeat("X", 43)
 	hash := sha256.Sum256([]byte(token))
 	unprivileged := false
@@ -201,7 +204,11 @@ func TestGatewayPreservesWorkspaceRouteAndReleasesPermitAtExecAttach(t *testing.
 	pending := make(chan struct{})
 	attach := make(chan struct{})
 	var rejectExec atomic.Bool
-	upstream := backendFunc(func(_ context.Context, route Route, method, path string, input io.Reader, contentType string) (*http.Response, error) {
+	execIDs := make(chan string, 2)
+	upstream := backendFunc(func(ctx context.Context, route Route, method, path string, input io.Reader, contentType string) (*http.Response, error) {
+		headers := make(http.Header)
+		lifecycle.Forward(ctx, headers)
+		identity := lifecycle.Incoming(headers)
 		calls <- method + " " + path
 		result := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}}
 		switch path {
@@ -209,11 +216,14 @@ func TestGatewayPreservesWorkspaceRouteAndReleasesPermitAtExecAttach(t *testing.
 			result.Body = io.NopCloser(strings.NewReader(`{"profiles":[{"id":"pod","privileged":false,"label":"Pod"}]}`))
 		case SandboxPath(key, "standard"):
 			if method == http.MethodPut {
+				if identity.WorkspaceKey != lifecycle.WorkspaceKey("repo/feature") || identity.LaunchID != launchID {
+					t.Errorf("missing Gateway launch correlation: %+v", identity)
+				}
 				if stored, err := store.Load(key); err != nil || stored != route.Record {
 					t.Errorf("route was not committed before create: %+v, %v", stored, err)
 				}
 				data, _ := io.ReadAll(input)
-				if strings.Contains(string(data), "untrustedField") || !strings.Contains(string(data), `"profile":"pod"`) {
+				if strings.Contains(string(data), "untrustedField") || strings.Contains(string(data), "launchId") || !strings.Contains(string(data), `"profile":"pod"`) {
 					t.Errorf("unexpected backend payload: %s", data)
 				}
 			}
@@ -222,6 +232,10 @@ func TestGatewayPreservesWorkspaceRouteAndReleasesPermitAtExecAttach(t *testing.
 			if contentType != "application/octet-stream" || route.Principal != "agent" {
 				t.Errorf("unexpected exec route: %+v", route)
 			}
+			if identity.WorkspaceKey != lifecycle.WorkspaceKey("repo/feature") || identity.ExecID == "" || identity.LaunchID != "" {
+				t.Errorf("wrong Gateway exec correlation: %+v", identity)
+			}
+			execIDs <- identity.ExecID
 			if rejectExec.Load() {
 				return nil, fmt.Errorf("test dial failure")
 			}
@@ -251,7 +265,9 @@ func TestGatewayPreservesWorkspaceRouteAndReleasesPermitAtExecAttach(t *testing.
 		return req
 	}
 
-	resp, err := client.Do(makeRequest(http.MethodPut, "/v1/gateway/sandboxes/repo%2Ffeature", `{"profile":"standard","root":"/repo","untrustedField":"no"}`))
+	launch := makeRequest(http.MethodPut, "/v1/gateway/sandboxes/repo%2Ffeature", `{"profile":"standard","root":"/repo","untrustedField":"no","launchId":"`+launchID+`"}`)
+	launch.Header.Set(lifecycle.WorkspaceHeader, lifecycle.WorkspaceKey("forged"))
+	resp, err := client.Do(launch)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -322,6 +338,9 @@ func TestGatewayPreservesWorkspaceRouteAndReleasesPermitAtExecAttach(t *testing.
 	}()
 	select {
 	case <-pending:
+		if first, second := <-execIDs, <-execIDs; first == second {
+			t.Error("Gateway reused an exec ID after failure")
+		}
 	case <-time.After(client.Timeout):
 		close(attach)
 		t.Fatal("exec did not reach the pending relay")

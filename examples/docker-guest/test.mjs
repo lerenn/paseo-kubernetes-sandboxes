@@ -496,8 +496,8 @@ for (const change of [
   Object.assign(changedExecution.spec.containers[1], change);
   dryRun(changedExecution, { denied: policyDenial });
 }
-// A warm pod is created before any workspace exists and may only gain its assignment label, once,
-// from the controller. Spec, annotations, owner references and every other label stay frozen.
+// A warm pod can gain its assignment and lifecycle identifiers on the same controller patch.
+// All other protected metadata stays frozen.
 const warmPod = pod(gitPath);
 warmPod.metadata.name = "sbx-" + "1".repeat(32);
 // The pod-private session slot follows the pod name.
@@ -529,7 +529,20 @@ patchWarm({ metadata: { labels: { "app.kubernetes.io/managed-by": "other" } } },
 patchWarm({ metadata: { labels: { "app.kubernetes.io/instance": null } } }, { denied: updateDenial });
 patchWarm({ metadata: { labels: { "paseo.dev/extra": "x" } } }, { denied: updateDenial });
 patchWarm({ metadata: { labels: { "paseo.dev/assignment": "sbx-" + "2".repeat(32), "topology.example.com/zone": "a" } } });
-patchWarm(assign("sbx-" + "2".repeat(32)), { dryRun: false });
+const correlation = {
+  "paseo.dev/lifecycle-workspace": "c".repeat(64),
+  "paseo.dev/lifecycle-launch": "e8837b8b-7584-4bd5-a772-352500e48cf4",
+};
+const correlatedAssignment = assign("sbx-" + "2".repeat(32));
+correlatedAssignment.metadata.annotations = correlation;
+patchWarm({ metadata: { annotations: correlation } }, { denied: updateDenial });
+patchWarm(correlatedAssignment, { user: "test-author", denied: updateDenial });
+const invalidCorrelation = structuredClone(correlatedAssignment);
+invalidCorrelation.metadata.annotations["paseo.dev/lifecycle-launch"] = "invalid";
+patchWarm(invalidCorrelation, { denied: updateDenial });
+patchWarm(correlatedAssignment, { dryRun: false });
+patchWarm({ metadata: { annotations: { "paseo.dev/lifecycle-workspace": "d".repeat(64) } } }, { denied: updateDenial });
+patchWarm({ metadata: { annotations: { "paseo.dev/lifecycle-launch": null } } }, { denied: updateDenial });
 patchWarm(assign("sbx-" + "3".repeat(32)), { denied: updateDenial });
 patchWarm({ metadata: { labels: { "paseo.dev/assignment": null } } }, { denied: updateDenial });
 kubectl(["--as", identity, "-n", guest, "delete", "pod", warmPod.metadata.name, "--wait=false"]);

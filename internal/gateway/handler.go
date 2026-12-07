@@ -17,6 +17,8 @@ import (
 	"time"
 	"unicode/utf16"
 	"unicode/utf8"
+
+	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/lifecycle"
 )
 
 const rolloutRetryHeader = "X-Paseo-Rollout-Retry"
@@ -323,6 +325,8 @@ func (g *Gateway) sandbox(w http.ResponseWriter, r *http.Request, principal Prin
 		}
 	}
 
+	launchID, _ := stringField(input, "launchId")
+	identity := (lifecycle.Identity{WorkspaceKey: lifecycle.WorkspaceKey(workspace), LaunchID: launchID}).Sanitized()
 	key := WorkspaceKey(principal.Name, workspace)
 	unlock, err := g.lockWorkspace(r.Context(), key)
 	if err != nil {
@@ -373,6 +377,7 @@ func (g *Gateway) sandbox(w http.ResponseWriter, r *http.Request, principal Prin
 			return err
 		}
 		route = desired
+		lifecycle.Write(lifecycle.Record{Identity: identity, Component: "gateway", Phase: "route", Outcome: "assigned"})
 	}
 
 	if route.Alias == "" {
@@ -394,7 +399,7 @@ func (g *Gateway) sandbox(w http.ResponseWriter, r *http.Request, principal Prin
 			sendError(w, http.StatusConflict, "Sandbox profile changed. Reopen the session in Paseo.")
 			return nil
 		}
-		return g.exec(w, r, route, backendPath, func() {
+		return g.exec(w, r, route, backendPath, identity, func() {
 			unlock()
 			release()
 		})
@@ -408,7 +413,7 @@ func (g *Gateway) sandbox(w http.ResponseWriter, r *http.Request, principal Prin
 			data["credentialRevision"] = input["credentialRevision"]
 		}
 	}
-	status, result, err := g.backendJSON(r.Context(), route, r.Method, backendPath, data)
+	status, result, err := g.backendJSON(lifecycle.WithIdentity(r.Context(), identity), route, r.Method, backendPath, data)
 	if err != nil {
 		return err
 	}
@@ -430,15 +435,28 @@ func (g *Gateway) sandbox(w http.ResponseWriter, r *http.Request, principal Prin
 	return nil
 }
 
-func (g *Gateway) exec(w http.ResponseWriter, r *http.Request, route Route, path string, attached func()) error {
-	resp, err := g.upstream.RoundTrip(r.Context(), route, http.MethodPost, path+"/exec", r.Body, "application/octet-stream")
+func (g *Gateway) exec(w http.ResponseWriter, r *http.Request, route Route, path string, identity lifecycle.Identity, attached func()) error {
+	identity.ExecID = lifecycle.NewExecID()
+	started := time.Now()
+	outcome, reason := "failed", "transport"
+	defer func() {
+		if r.Context().Err() != nil {
+			outcome, reason = "failed", "disconnected"
+		}
+		elapsed := time.Since(started).Milliseconds()
+		lifecycle.Write(lifecycle.Record{Identity: identity, Component: "gateway", Phase: "exec", Outcome: outcome, Reason: reason, ElapsedMS: &elapsed})
+	}()
+	lifecycle.Write(lifecycle.Record{Identity: identity, Component: "gateway", Phase: "exec", Outcome: "start"})
+	resp, err := g.upstream.RoundTrip(lifecycle.WithIdentity(r.Context(), identity), route, http.MethodPost, path+"/exec", r.Body, "application/octet-stream")
 	if err != nil {
 		return &backendError{http.StatusServiceUnavailable, "Controller stream unavailable.", false}
 	}
 	defer resp.Body.Close()
 	if !controllerSupportsAPI(resp) {
+		reason = "protocol"
 		return responseVersionError(route, resp)
 	}
+	identity = lifecycle.ExecResponse(resp.Header, identity)
 	contentType := resp.Header.Get("Content-Type")
 	if contentType == "" {
 		contentType = "application/json"
@@ -451,11 +469,17 @@ func (g *Gateway) exec(w http.ResponseWriter, r *http.Request, route Route, path
 	w.WriteHeader(resp.StatusCode)
 	flusher := http.NewResponseController(w)
 	if err := flusher.Flush(); err != nil {
+		reason = "disconnected"
 		panic(http.ErrAbortHandler)
 	}
 	attached()
 	if _, err := io.Copy(flushingWriter{w, flusher}, resp.Body); err != nil {
 		panic(http.ErrAbortHandler)
+	}
+	if resp.StatusCode == http.StatusOK {
+		outcome, reason = "end", "complete"
+	} else {
+		reason = "rejected"
 	}
 	return nil
 }

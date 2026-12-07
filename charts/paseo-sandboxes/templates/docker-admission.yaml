@@ -170,6 +170,14 @@ spec:
             ['worktree', string(variables.workspacePath) + '/.git/' + e, string(variables.workspaceSubPath) + '/.git/' + e, 'rw']) +
           [['worktree', string(variables.workspacePath) + '/.git/refs/replace', string(variables.workspaceSubPath) + '/.git/refs/replace', 'ro']] :
         []
+    - name: assigningWarmPod
+      expression: >-
+        request.operation == 'UPDATE' &&
+        request.userInfo.username == {{ printf "system:serviceaccount:%s:%s" $.Release.Namespace $controller | toJson }} &&
+        has(oldObject.metadata.labels) && 'paseo.dev/pool' in oldObject.metadata.labels &&
+        !('paseo.dev/assignment' in oldObject.metadata.labels) &&
+        has(object.metadata.labels) && 'paseo.dev/assignment' in object.metadata.labels &&
+        object.metadata.labels['paseo.dev/assignment'].matches('^sbx-[0-9a-f]{32}$')
   validations:
     - expression: >-
         (!has(request.subResource) || request.subResource == '') &&
@@ -177,7 +185,10 @@ spec:
           (!object.metadata.name.startsWith('sbx-') ||
             ((!has(object.metadata.annotations) || object.metadata.annotations.all(k, !k.startsWith('paseo.dev/') ||
                 (has(oldObject.metadata.annotations) && k in oldObject.metadata.annotations &&
-                 oldObject.metadata.annotations[k] == object.metadata.annotations[k]))) &&
+                 oldObject.metadata.annotations[k] == object.metadata.annotations[k]) ||
+                (variables.assigningWarmPod && (!has(oldObject.metadata.annotations) || !(k in oldObject.metadata.annotations)) &&
+                 ((k == 'paseo.dev/lifecycle-workspace' && object.metadata.annotations[k].matches('^[a-f0-9]{64}$')) ||
+                  (k == 'paseo.dev/lifecycle-launch' && object.metadata.annotations[k].matches('^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$')))))) &&
              (!has(oldObject.metadata.annotations) || oldObject.metadata.annotations.all(k, !k.startsWith('paseo.dev/') ||
                 (has(object.metadata.annotations) && k in object.metadata.annotations))) &&
              object.metadata.ownerReferences == oldObject.metadata.ownerReferences &&
@@ -189,10 +200,8 @@ spec:
                  object.metadata.labels[k] == oldObject.metadata.labels[k]))) &&
              ((has(oldObject.metadata.labels) && 'paseo.dev/assignment' in oldObject.metadata.labels) ||
               !has(object.metadata.labels) || !('paseo.dev/assignment' in object.metadata.labels) ||
-              (request.userInfo.username == {{ printf "system:serviceaccount:%s:%s" $.Release.Namespace $controller | toJson }} &&
-               has(oldObject.metadata.labels) && 'paseo.dev/pool' in oldObject.metadata.labels &&
-               object.metadata.labels['paseo.dev/assignment'].matches('^sbx-[0-9a-f]{32}$')))))))
-      message: "The Docker guest allows only metadata updates to admitted pods that keep paseo.dev/* and app.kubernetes.io/managed-by and instance unchanged; a warm pod may only gain its workspace assignment once."
+              variables.assigningWarmPod)))))
+      message: "The Docker guest allows only metadata updates to admitted pods that keep paseo.dev/* and app.kubernetes.io/managed-by and instance unchanged; a warm pod may only gain its workspace assignment once, with bounded lifecycle identifiers."
     - expression: >-
         !has(variables.pod.runtimeClassName) &&
         (!has(variables.pod.hostUsers) || variables.pod.hostUsers) &&

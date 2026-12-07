@@ -27,6 +27,7 @@ const sandboxStatus = z.object({
   phase: z.string(),
   ready: z.boolean(),
   deleting: z.boolean(),
+  podUid: z.string().uuid().optional(),
   // The Git metadata layout the pod protects (v0.8.10 and later).
   gitLayout: z.enum(["none", "standalone", "linked"]).optional(),
   // Submodules (module paths under .git/modules) whose Git metadata the pod mounts writable (v0.8.14 and later).
@@ -179,8 +180,8 @@ export async function ensureSandbox(
   c: Connection & { profile: string; privileged?: boolean },
   workspaceId: string,
   paths: { root: string; gitDir: string | null; git: GitLayout; ssh?: string[] },
-  { timeoutMs = 25_000, intervalMs = 1000, credentialRevision, onStart }: { timeoutMs?: number; intervalMs?: number; credentialRevision?: string; onStart?: (start: SandboxStart) => void } = {},
-): Promise<(SandboxStart & { gitSubmodules?: string[] }) | undefined> {
+  { timeoutMs = 25_000, intervalMs = 1000, credentialRevision, launchId, onStart }: { timeoutMs?: number; intervalMs?: number; credentialRevision?: string; launchId?: string; onStart?: (start: SandboxStart) => void } = {},
+): Promise<(SandboxStart & { gitSubmodules?: string[]; podUid?: string }) | undefined> {
   let start: SandboxStart | undefined;
   const deadline = Date.now() + timeoutMs;
   const body = {
@@ -191,6 +192,7 @@ export async function ensureSandbox(
     ...(paths.ssh && { ssh: paths.ssh }),
     // Lets the controller refuse a warm pod built from older provider credentials and start cold.
     ...(credentialRevision ? { credentialRevision } : {}),
+    ...(launchId ? { launchId } : {}),
   };
   for (;;) {
     const remaining = deadline - Date.now();
@@ -214,7 +216,10 @@ export async function ensureSandbox(
           "controllers to v0.8.10 or later, and stop any sandbox started before that.");
       }
       // With the submodules the pod mounts writable, when the controller reports them.
-      return start || sandbox.gitSubmodules ? { ...start, ...(sandbox.gitSubmodules && { gitSubmodules: sandbox.gitSubmodules }) } : undefined;
+      return start || sandbox.gitSubmodules || sandbox.podUid ? { ...start,
+        ...(sandbox.gitSubmodules && { gitSubmodules: sandbox.gitSubmodules }),
+        ...(sandbox.podUid && { podUid: sandbox.podUid }),
+      } : undefined;
     }
     if (Date.now() + intervalMs > deadline) throw new SandboxProvisioningPending();
     await new Promise((r) => setTimeout(r, intervalMs));

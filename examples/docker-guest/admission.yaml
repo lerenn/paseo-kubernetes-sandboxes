@@ -74,17 +74,26 @@ spec:
     - name: subPaths
       expression: >-
         (variables.pod.containers.exists(c, c.name == 'main' && has(c.volumeMounts)) ?
-          variables.pod.containers.filter(c, c.name == 'main')[0].volumeMounts : []).filter(m, m.mountPath.startsWith((string(variables.repositoryPath) + '/modules/'))).map(m, m.mountPath)
+          variables.pod.containers.filter(c, c.name == 'main')[0].volumeMounts : []).filter(m, m.mountPath.startsWith((string(variables.repositoryPath) + '/modules/'))).map(m, m.mountPath.substring(size(string(variables.repositoryPath) + '/modules/')))
+    - name: subNames
+      expression: "variables.submodules.map(e, e.split(':')[0])"
     - name: subBound
       expression: >-
-        ['/objects', '/refs', '/refs/replace', '/commondir', '/gitdir'].all(k, variables.subPaths.filter(p, p.endsWith(k)) ==
-          variables.submodules.map(e, (string(variables.repositoryPath) + '/modules/') + e.split(':')[0] + (k == '/commondir' || k == '/gitdir' ? '/worktrees/' + e.split(':')[1] : '') + k)) &&
-        variables.subPaths.filter(p, p.endsWith('/logs') && !p.contains('/worktrees/')) ==
-          variables.submodules.map(e, (string(variables.repositoryPath) + '/modules/') + e.split(':')[0] + '/logs') &&
-        variables.subPaths.filter(p, p.endsWith('/logs') && p.contains('/worktrees/')) ==
-          variables.submodules.map(e, (string(variables.repositoryPath) + '/modules/') + e.split(':')[0] + '/worktrees/' + e.split(':')[1] + '/logs') &&
-        variables.subPaths.filter(p, p.contains('/worktrees/') && !p.endsWith('/commondir') && !p.endsWith('/gitdir') && !p.endsWith('/logs')) ==
-          variables.submodules.map(e, (string(variables.repositoryPath) + '/modules/') + e.split(':')[0] + '/worktrees/' + e.split(':')[1])
+        variables.submodules.all(e, size(e.split(':')) == 2 &&
+          size(e.split(':')[0]) <= 1024 &&
+          e.split(':')[0].matches('^[A-Za-z0-9._+()@-]([A-Za-z0-9._+() @-]{0,253}[A-Za-z0-9._+()@-])?(/[A-Za-z0-9._+()@-]([A-Za-z0-9._+() @-]{0,253}[A-Za-z0-9._+()@-])?)*$') &&
+          !('/' + e.split(':')[0] + '/').matches('/([.][.]?|[.][gG][iI][tT]|worktrees)/') &&
+          e.split(':')[1].matches('^[A-Za-z0-9._+()@-]([A-Za-z0-9._+() @-]{0,126}[A-Za-z0-9._+()@-])?$') &&
+          !e.split(':')[1].matches('^([.][.]?|[.][gG][iI][tT])$')) &&
+        variables.subNames.all(module, variables.subNames.all(other, !module.startsWith(other + '/') || module.startsWith(other + '/modules/'))) &&
+        ['/objects', '/refs', '/refs/replace', '/logs'].all(k,
+          variables.subPaths.filter(p, !p.contains('/worktrees/') && p.endsWith(k)) ==
+            variables.submodules.map(e, e.split(':')[0] + k)) &&
+        ['/commondir', '/gitdir', '/logs'].all(k,
+          variables.subPaths.filter(p, p.matches('/worktrees/[^/]+' + k + '$')) ==
+            variables.submodules.map(e, e.split(':')[0] + '/worktrees/' + e.split(':')[1] + k)) &&
+        variables.subPaths.filter(p, p.matches('/worktrees/[^/]+$')) ==
+          variables.submodules.map(e, e.split(':')[0] + '/worktrees/' + e.split(':')[1])
     - name: gitMounts
       expression: >-
         variables.gitLayout == 'linked' ?
@@ -106,6 +115,14 @@ spec:
             string(variables.workspacePath).substring(size('/shared/')) + '/.git/' + e, 'rw']) +
           [['worktree', string(variables.workspacePath) + '/.git/refs/replace', string(variables.workspacePath).substring(size('/shared/')) + '/.git/refs/replace', 'ro']] :
         []
+    - name: assigningWarmPod
+      expression: >-
+        request.operation == 'UPDATE' &&
+        request.userInfo.username == 'system:serviceaccount:paseo-docker-guest:paseo-docker-sandbox-controller' &&
+        has(oldObject.metadata.labels) && 'paseo.dev/pool' in oldObject.metadata.labels &&
+        !('paseo.dev/assignment' in oldObject.metadata.labels) &&
+        has(object.metadata.labels) && 'paseo.dev/assignment' in object.metadata.labels &&
+        object.metadata.labels['paseo.dev/assignment'].matches('^sbx-[0-9a-f]{32}$')
   validations:
     - expression: >-
         (!has(request.subResource) || request.subResource == '') &&
@@ -113,7 +130,10 @@ spec:
           (!object.metadata.name.startsWith('sbx-') ||
             ((!has(object.metadata.annotations) || object.metadata.annotations.all(k, !k.startsWith('paseo.dev/') ||
                 (has(oldObject.metadata.annotations) && k in oldObject.metadata.annotations &&
-                 oldObject.metadata.annotations[k] == object.metadata.annotations[k]))) &&
+                 oldObject.metadata.annotations[k] == object.metadata.annotations[k]) ||
+                (variables.assigningWarmPod && (!has(oldObject.metadata.annotations) || !(k in oldObject.metadata.annotations)) &&
+                 ((k == 'paseo.dev/lifecycle-workspace' && object.metadata.annotations[k].matches('^[a-f0-9]{64}$')) ||
+                  (k == 'paseo.dev/lifecycle-launch' && object.metadata.annotations[k].matches('^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$')))))) &&
              (!has(oldObject.metadata.annotations) || oldObject.metadata.annotations.all(k, !k.startsWith('paseo.dev/') ||
                 (has(object.metadata.annotations) && k in object.metadata.annotations))) &&
              object.metadata.ownerReferences == oldObject.metadata.ownerReferences &&
@@ -125,10 +145,8 @@ spec:
                  object.metadata.labels[k] == oldObject.metadata.labels[k]))) &&
              ((has(oldObject.metadata.labels) && 'paseo.dev/assignment' in oldObject.metadata.labels) ||
               !has(object.metadata.labels) || !('paseo.dev/assignment' in object.metadata.labels) ||
-              (request.userInfo.username == 'system:serviceaccount:paseo-docker-guest:paseo-docker-sandbox-controller' &&
-               has(oldObject.metadata.labels) && 'paseo.dev/pool' in oldObject.metadata.labels &&
-               object.metadata.labels['paseo.dev/assignment'].matches('^sbx-[0-9a-f]{32}$')))))))
-      message: "The Docker guest allows only metadata updates to admitted pods that keep paseo.dev/* and app.kubernetes.io/managed-by and instance unchanged; a warm pod may only gain its workspace assignment once."
+              variables.assigningWarmPod)))))
+      message: "The Docker guest allows only metadata updates to admitted pods that keep paseo.dev/* and app.kubernetes.io/managed-by and instance unchanged; a warm pod may only gain its workspace assignment once, with bounded lifecycle identifiers."
     - expression: >-
         (!has(variables.pod.hostNetwork) || !variables.pod.hostNetwork) &&
         (!has(variables.pod.hostPID) || !variables.pod.hostPID) &&
@@ -275,12 +293,10 @@ spec:
               size(variables.submodules) <= 128 &&
           size(c.volumeMounts.filter(m, m.mountPath.startsWith((string(variables.repositoryPath) + '/modules/')))) == 8 * size(variables.submodules) &&
           variables.subBound &&
-          ['/objects', '/refs', '/refs/replace', '/commondir', '/gitdir'].all(e, size(c.volumeMounts.filter(m, m.mountPath.startsWith((string(variables.repositoryPath) + '/modules/')) &&
-            m.mountPath.endsWith(e))) == size(variables.submodules)) &&
-          c.volumeMounts.all(m, !m.mountPath.startsWith((string(variables.repositoryPath) + '/modules/')) || (!m.mountPath.matches('/[.][.]?(/|$)') && m.mountPath.substring(size((string(variables.repositoryPath) + '/modules/'))).matches('^[A-Za-z0-9_][A-Za-z0-9._/-]*/(objects|refs|refs/replace|logs|worktrees/[A-Za-z0-9][A-Za-z0-9._-]{0,127}(/(commondir|gitdir|logs))?)$') &&
-            (m.mountPath.endsWith('/logs') ? (m.name == 'git-submodule-logs' && variables.pod.volumes.exists(v, v.name == m.name && has(v.emptyDir))) :
+          c.volumeMounts.all(m, !m.mountPath.startsWith((string(variables.repositoryPath) + '/modules/')) || (
+            (m.mountPath.endsWith('/logs') && !m.mountPath.matches('/worktrees/[^/]+$') ? (m.name == 'git-submodule-logs' && variables.pod.volumes.exists(v, v.name == m.name && has(v.emptyDir))) :
               (m.name == 'repository' && has(m.subPath) && m.subPath == (string(variables.repositoryPath).substring(size('/shared/')) + '/modules/') + m.mountPath.substring(size((string(variables.repositoryPath) + '/modules/'))) &&
-                (has(m.readOnly) && m.readOnly) == (m.mountPath.endsWith('/commondir') || m.mountPath.endsWith('/gitdir') || m.mountPath.endsWith('/refs/replace')))))) &&
+                (has(m.readOnly) && m.readOnly) == (m.mountPath.matches('/worktrees/[^/]+/(commondir|gitdir)$') || m.mountPath.endsWith('/refs/replace')))))) &&
               variables.gitMounts.all(p, c.volumeMounts.exists(m, m.name == p[0] && m.mountPath == p[1] &&
                 (p[2] == '' ? !has(m.subPath) : (has(m.subPath) && m.subPath == p[2])) &&
                 (has(m.readOnly) && m.readOnly) == (p[3] == 'ro'))) &&

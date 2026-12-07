@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
+	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/lifecycle"
 )
 
 type claimLookup struct {
@@ -92,8 +93,14 @@ func (l *standbyLookup) ListSandboxPods(_ context.Context, selector string) ([]l
 	return nil, nil
 }
 
-func (l *standbyLookup) ClaimSandbox(_ context.Context, pod *leadership.SandboxPod, _, _ map[string]string) (*leadership.SandboxPod, error) {
+func (l *standbyLookup) ClaimSandbox(_ context.Context, pod *leadership.SandboxPod, labels, annotations map[string]string) (*leadership.SandboxPod, error) {
 	l.claims++
+	for name, value := range labels {
+		pod.Metadata.Labels[name] = value
+	}
+	for name, value := range annotations {
+		pod.Metadata.Annotations[name] = value
+	}
 	return pod, nil
 }
 
@@ -139,8 +146,23 @@ func TestWarmClaimRequiresReadyPodAndMatchingPublishedSubmoduleMounts(t *testing
 			lookup.pod.Metadata.Annotations = manifest(tc.actual).annotations
 			revision, _, _ := pool.revision(inventory, "")
 			lookup.pod.Metadata.Annotations[poolRevision] = revision
-			pod, cold, outcome, err := pool.claim(context.Background(), Request{Principal: principal, Profile: profile},
+			identity := lifecycle.Identity{WorkspaceKey: lifecycle.WorkspaceKey(workspace), LaunchID: "8aa49f2f-5cd9-4c30-94c8-eebcb0228482"}
+			pod, cold, outcome, err := pool.claim(context.Background(), Request{Principal: principal, Profile: profile, Identity: identity},
 				controllerProfile{}, workspace, manifest(tc.want), "")
+			if pod != nil {
+				persisted, err := json.Marshal(pod)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var loaded leadership.SandboxPod
+				if err := json.Unmarshal(persisted, &loaded); err != nil {
+					t.Fatal(err)
+				}
+				if got := podIdentity(&loaded); got.WorkspaceKey != identity.WorkspaceKey || got.LaunchID != identity.LaunchID ||
+					loaded.Metadata.Labels[assignmentLabel] != workspace {
+					t.Fatalf("assignment metadata did not survive reloading: %+v", got)
+				}
+			}
 			if err != nil || (pod != nil) != tc.claim || (lookup.claims == 1) != tc.claim || cold != tc.cold || outcome != tc.outcome {
 				t.Fatalf("claim = (%v, %q, %q, %v), assignments = %d", pod != nil, cold, outcome, err, lookup.claims)
 			}

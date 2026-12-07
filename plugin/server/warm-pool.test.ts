@@ -422,3 +422,26 @@ test("a verified project publishes all 46 cached modules before claim", async ()
     await rm(root, { force: true, recursive: true });
   }
 });
+
+test("preparation rows follow active warm reservations and omit local and retired checkouts", async () => {
+  const { store, reservations } = fakeStore();
+  const pool = { connectionId: "lab", profile: "standard" };
+  const planner = createWarmPlanner({
+    store, fetcher: false, stateDirectory: "/unused",
+    configuration: async () => ({ connections: [] }) as unknown as Configuration,
+  });
+  const pooled = await store.prepare("project", "/repo", "main", pool);
+  const local = await store.prepare("project", "/repo", "main", null);
+  const warm = reservations.get(pooled!.id)!;
+  reservations.get(local!.id)!.phase = "preparing";
+  warm.phase = "preparing";
+  const expected = { reservationId: warm.id, ...pool };
+  assert.deepEqual(planner.preparations(), [{ ...expected, status: "checkout" }]);
+  warm.submodules = [];
+  assert.deepEqual(planner.preparations(), [{ ...expected, status: "submodules" }]);
+  warm.phase = "retained";
+  assert.deepEqual(planner.preparations(), []);
+  warm.phase = "claimed";
+  assert.deepEqual(planner.preparations(), []);
+  await planner.stop();
+});

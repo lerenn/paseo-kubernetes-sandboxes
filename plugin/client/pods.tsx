@@ -6,7 +6,7 @@ import { podsList } from "../shared/contracts.js";
 import { Badge, Button, Card, type Theme } from "./components.js";
 
 const columns = [
-  ["Pod", 320], ["Namespace", 220], ["Workspace", 220], ["Assignment", 120], ["Status", 170],
+  ["Pod", 320], ["Namespace", 220], ["Workspace", 220], ["Assignment", 150], ["Status", 170],
 ] as const;
 
 const statusLabels = {
@@ -15,6 +15,12 @@ const statusLabels = {
   terminating: "Terminating",
   terminated: "Terminated",
   unknown: "Unknown",
+} as const;
+
+const preparationLabels = {
+  checkout: "Preparing checkout",
+  submodules: "Preparing submodules",
+  waiting: "Waiting for pod",
 } as const;
 
 const setupLabels = {
@@ -37,10 +43,11 @@ export function PodsPage({ hostId, theme, revision, configured }: {
   const text = { color: theme.colors.foregroundMuted, fontSize: 14, lineHeight: 20 };
   const borderColor = theme.colors.border;
   const pods = query.data?.pods ?? [];
+  const preparations = query.data?.preparations ?? [];
   const waiting = query.data?.waiting ?? [];
   const unavailable = query.data?.unavailable ?? [];
   return (
-    <Card theme={theme} icon="Box" title="Pods" description="Current sandbox pods and their Kubernetes status.">
+    <Card theme={theme} icon="Box" title="Pods" description="Sandbox pods and warm slots preparing a checkout.">
       <View style={{ alignSelf: "flex-start" }}>
         <Button theme={theme} label="Refresh" icon="RefreshCw" disabled={!configured || revision === null || query.isFetching}
           onPress={() => void query.refetch()} />
@@ -49,7 +56,7 @@ export function PodsPage({ hostId, theme, revision, configured }: {
       {configured && query.isPending && revision !== null && <Text style={text}>Loading pods…</Text>}
       {query.isError && <Text accessibilityRole="alert" style={text}>The pod list could not be refreshed.</Text>}
       {unavailable.length > 0 && <Text accessibilityRole="alert" style={text}>{`Pod inventory unavailable for ${unavailable.join(", ")}.`}</Text>}
-      {query.data && pods.length === 0 && unavailable.length === 0 && <Text style={text}>No sandbox pods.</Text>}
+      {query.data && pods.length === 0 && preparations.length === 0 && unavailable.length === 0 && <Text style={text}>No sandbox pods.</Text>}
       {waiting.length > 0 && (
         <View style={{ gap: 6 }}>
           <Text role="heading" style={[text, { color: theme.colors.foreground, fontWeight: "600" }]}>Workspace setup · no linked pod</Text>
@@ -61,7 +68,7 @@ export function PodsPage({ hostId, theme, revision, configured }: {
           ))}
         </View>
       )}
-      {pods.length > 0 && (
+      {(pods.length > 0 || preparations.length > 0) && (
         <ScrollView horizontal contentContainerStyle={{ minWidth: "100%" }}>
           <View role="table" accessibilityLabel="Sandbox pods" style={{ flexGrow: 1, borderWidth: 1, borderColor, borderRadius: 8, overflow: "hidden" }}>
             <View role="row" style={{ flexDirection: "row", backgroundColor: theme.colors.surface2 }}>
@@ -69,6 +76,20 @@ export function PodsPage({ hostId, theme, revision, configured }: {
                 <Text key={label} role="columnheader" style={[text, { width, flexGrow: 1, padding: 10, fontWeight: "600" }]}>{label}</Text>
               ))}
             </View>
+            {preparations.map((preparation) => (
+              <View key={JSON.stringify([preparation.connectionId, preparation.reservationId])} role="row"
+                style={{ flexDirection: "row", borderTopWidth: 1, borderColor }}>
+                <View role="rowheader" style={{ width: columns[0][1], flexGrow: 1, padding: 10 }}>
+                  <Text style={text}>{`${preparation.profile} · ${preparation.connectionName}`}</Text>
+                </View>
+                <View role="cell" style={{ width: columns[1][1], flexGrow: 1, padding: 10 }} />
+                <Text role="cell" style={[text, { width: columns[2][1], flexGrow: 1, padding: 10 }]}>—</Text>
+                <Text role="cell" style={[text, { width: columns[3][1], flexGrow: 1, padding: 10 }]}>Unassigned warm slot</Text>
+                <View role="cell" style={{ width: columns[4][1], flexGrow: 1, padding: 10, alignItems: "flex-start" }}>
+                  <Badge theme={theme} label={preparationLabels[preparation.status]} tone="warning" />
+                </View>
+              </View>
+            ))}
             {pods.map((pod) => (
               <View key={JSON.stringify([pod.connectionId, pod.controller, pod.namespace, pod.name])} role="row"
                 style={{ flexDirection: "row", borderTopWidth: 1, borderColor }}>

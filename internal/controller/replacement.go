@@ -7,14 +7,16 @@ import (
 	"sync"
 
 	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
+	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/lifecycle"
 )
 
 type replacementItem struct {
-	Workspace string `json:"workspace"`
-	PodName   string `json:"podName"`
-	PodUID    string `json:"podUid"`
-	Principal string `json:"principal"`
-	Reason    string `json:"reason"`
+	Workspace string             `json:"workspace"`
+	PodName   string             `json:"podName"`
+	PodUID    string             `json:"podUid"`
+	Principal string             `json:"principal"`
+	Reason    string             `json:"reason"`
+	Identity  lifecycle.Identity `json:"identity,omitempty"`
 }
 
 type replacementJournal interface {

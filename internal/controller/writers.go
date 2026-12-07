@@ -81,6 +81,7 @@ type writerManager struct {
 	slots                   sessionSlots
 	locks                   *workspaceLocks
 	draining                func(string) bool
+	transition              func(*leadership.SandboxPod, string, string, string) bool
 }
 
 func (m *writerManager) owns(pod *leadership.SandboxPod, principal string) bool {
@@ -162,10 +163,24 @@ func (m *writerManager) retireCandidate(ctx context.Context, candidate *leadersh
 		!m.owns(current, current.Metadata.Labels[principalLabel]) || !canRetireStorage(current) || m.busy(key) {
 		return nil
 	}
+	if m.transition != nil {
+		m.transition(current, "termination", "started", "")
+	}
 	if err := m.slots.Retire(current.Metadata.Name, workspace); err != nil {
+		if m.transition != nil {
+			m.transition(current, "cleanup", "failed", "")
+		}
 		return err
 	}
-	return m.client.RemoveSandboxFinalizer(ctx, current, sessionstorage.Finalizer)
+	err = m.client.RemoveSandboxFinalizer(ctx, current, sessionstorage.Finalizer)
+	if m.transition != nil {
+		if err == nil {
+			m.transition(current, "cleanup", "completed", "")
+		} else {
+			m.transition(current, "cleanup", "failed", "")
+		}
+	}
+	return err
 }
 
 func (m *writerManager) collectOrphan(ctx context.Context, name string) error {
