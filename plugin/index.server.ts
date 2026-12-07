@@ -15,7 +15,7 @@ import type { PaseoApi } from "@getpaseo/client";
 import { listPods } from "./server/pods.js";
 import { createWarmPlanner } from "./server/warm-pool.js";
 import { prepareWorkspaceCreation, workspaceCreationExecution } from "./server/workspace-creation.js";
-import { warmSetupKey } from "./server/warm-checkout.js";
+import { warmSubmodulePolicy } from "./server/warm-checkout.js";
 import { createReservationStore } from "./server/prepared-worktree.js";
 import { configureSafeGit, trustFileName } from "./server/safe-git.js";
 import { checkRoutingChange } from "./server/routing.js";
@@ -52,9 +52,7 @@ export default function contribute(server: PluginServerContext) {
       const config = await configuration();
       const entry = await setupFor(config.worktreeSetup, { sourceCheckout: repo, profile: `${pool.connectionId}/${pool.profile}` });
       if (!entry) return;
-      const origin = await runSafeGit(repo, ["config", "--get", "remote.origin.url"], { timeoutMs: 10_000 }).catch(() => "");
-      const key = origin && await warmSetupKey(entry, reservation, origin);
-      return key ? { key, entry } : null;
+      return warmSubmodulePolicy(entry, reservation);
     },
   });
   const setupGate = createSetupGate();

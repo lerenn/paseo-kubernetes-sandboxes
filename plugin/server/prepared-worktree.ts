@@ -5,8 +5,7 @@ import type { PluginWorktreeCreateInput } from "@getpaseo/plugin/server";
 import { knowRepository, runSafeGit } from "./safe-git.js";
 import { prepareGitProtection } from "./git.js";
 import { verifyBaseOnOrigin, verifyCheckout } from "./verify-checkout.js";
-import { checkPreparedSubmodules, prepareSubmodules, removePreparedSubmodules, type PreparedSubmodule } from "./warm-checkout.js";
-import type { WorktreeSetupEntry } from "./worktree-setup.js";
+import { checkPreparedSubmodules, checkWarmSubmoduleOrigins, prepareSubmodules, removePreparedSubmodules, type PreparedSubmodule, type WarmSubmodulePolicy } from "./warm-checkout.js";
 
 // Prepared checkouts for New workspace.
 //
@@ -119,8 +118,8 @@ export function createReservationStore(worktreesBase: string, options: {
   parallel?: boolean;
   // Test hook: wait this long before starting a background update.
   updateDelayMs?: number;
-  // Production warm policy. null means setup exists but cannot be prepared in advance.
-  warmSetup?: (r: Reservation) => Promise<{ key: string; entry: WorktreeSetupEntry } | null | undefined>;
+  // Inspect the base and return its verified-origin policy when it contains gitlinks.
+  warmSetup?: (r: Reservation) => Promise<WarmSubmodulePolicy | undefined>;
   verifyOrigin?: typeof verifyBaseOnOrigin;
 } = {}) {
   const recordsDirectory = join(worktreesBase, ".sandbox-reservations");
@@ -167,9 +166,9 @@ export function createReservationStore(worktreesBase: string, options: {
 
   // Git in the checkout: through its registered metadata, or through the parked metadata so a
   // reserved checkout never appears in `git worktree list` (and Paseo's creation snapshot).
-  const inCheckout = (r: Reservation, parkedState: boolean, ...args: string[]) => parkedState
-    ? git(r.path, "--git-dir", parked(r), "--work-tree", r.path, ...args)
-    : git(r.path, ...args);
+  const inCheckout = (r: Reservation, parkedState: boolean, ...args: string[]) =>
+    runSafeGit(r.path, [...(parkedState ? ["--git-dir", parked(r), "--work-tree", r.path] : []), ...args],
+      { timeoutMs: 10 * 60_000, noPrograms: Boolean(r.setupKey) });
 
   async function untouched(r: Reservation, parkedState = false, commit = r.commit) {
     return !await inCheckout(r, parkedState, "symbolic-ref", "-q", "HEAD").catch(() => "") &&
@@ -216,9 +215,10 @@ export function createReservationStore(worktreesBase: string, options: {
   }
 
   async function currentWarmSetup(r: Reservation) {
-    const setup = r.pool ? await options.warmSetup?.(r) : undefined;
-    if (setup === null || setup?.key !== r.setupKey) return false;
-    return !r.setupKey || await resolveCommit(r.repo, r.ref) === r.commit;
+    if (!r.pool || !options.warmSetup) return true;
+    const commit = await resolveCommit(r.repo, r.ref);
+    if (r.setupKey && commit !== r.commit) return false;
+    return (await options.warmSetup({ ...r, commit }))?.key === r.setupKey;
   }
 
   // Keeps a reserved checkout on the current commit of its base without touching its warm pod.
@@ -272,7 +272,8 @@ export function createReservationStore(worktreesBase: string, options: {
           await checkPreparedSubmodules(r, r.submodules);
           await removePreparedSubmodules(r, r.submodules);
         }
-        await git(r.repo, "worktree", "remove", ...(r.submodules?.length ? ["--force"] : []), r.path);
+        await runSafeGit(r.repo, ["worktree", "remove", ...(r.submodules?.length ? ["--force"] : []), r.path],
+          { timeoutMs: 10 * 60_000, noPrograms: Boolean(r.setupKey) });
         return drop(r);
       }
     } catch {
@@ -467,14 +468,17 @@ export function createReservationStore(worktreesBase: string, options: {
     try {
       await save(r);
       if (!await owned(r) || !await unpark(r) || !await untouched(r)) throw new Error("Reservation changed.");
-      if (r.submodules) await checkPreparedSubmodules(r, r.submodules);
+      if (r.submodules) {
+        await checkPreparedSubmodules(r, r.submodules);
+        await checkWarmSubmoduleOrigins(r, r.submodules);
+      }
       verified = true;
       // Paseo fetches the base just before creating the worktree; follow it in place so the
       // same checkout, and the same warm pod, serve the new base.
       const target = await resolveCommit(r.repo, r.ref);
       // Move in the background, so the workspace and its warm pod are handed over right away,
       // unless the project configuration Paseo reads for setup differs between the two commits.
-      if (r.setupKey && target !== r.commit) {
+      if (r.pool && target !== r.commit && (r.setupKey || await options.warmSetup?.({ ...r, commit: target }))) {
         verified = false;
         throw new Error("The verified warm base changed.");
       }
@@ -488,7 +492,7 @@ export function createReservationStore(worktreesBase: string, options: {
         await save(r);
       }
       try {
-        await git(r.path, "switch", "--quiet", "--no-track", "-c", request.branch);
+        await inCheckout(r, false, "switch", "--quiet", "--no-track", "-c", request.branch);
       } catch (error) {
         delete r.pending;
         throw error;
@@ -692,25 +696,25 @@ export function createReservationStore(worktreesBase: string, options: {
       knowRepository(r.path, commonDir);
       try {
         const setup = pool ? await options.warmSetup?.(r) : undefined;
-        if (setup === null) return drop(r);
         await save(r);
         if (setup) {
+          r.setupKey = setup.key;
           await (options.verifyOrigin ?? verifyBaseOnOrigin)({ sourceCheckout: repo, commit,
-            ...(setup.entry.baseBranches && { branches: setup.entry.baseBranches }) });
+            expectedOrigin: setup.origin, branches: setup.baseBranches });
         }
-        await git(repo, "worktree", "add", "--detach", "--quiet", r.path, commit);
+        if (setup) await prepareGitProtection({ root: repo, commonDir, layout: "standalone" });
+        await runSafeGit(repo, ["worktree", "add", "--detach", "--quiet", r.path, commit], { timeoutMs: 10 * 60_000, noPrograms: Boolean(setup) });
         if (!await owned(r)) throw new Error("Git chose another admin directory.");
         let gitlinks: Awaited<ReturnType<typeof verifyCheckout>>["gitlinks"] = [];
         if (setup) {
           await prepareGitProtection({ root: r.path, commonDir, layout: "linked", admin: r.id });
-          ({ gitlinks } = await verifyCheckout({ worktree: r.path, commit, commonDir }));
+          ({ gitlinks } = await verifyCheckout({ worktree: r.path, commit, commonDir, noPrograms: true }));
         }
         await mkdir(join(commonDir, parkDirectory), { recursive: true, mode: 0o700 });
         await rename(admin(r), parked(r));
         if (setup) {
           r.submodules = [];
-          await prepareSubmodules(r, gitlinks, r.submodules);
-          r.setupKey = setup.key;
+          await prepareSubmodules(r, setup.origin, gitlinks, r.submodules);
           if (!await currentWarmSetup(r)) throw new Error("The warm setup inputs changed during preparation.");
         }
         r.phase = "ready";

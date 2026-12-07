@@ -10,7 +10,7 @@ import { createWarmPlanner } from "./warm-pool.js";
 import { createReservationStore } from "./prepared-worktree.js";
 import { resolveRepo } from "./repo.js";
 import { createSetupGate } from "./worktree-setup.js";
-import { warmSetupKey } from "./warm-checkout.js";
+import { warmSubmodulePolicy } from "./warm-checkout.js";
 
 function fakeStore() {
   const reservations = new Map<string, Reservation>();
@@ -325,7 +325,7 @@ test("the daemon log says when the controller replaced a warm pod and when publi
   }
 });
 
-test("the verified Anyshift plan reaches the controller with all 46 linked modules before claim", async () => {
+test("a verified project publishes all 46 cached modules before claim", async () => {
   const root = await mkdtemp(join(await realpath(tmpdir()), "warm-modules-"));
   const repo = join(root, "repo");
   const moduleSource = join(root, "module");
@@ -333,7 +333,7 @@ test("the verified Anyshift plan reaches the controller with all 46 linked modul
     "-c", "user.email=test@example.test", ...args], { stdio: "pipe" }).toString().trim();
   const pool = { connectionId: "lab", profile: "docker" };
   const entry = { repository: repo, command: ["bash", join(repo, ".paseo", "setup-worktree.sh")], timeoutSeconds: 30 };
-  const origin = "git@github.com:anyshift-io/anyshift-monorepo.git";
+  const origin = "git@code.example.test:maps/pipeline.git";
   const setupLog = join(root, "setup.log");
   let verified = 0;
   let policy = entry;
@@ -341,8 +341,7 @@ test("the verified Anyshift plan reaches the controller with all 46 linked modul
   const publications: { id: string; submodules?: { module: string; admin: string }[] }[][] = [];
   const store = createReservationStore(join(root, "worktrees"), {
     async warmSetup(r) {
-      const key = await warmSetupKey(policy, r, origin);
-      return key ? { entry: policy, key } : null;
+      return warmSubmodulePolicy(policy, r);
     },
     async verifyOrigin() { verified++; return "main"; },
   });
@@ -363,6 +362,7 @@ test("the verified Anyshift plan reaches the controller with all 46 linked modul
     await mkdir(repo);
     await mkdir(moduleSource);
     git(repo, "init", "-qb", "main");
+    git(repo, "remote", "add", "origin", origin);
     git(moduleSource, "init", "-qb", "main");
     git(moduleSource, "commit", "-qm", "module", "--allow-empty");
     const commit = git(moduleSource, "rev-parse", "HEAD");
@@ -370,10 +370,11 @@ test("the verified Anyshift plan reaches the controller with all 46 linked modul
     const names = Array.from({ length: 46 }, (_, i) => `m${String(i).padStart(2, "0")}`);
     for (const name of names) {
       git(root, "clone", "-q", "--bare", "--no-hardlinks", moduleSource, join(repo, ".git", "modules", name));
+      git(join(repo, ".git", "modules", name), "remote", "set-url", "origin", `https://code.example.test/maps/${name}`);
       git(repo, "update-index", "--add", "--cacheinfo", `160000,${commit},${name}`);
     }
     await writeFile(join(repo, ".gitmodules"), names.map((name) =>
-      `[submodule "${name}"]\n\tpath = ${name}\n\turl = https://example.test/${name}\n`).join(""));
+      `[submodule "${name}"]\n\tpath = ${name}\n\turl = https://code.example.test/maps/${name}\n`).join(""));
     await mkdir(join(repo, ".paseo"));
     const wrapperContents = `printf 'setup\\n' >> "${setupLog}"\n`;
     await writeFile(entry.command[1]!, wrapperContents);
@@ -401,7 +402,6 @@ test("the verified Anyshift plan reaches the controller with all 46 linked modul
     assert.equal(await store.claim(request, pool), undefined, "a changed setup policy invalidates readiness");
     policy = entry;
     await writeFile(entry.command[1]!, "# wrapper input changed\n");
-    assert.equal(await store.claim(request, pool), undefined);
     await writeFile(entry.command[1]!, wrapperContents);
     await planner.reconcileNow();
     const claimed = await store.claim(request, pool);

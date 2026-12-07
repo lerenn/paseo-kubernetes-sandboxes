@@ -58,11 +58,15 @@ function run(cwd: string, args: string[], { timeoutMs = 60_000, maxBuffer = 16 *
       child.stdin!.on("error", () => { /* Git exited early; its status says why */ });
       child.stdin!.end(input);
     }
-    let stdout = "";
+    const stdout: Buffer[] = [];
+    let received = 0;
     let stderr = "";
     child.stdout!.on("data", (chunk: Buffer) => {
       if (onData) onData(chunk);
-      else if (stdout.length < maxBuffer) stdout += chunk;
+      else {
+        received += chunk.length;
+        if (received <= maxBuffer) stdout.push(chunk);
+      }
     });
     child.stderr!.on("data", (chunk) => { if (stderr.length < 64 * 1024) stderr += chunk; });
     let timedOut = false;
@@ -73,7 +77,8 @@ function run(cwd: string, args: string[], { timeoutMs = 60_000, maxBuffer = 16 *
     child.on("error", (error) => { clearTimeout(timer); reject(error); });
     child.on("close", (code) => {
       clearTimeout(timer);
-      if (code === 0) return resolve(stdout.trim());
+      if (received > maxBuffer) return reject(new Error("Git output exceeded its buffer limit."));
+      if (code === 0) return resolve(Buffer.concat(stdout).toString().trim());
       // Keep Git's own reason: its fatal or error lines, else its first line.
       const lines = stderr.split("\n").map((line) => line.trim()).filter(Boolean);
       const reason = lines.filter((line) => /^(fatal|error):/.test(line)).join(" ") || lines[0];
@@ -188,7 +193,7 @@ async function plantedLink(gitDir: string, commonDir: string): Promise<string | 
 }
 
 // Command-line overrides for this repository, from one read of its effective configuration.
-async function overrides(cwd: string, location: string[], allowProtocols: readonly string[], expectedCommonDir?: string) {
+async function overrides(cwd: string, location: string[], allowProtocols: readonly string[], expectedCommonDir?: string, noPrograms = false, isolatedConfig = false) {
   const listing = await run(cwd, [...fixed, ...location, "config", "--list", "--show-scope", "--includes", "-z"], { timeoutMs: 10_000 });
   // With -z, each entry is "<scope>\0<key>\n<value>\0" (no newline and value for a bare boolean).
   const tokens = listing.split("\0");
@@ -217,11 +222,11 @@ async function overrides(cwd: string, location: string[], allowProtocols: readon
     if (await realpath(commonDir).catch(() => commonDir) !== expectedCommonDir) {
       throw new Error(`The Git metadata of ${cwd} points at another repository; not running Git there.`);
     }
-    known = await trustedPrograms(expectedCommonDir, local);
+    if (!noPrograms) known = await trustedPrograms(expectedCommonDir, local);
   }
   const out: string[] = [];
   const pinned = new Set<string>();
-  for (const { key, lower, value } of local) {
+  for (const { key, lower } of noPrograms ? [...local, ...trusted.filter(({ lower }) => toolPrograms.some((pattern) => pattern.test(lower)))] : local) {
     if (pinned.has(lower)) continue;
     if (toolPrograms.some((pattern) => pattern.test(lower))) {
       const values = local.filter((entry) => entry.lower === lower).map((entry) => entry.value);
@@ -249,7 +254,7 @@ async function overrides(cwd: string, location: string[], allowProtocols: readon
     pinned.add(lower);
   }
   // The daemon's SSH command, only when the repository sets one (otherwise Git's own choice stands).
-  if (local.some(({ lower }) => lower === "core.sshcommand")) {
+  if (isolatedConfig || local.some(({ lower }) => lower === "core.sshcommand")) {
     const own = trusted.filter(({ lower }) => lower === "core.sshcommand").at(-1)?.value;
     out.push("-c", `core.sshCommand=${own ?? "ssh"}`);
   }
@@ -257,6 +262,7 @@ async function overrides(cwd: string, location: string[], allowProtocols: readon
   // including empty values that reset the helper list for matching URLs.
   out.push("-c", "credential.helper=", ...trusted.filter(({ lower }) => /^credential\.(?:.+\.)?helper$/.test(lower))
     .flatMap(({ key, value }) => ["-c", `${key}=${value}`]));
+  if (isolatedConfig) out.push("-c", "http.followRedirects=false");
   for (const name of allowProtocols) out.push("-c", `protocol.${name}.allow=always`);
   // TLS trust from the daemon's own configuration, else the system bundle; environment beats any file.
   const caInfo = trusted.filter(({ lower }) => lower === "http.sslcainfo").at(-1)?.value ?? systemBundle;
@@ -287,6 +293,9 @@ export type SafeGitOptions = Options & {
   // The repository's common Git directory as the daemon knows it. Required to trust the
   // repository's own filter, diff, merge and LFS programs; the call fails if Git resolves another.
   commonDir?: string;
+  noPrograms?: boolean;
+  // New private repositories use only the daemon transport pins, including its credential helpers.
+  isolatedConfig?: boolean;
 };
 
 // Paths whose common Git directory the daemon established itself (a project's checkout and the
@@ -302,18 +311,19 @@ export async function runSafeGit(cwd: string, args: string[], options: SafeGitOp
   while (["--git-dir", "--work-tree"].includes(args[split] ?? "")) split += 2;
   const location = args.slice(0, split);
   const allowProtocols = options.allowProtocols ?? [];
-  const { args: pins, env } = await overrides(cwd, location, allowProtocols, options.commonDir ?? known.get(cwd));
+  const { args: pins, env } = await overrides(cwd, location, allowProtocols, options.commonDir ?? known.get(cwd), options.noPrograms, options.isolatedConfig);
   // Git checks this list after URL rewrites and ahead of per-protocol settings at every config scope.
   const transports = ["https", "ssh", ...allowProtocols].join(":");
   return run(cwd, [...fixed, ...pins, ...location, ...args.slice(split)], {
     ...options,
-    env: { ...env, ...options.env, GIT_ALLOW_PROTOCOL: transports },
+    env: { ...env, ...options.env, GIT_ALLOW_PROTOCOL: transports,
+      ...(options.isolatedConfig && { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_COUNT: "0", GIT_CONFIG_PARAMETERS: "" }) },
   });
 }
 
 // The repository's local configuration, read the same hardened way (used to refuse unsafe fetches).
-export async function localGitConfig(cwd: string) {
-  return (await overrides(cwd, [], [])).local;
+export async function localGitConfig(cwd: string, location: string[] = []) {
+  return (await overrides(cwd, location, [])).local;
 }
 
 export const trustFileName = (paseoHome: string) => join(paseoHome, "worktrees", ".sandbox-reservations", "git-trust.json");
