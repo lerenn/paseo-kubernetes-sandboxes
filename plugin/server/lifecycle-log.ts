@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { performance } from "node:perf_hooks";
 
 type Phase = "checkout" | "reservation" | "setup" | "launch" | "provision" | "warm-claim" | "pool" | "stop" | "cleanup";
-type Outcome = "eligible" | "ineligible" | "starting" | "wrapped" | "start" | "ready" | "failed" | "timeout" | "retry" | "deferred" | "hit" | "miss" | "assigned" | "requested" | "retained" | "removed";
+type Outcome = "updated" | "eligible" | "ineligible" | "starting" | "wrapped" | "start" | "ready" | "failed" | "timeout" | "retry" | "deferred" | "hit" | "miss" | "assigned" | "requested" | "retained" | "removed";
 type Reason = "empty" | "incompatible" | "unavailable" | "other" | "pod-starting" | "checkout-mismatch" | "checkout-conversion" | "revision-mismatch" | "base-changed" | "readiness-timeout" | "pod-create-failed" | "pod-not-live" | "no-inventory" | "stale-inventory" | "restart" | "archive";
 export type Identity = { workspaceId?: string; launchId?: string; reservationId?: string; podUid?: string; connectionId?: string; profile?: string };
 

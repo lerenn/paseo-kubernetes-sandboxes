@@ -114,11 +114,15 @@ async function verifiedTree(commit: string, git: VerifyGit) {
   return { expected, format, objects };
 }
 
-export async function hasVerifiedGitlinks(repo: string, commit: string) {
-  const timeoutMs = 30_000;
+export async function verifiedGitlinks(repo: string, commit: string): Promise<VerifyResult["gitlinks"]> {
   const { expected } = await verifiedTree(commit,
-    (args, options) => runSafeGit(repo, args, { timeoutMs, noPrograms: true, ...options }));
-  return [...expected.values()].some(({ mode }) => mode === "160000");
+    (args, options) => runSafeGit(repo, args, { timeoutMs: 30_000, noPrograms: true, ...options }));
+  return [...expected].filter(([, entry]) => entry.mode === "160000")
+    .map(([path, entry]) => ({ path, commit: entry.oid }));
+}
+
+export async function hasVerifiedGitlinks(repo: string, commit: string) {
+  return (await verifiedGitlinks(repo, commit)).length > 0;
 }
 
 export class UnsupportedCheckoutConversion extends Error {}
