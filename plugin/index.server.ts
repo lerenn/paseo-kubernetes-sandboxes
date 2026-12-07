@@ -406,8 +406,8 @@ export default function contribute(server: PluginServerContext) {
 
   const removers = [
     server.registerWorktreeManager({
-      create: (request) => reservations.claim(request,
-        request.kind === "branch-off" ? planner.preference(request.sourceCheckout, request.baseRef) : undefined),
+      create: (request, { signal }) => reservations.claim(request,
+        request.kind === "branch-off" ? planner.preference(request.sourceCheckout, request.baseRef) : undefined, signal),
     }),
     server.addHook("workspace.create.before", async ({ request }, { paseo }) => {
       const prepared = await prepareWorkspaceCreation(await configuration(), request, profiles);

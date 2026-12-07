@@ -584,13 +584,17 @@ export function createReservationStore(worktreesBase: string, options: {
 
   // One claim attempt. Returns the adopted path, "fallback" when Paseo should check out normally
   // while the reservation and its warm pod are kept, or undefined to try the next candidate.
-  async function claimOne(r: Reservation, request: PluginWorktreeCreateInput & { kind: "branch-off" }, prefer?: PoolKey | null) {
+  async function claimOne(
+    r: Reservation, request: PluginWorktreeCreateInput & { kind: "branch-off" }, prefer?: PoolKey | null, signal?: AbortSignal,
+  ) {
+    signal?.throwIfAborted();
     if (r.phase !== "ready") return;
     if (r.pool && options.warmSetup) {
       const policyMatches = await measureAdoption(r.id, "policy", async () => {
         if (!await currentWarmSetup(r)) throw new Error("The verified warm setup changed.");
         return true;
       }).catch(() => false);
+      signal?.throwIfAborted();
       if (!policyMatches) {
         readyUntil.delete(r.id);
         return;
@@ -611,14 +615,18 @@ export function createReservationStore(worktreesBase: string, options: {
       });
       const modules = r.submodules;
       if (modules) {
+        const remaining = holdUntil === undefined ? undefined : holdUntil - Date.now();
+        if (remaining !== undefined && remaining <= 0) throw new Error("The warm claim hold expired.");
+        const holdSignal = remaining === undefined ? undefined : AbortSignal.timeout(remaining);
         const verification = {
           parallel: true,
-          signal: holdUntil === undefined ? undefined : AbortSignal.timeout(Math.max(0, holdUntil - Date.now())),
+          signal: signal && holdSignal ? AbortSignal.any([signal, holdSignal]) : signal ?? holdSignal,
         };
         await measureAdoption(r.id, "submodule-checkouts", () => checkPreparedSubmodules(r, modules, true, verification));
         await measureAdoption(r.id, "submodule-origins", () => checkWarmSubmoduleOrigins(r, modules, verification));
       }
       verified = true;
+      signal?.throwIfAborted();
       const parallel = await measureAdoption(r.id, "base", async () => {
         // Paseo fetches the base just before creating the worktree.
         const target = await resolveCommit(r.repo, r.ref);
@@ -641,6 +649,7 @@ export function createReservationStore(worktreesBase: string, options: {
         await measureAdoption(r.id, "branch", async () => {
           const remaining = holdUntil === undefined ? 10 * 60_000 : holdUntil - Date.now();
           if (remaining <= 0) throw new Error("The warm claim hold expired.");
+          signal?.throwIfAborted();
           await runSafeGit(r.path, ["switch", "--quiet", "--no-track", "-c", request.branch],
             { timeoutMs: remaining, noPrograms: Boolean(r.setupKey) });
         });
@@ -931,7 +940,8 @@ export function createReservationStore(worktreesBase: string, options: {
     },
 
     // Worktree manager create: adopt a reserved checkout for this project and base in place.
-    async claim(request: PluginWorktreeCreateInput, prefer?: PoolKey | null) {
+    async claim(request: PluginWorktreeCreateInput, prefer?: PoolKey | null, signal?: AbortSignal) {
+      signal?.throwIfAborted();
       if (request.kind !== "branch-off" || request.untrusted || request.startPoint) return;
       // An invalid or existing branch is Paseo's to report; leave the reservations untouched.
       try {
@@ -951,8 +961,10 @@ export function createReservationStore(worktreesBase: string, options: {
         const queuedAt = performance.now();
         const result = await locked(candidate.id, () => {
           lifecycle("checkout-adoption", "ready", { reservationId: candidate.id }, { since: queuedAt, step: "lock" });
-          return claimOne(candidate, request, prefer);
+          return claimOne(candidate, request, prefer, signal);
         });
+        // Once branch creation succeeds, finish the handoff so the host can track its checkout.
+        if (typeof result !== "object") signal?.throwIfAborted();
         if (result === "fallback") {
           lifecycle("checkout", "miss", { reservationId: candidate.id }, { since, reason: "incompatible" });
           return;
@@ -962,6 +974,7 @@ export function createReservationStore(worktreesBase: string, options: {
           return result;
         }
       }
+      signal?.throwIfAborted();
       lifecycle("checkout", "miss", {}, { since, reason: candidates.length ? "unavailable" : "empty" });
     },
 
