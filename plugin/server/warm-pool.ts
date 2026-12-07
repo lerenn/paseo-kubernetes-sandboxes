@@ -83,7 +83,7 @@ export function createWarmPlanner(options: {
   const fetcher = options.fetcher === false ? undefined
     : options.fetcher ?? createBaseFetcher({ onMoved: () => schedule(0), urlFile: join(stateDirectory, "fetch-urls.json") });
   let running: Promise<void> = Promise.resolve();
-  let preparing = false;
+  let preparation: Promise<void> | undefined;
   const prepareRetry = new Map<string, number>();
 
   async function loadTargets() {
@@ -168,11 +168,10 @@ export function createWarmPlanner(options: {
     let synced = false;
     const prepareOnce = async (target: { projectId: string; repo: string; ref: string }, pool: PoolKey | null) => {
       const key = JSON.stringify([target.repo, target.ref, pool]);
-      if (prepared || stopped || preparing || (prepareRetry.get(key) ?? 0) > Date.now()) return;
+      if (prepared || stopped || preparation || (prepareRetry.get(key) ?? 0) > Date.now()) return;
       prepared = true;
-      preparing = true;
       const started = Date.now();
-      const run = store.prepare(target.projectId, target.repo, target.ref, pool).catch(() => undefined)
+      preparation = store.prepare(target.projectId, target.repo, target.ref, pool).catch(() => undefined)
         .then((reservation) => {
           if (reservation) {
             prepareRetry.delete(key);
@@ -181,10 +180,10 @@ export function createWarmPlanner(options: {
             prepareRetry.set(key, Date.now() + 30_000);
           }
         }).finally(() => {
-          preparing = false;
+          preparation = undefined;
           schedule(0);
         });
-      if (!options.backgroundPreparation) await run;
+      if (!options.backgroundPreparation) await preparation;
     };
 
     for (const [poolName, { pool, count, connection, ssh, bounds }] of pools) {
@@ -378,11 +377,12 @@ export function createWarmPlanner(options: {
     reconcileNow: () => (running = running.then(reconcile).catch(() => {
       console.error("Kubernetes Sandbox could not reconcile prepared checkouts and warm pods.");
     })),
-    stop() {
+    async stop() {
       stopped = true;
       clearTimeout(timer);
       clearInterval(credentialTimer);
       fetcher?.stop();
+      await Promise.all([running, preparation]);
     },
   };
 }
