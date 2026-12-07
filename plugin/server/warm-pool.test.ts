@@ -502,7 +502,7 @@ test("preparation rows follow active warm reservations and omit local and retire
 
 test("autosized checkout surge retains a Ready fallback and honors a lower target during rotation", async (t) => {
   const root = await mkdtemp(join(await realpath(tmpdir()), "planner-surge-"));
-  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
   const advance = (ms: number) => t.mock.timers.setTime(Date.now() + ms);
   const { store } = fakeStore();
   const connection = { id: "lab", name: "Lab", controllerUrl: "https://gateway.test", tokenFile: join(root, "token"), caFile: "", gateway: true };
