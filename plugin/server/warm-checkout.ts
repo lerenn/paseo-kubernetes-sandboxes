@@ -33,9 +33,8 @@ function endpoint(url: string) {
   if (path.split("/").some((part) => part === "." || part === "..")) return;
   const port = parsed?.port ?? "";
   const transport = parsed?.protocol === "https:" ? "https" : "ssh";
-  const defaultPort = transport === "https" ? "443" : "22";
   return { host: (parsed?.hostname ?? scp![1]!).toLowerCase(),
-    port: port || defaultPort, defaultPort, transport, path };
+    port, transport, path };
 }
 
 function endpointKey(target: NonNullable<ReturnType<typeof endpoint>>) {
@@ -66,8 +65,7 @@ function resolveDestination(url: string, origin: string, approved: ReadonlyMap<s
   const destination = approved.get(endpointKey(target));
   if (destination) return destination;
   // A nested project must not implicitly authorize a different project on an alternate host.
-  const policyPort = (value: typeof target) => value.port === value.defaultPort ? "" : value.port;
-  if (from.host !== target.host || policyPort(from) !== policyPort(target)) {
+  if (from.host !== target.host || from.port !== target.port) {
     throw new Error("Unapproved submodule destination.");
   }
   return url;

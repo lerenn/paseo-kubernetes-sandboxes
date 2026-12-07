@@ -215,7 +215,7 @@ test("only daemon-approved alternate and aliased endpoints can supply warm check
   const source = join(root, "module");
   const parent = "git@primary.example.test:project/parent";
   const alias = "https://alias.example.test/project/module";
-  const approved = "ssh://git@secondary.example.test:22/project/module";
+  const approved = "ssh://git@secondary.example.test/project/module";
   const cacheAlias = "git@secondary.example.test:/project/module";
   const policyKey = `paseo.${parent}.warmSubmoduleEndpoint`;
   const store = createReservationStore(join(root, "worktrees"), {
