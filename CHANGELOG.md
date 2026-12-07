@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.9.13
+
+- Show warm-pool targets, readiness, demand and warm-up times in Profiles.
+- Show elapsed startup time for preparing slots and starting pods. Upgrade the Gateway and controller chart to expose pod creation timestamps.
+
 ## v0.9.12
 
 - Give each mount backing type its own high-contrast badge colors.
