@@ -490,14 +490,22 @@ export function createWarmPlanner(options: {
     },
     // New workspace draft: project, base branch and the selected Execution.
     draft: (projectId: string, repo: string, ref: string, execution: Execution) => use(projectId, repo, ref, execution, true),
-    async observation(connection: NamedConnection, profile: string, fixed: number, bounds?: WarmBounds) {
+    async observation(connection: NamedConnection, profile: string) {
       const credentialKey = await endpointKey(connection);
+      const selected = (await discover(connection, 5_000)).find(({ id }) => id === profile);
+      if (stopped || !selected || !credentialKey || credentialKey !== await endpointKey(connection)) return;
+      const fixed = selected.warmPoolCount ?? 0;
+      const bounds = selected.warmPoolSizing;
       const current = observations.get(JSON.stringify([connection.id, profile]));
-      if (stopped || !current || current.at <= Date.now() - observationTtlMs ||
-          current.endpointKey !== credentialKey || current.fixed !== fixed ||
-          current.bounds?.min !== bounds?.min || current.bounds?.max !== bounds?.max) return;
-      const { target, ready, preparing, demandPerMinute, p90LeadMs } = current;
-      return { target, ready, preparing, demandPerMinute, p90LeadMs };
+      const observed = current && current.at > Date.now() - observationTtlMs &&
+        current.endpointKey === credentialKey && current.fixed === fixed &&
+        current.bounds?.min === bounds?.min && current.bounds?.max === bounds?.max;
+      const sample = observed ? {
+        target: current.target, ready: current.ready, preparing: current.preparing,
+        demandPerMinute: current.demandPerMinute, p90LeadMs: current.p90LeadMs,
+      } : undefined;
+      return bounds ? { mode: "auto" as const, ...bounds, ...sample }
+        : { mode: "fixed" as const, target: fixed, ...sample };
     },
     preparations(): WarmPreparation[] {
       if (stopped) return [];

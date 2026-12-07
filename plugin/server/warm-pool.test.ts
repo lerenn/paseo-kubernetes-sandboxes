@@ -549,15 +549,15 @@ test("autosized checkout surge retains a Ready fallback and honors a lower targe
     await run(2);
     const old = store.list().map(({ id }) => id);
     assert.equal(old.length, 2);
-    const starting = await planner.observation(connection, "standard", 2, bounds);
-    assert.deepEqual(starting, { target: 2, ready: 0, preparing: 2, demandPerMinute: undefined, p90LeadMs: undefined });
+    const starting = await planner.observation(connection, "standard");
+    assert.deepEqual(starting, { mode: "auto", ...bounds, target: 2, ready: 0, preparing: 2, demandPerMinute: undefined, p90LeadMs: undefined });
     old.forEach((id) => ready.add(id));
     await run(2);
-    const settled = await planner.observation(connection, "standard", 2, bounds);
+    const settled = await planner.observation(connection, "standard");
     assert.equal(settled?.ready, 2);
     assert.equal(settled?.preparing, 0);
     assert.ok(settled?.p90LeadMs);
-    assert.equal(await planner.observation(connection, "not-authorized", 2, bounds), undefined);
+    assert.equal(await planner.observation(connection, "not-authorized"), undefined);
 
     await planner.created("project", repo, "new-a", execution);
     advance(1000);
@@ -586,13 +586,13 @@ test("autosized checkout surge retains a Ready fallback and honors a lower targe
     retired.add(fallback.id);
     await run(2);
     assert.deepEqual(store.list().map(({ id }) => id), [fallback.retireFor]);
-    assert.ok(await planner.observation(connection, "standard", 2, bounds));
+    assert.ok(await planner.observation(connection, "standard"));
     await writeFile(connection.tokenFile, "rotated token\n");
-    assert.equal(await planner.observation(connection, "standard", 2, bounds), undefined);
+    assert.deepEqual(await planner.observation(connection, "standard"), { mode: "auto", ...bounds });
     await run(1);
-    assert.equal((await planner.observation(connection, "standard", 2, bounds))?.p90LeadMs, undefined);
+    assert.equal((await planner.observation(connection, "standard"))?.p90LeadMs, undefined);
     advance(11_000);
-    assert.equal(await planner.observation(connection, "standard", 2, bounds), undefined);
+    assert.deepEqual(await planner.observation(connection, "standard"), { mode: "auto", ...bounds });
   } finally {
     await planner.stop();
     await rm(root, { recursive: true, force: true });

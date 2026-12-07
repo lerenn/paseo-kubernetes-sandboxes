@@ -288,13 +288,9 @@ export default function contribute(server: PluginServerContext) {
     const { connections } = await configuration();
     const connection = connections.find((candidate) => candidate.id === connectionId && isConfigured(candidate));
     if (!connection) throw new Error("The selected Gateway connection is unavailable.");
-    const selected = (await profiles(connection, 5_000)).find(({ id }) => id === profile);
-    if (!selected) throw new Error("Warm pool data is unavailable for this profile.");
-    const count = selected.warmPoolCount ?? 0;
-    const bounds = selected.warmPoolSizing;
-    const observed = await planner.observation(connection, selected.id, count, bounds);
-    return bounds ? { mode: "auto" as const, ...bounds, ...observed }
-      : { mode: "fixed" as const, target: count, ...observed };
+    const observed = await planner.observation(connection, profile);
+    if (!observed) throw new Error("Warm pool data is unavailable for this profile.");
+    return observed;
   });
   server.handle(setProfileMount, ({ connectionId, profile, id, enabled, revision }) =>
     mountRequest(connectionId, profile, { id, enabled, revision }));
