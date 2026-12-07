@@ -60,8 +60,16 @@ type activityEntry struct {
 	last   time.Time
 }
 
+type sandboxControllerClient interface {
+	GetSandbox(context.Context, string) (*leadership.SandboxPod, error)
+	ListSandboxPods(context.Context, string) ([]leadership.SandboxPod, error)
+	CreateSandbox(context.Context, any) (*leadership.SandboxPod, error)
+	DeleteSandbox(context.Context, *leadership.SandboxPod, bool) error
+	CreateEvent(context.Context, *leadership.SandboxPod, string, string, string, string) error
+}
+
 type Controller struct {
-	client              *leadership.KubeClient
+	client              sandboxControllerClient
 	store               *sessionstorage.Store
 	leader              streamLeader
 	writers             writerManager
