@@ -115,6 +115,7 @@ type Profile struct {
 	SharedHome             *SharedHome      `json:"sharedHome"`
 	OptionalMounts         map[string]Mount `json:"optionalMounts"`
 	SessionPersistence     *Sessions        `json:"sessionPersistence"`
+	FirecrackerImage       string           `json:"firecrackerImage"`
 	Docker                 *Docker          `json:"docker"`
 	MCPRelay               *Relay           `json:"mcpRelay"`
 	SSH                    *SSH             `json:"ssh"`
@@ -129,6 +130,7 @@ const (
 )
 
 var (
+	digestImage    = regexp.MustCompile(`^[^@[:space:]]+@sha256:[0-9a-f]{64}$`)
 	identifier     = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$`)
 	controlChar    = regexp.MustCompile(`[\x00-\x1f\x7f-\x9f]`)
 	optionalPath   = regexp.MustCompile(`^[\w.-]+(?:/[\w.-]+)*$`)
@@ -331,6 +333,26 @@ func DecodeProfile(id string, input json.RawMessage) (Profile, error) {
 	}
 	if id == "docker" && !p.Privileged() {
 		return p, errors.New("enable Docker for the docker profile")
+	}
+	if p.FirecrackerImage != "" {
+		if id != "anyshift-stack" || !p.Privileged() || !digestImage.MatchString(p.FirecrackerImage) {
+			return p, errors.New("Firecracker requires the Docker-enabled anyshift-stack profile and a digest-pinned image")
+		}
+		for _, c := range containerList(p) {
+			if c["name"] == firecrackerName || hasVolume(c, firecrackerName) {
+				return p, errors.New("Firecracker container and mounts are controller-managed")
+			}
+			for _, m := range objects(c["volumeMounts"]) {
+				if PathsOverlap(str(m["mountPath"]), firecrackerMount) {
+					return p, errors.New("mount overlaps Firecracker state")
+				}
+			}
+		}
+		for _, volume := range objects(p.PodSpec["volumes"]) {
+			if volume["name"] == firecrackerName {
+				return p, errors.New("Firecracker volume is controller-managed")
+			}
+		}
 	}
 	if err := p.Worktree.validate(); err != nil {
 		return p, err
@@ -704,6 +726,9 @@ func (p Profile) Info(id string) Object {
 	}
 	if privileged {
 		resources = append(resources, containerResources("sidecar", "docker", p.Docker.Resources))
+	}
+	if p.FirecrackerImage != "" {
+		resources = append(resources, containerResources("sidecar", firecrackerName, firecrackerResources()))
 	}
 	if p.MCPRelay != nil {
 		resources = append(resources, containerResources("sidecar", relayName, relayResources))

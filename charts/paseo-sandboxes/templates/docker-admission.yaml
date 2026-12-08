@@ -8,6 +8,10 @@
 {{- if not (and (kindIs "map" $profile.docker) (kindIs "bool" $profile.docker.enabled) $profile.docker.enabled) }}
 {{- fail "Docker admission requires a dedicated backend with exactly one Docker-enabled profile." }}
 {{- end }}
+{{- $firecracker := default "" $profile.firecrackerImage }}
+{{- if and $firecracker (or (ne $profileName "anyshift-stack") (not (regexMatch "^[^@[:space:]]+@sha256:[a-f0-9]{64}$" $firecracker))) }}
+{{- fail "Firecracker admission requires the anyshift-stack profile and a digest-pinned image." }}
+{{- end }}
 {{- if $profile.sidecars }}
 {{- fail "Docker admission does not permit additional sidecars." }}
 {{- end }}
@@ -322,9 +326,12 @@ spec:
           variables.gitLayoutValid &&
           size(variables.pod.volumes) == (variables.repositoryPath == '' ? (variables.gitLayout == 'standalone' ? 4 : 3) : 7) +
             (size(variables.sharedHomeMounts) == 0 ? 0 : 1) + 1 + 1 +
-            (variables.pod.volumes.exists(v, v.name == 'sandbox-git') ? 1 : 0) + (size(variables.submodules) > 0 ? 1 : 0) &&
+            (variables.pod.volumes.exists(v, v.name == 'sandbox-git') ? 1 : 0) + (size(variables.submodules) > 0 ? 1 : 0){{ if $firecracker }} + 1{{ end }} &&
           variables.pod.volumes.all(v,
-            (((v.name in ['git-worktrees', 'git-admin-logs'] && variables.gitLayout == 'linked') ||
+            ({{ if $firecracker }}(v.name == 'firecracker' && has(v.emptyDir) &&
+              (!has(v.emptyDir.medium) || v.emptyDir.medium == '') &&
+              has(v.emptyDir.sizeLimit) && quantity(v.emptyDir.sizeLimit).compareTo(quantity('12Gi')) == 0) ||
+            {{ end }}((v.name in ['git-worktrees', 'git-admin-logs'] && variables.gitLayout == 'linked') ||
               (v.name == 'git-submodule-logs' && variables.gitLayout == 'linked' && size(variables.submodules) > 0) ||
               (v.name == 'git-logs' && variables.gitLayout in ['linked', 'standalone'])) && has(v.emptyDir) &&
               (!has(v.emptyDir.medium) || v.emptyDir.medium == '') && !has(v.emptyDir.sizeLimit)) ||
@@ -347,8 +354,31 @@ spec:
             (v.name == {{ $shape.socket.name | toJson }} && has(v.emptyDir) && (!has(v.emptyDir.medium) || v.emptyDir.medium == '')) ||
             (v.name == {{ (first $shape.stateMounts).name | toJson }} && has(v.emptyDir) && (!has(v.emptyDir.medium) || v.emptyDir.medium == '') &&
               {{ if $profile.docker.sizeLimit }}has(v.emptyDir.sizeLimit) && quantity(v.emptyDir.sizeLimit).compareTo(quantity({{ $profile.docker.sizeLimit | toString | toJson }})) == 0{{ else }}!has(v.emptyDir.sizeLimit){{ end }})) &&
-          size(variables.pod.containers) == 3 &&
+          size(variables.pod.containers) == {{ if $firecracker }}4{{ else }}3{{ end }} &&
           variables.pod.containers.all(c,
+            {{ if $firecracker }}
+            (c.name == 'firecracker' &&
+              c.image == {{ $firecracker | toJson }} &&
+              has(c.command) && c.command == ['/usr/local/bin/paseo-firecracker'] &&
+              !has(c.args) && !has(c.env) && !has(c.envFrom) &&
+              !has(c.lifecycle) && !has(c.workingDir) && !has(c.ports) &&
+              !has(c.livenessProbe) && !has(c.readinessProbe) && !has(c.startupProbe) &&
+              has(c.securityContext) && c.securityContext.privileged == false &&
+              c.securityContext.allowPrivilegeEscalation == false &&
+              c.securityContext.runAsUser == 0 && c.securityContext.runAsGroup == 1000 &&
+              c.securityContext.runAsNonRoot == false &&
+              c.securityContext.seccompProfile.type == 'RuntimeDefault' &&
+              c.securityContext.capabilities.drop == ['ALL'] &&
+              c.securityContext.capabilities.add == ['NET_ADMIN'] &&
+              has(c.resources) && has(c.resources.limits) &&
+              'lab.lerenn.net/firecracker' in c.resources.limits &&
+              quantity(c.resources.limits['lab.lerenn.net/firecracker']).compareTo(quantity('1')) == 0 &&
+              has(c.volumeMounts) && size(c.volumeMounts) == 1 &&
+              c.volumeMounts.all(m, m.name == 'firecracker' && m.mountPath == '/run/paseo-firecracker' &&
+                !has(m.subPath) && !has(m.subPathExpr) && !has(m.recursiveReadOnly) &&
+                (!has(m.readOnly) || !m.readOnly) &&
+                (!has(m.mountPropagation) || m.mountPropagation == 'None'))) ||
+            {{ end }}
             (c.name == {{ $relayShape.name | toJson }} &&
               c.image == {{ $controllerImage | toJson }} &&
               has(c.command) && c.command == {{ $relayShape.command | toJson }} &&
@@ -398,7 +428,9 @@ spec:
                 (has(variables.pod.securityContext) && has(variables.pod.securityContext.runAsGroup) ? variables.pod.securityContext.runAsGroup : 0)) == {{ int $sessions.gid }} &&
               size(c.volumeMounts) == (variables.repositoryPath == '' ? 2 : 3) + size(variables.sharedHomeMounts) + 1 +
                 c.volumeMounts.filter(m, (m.name == 'shared-home' && variables.sshPath != '' && has(m.subPath) && m.subPath.startsWith(variables.sshPath + '/')) || m.name == 'sandbox-git').size() +
-                size(variables.gitMounts) + 8 * size(variables.submodules) &&
+                size(variables.gitMounts) + 8 * size(variables.submodules){{ if $firecracker }} + 1 &&
+              c.volumeMounts.exists(m, m.name == 'firecracker' && m.mountPath == '/run/paseo-firecracker' &&
+                !has(m.subPath) && (!has(m.readOnly) || !m.readOnly)){{ end }} &&
               size(variables.submodules) <= 128 &&
           size(c.volumeMounts.filter(m, m.mountPath.startsWith((string(variables.repositoryPath) + '/modules/')))) == 8 * size(variables.submodules) &&
           variables.subBound &&
