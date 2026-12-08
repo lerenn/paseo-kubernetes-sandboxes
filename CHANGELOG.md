@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.9.20
+
+- Retain warm standby pods briefly during delayed inventory refreshes while rejecting stale claims.
+
 ## v0.9.19
 
 - Remove the Sandboxed chat launcher and its background launch handlers.
