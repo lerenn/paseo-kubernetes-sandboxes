@@ -37,6 +37,7 @@ export type HookDeps = {
   warmLaunch?: (connectionId: string, profile: string, workspaceId: string, gitDir: string, outcome: WarmOutcome) => void;
   ensured?: (workspaceId: string) => void;
   provisioning?: () => () => void;
+  beforeProvision?: () => void;
 };
 
 export type LaunchInput = {
@@ -124,6 +125,7 @@ export async function wrapFor(deps: HookDeps, input: LaunchInput): Promise<Wrap 
         {
           timeoutMs: deadline - Date.now(), ...(revision ? { credentialRevision: revision } : {}),
           launchId: deps.identity?.launchId,
+          beforeRequest: deps.beforeProvision,
           onStart: (start) => {
             if (start.warmOutcome && repo.gitDir) {
               deps.warmLaunch?.(connection.id, workspace.profile!, input.workspaceId!, repo.gitDir, start.warmOutcome);
@@ -150,7 +152,9 @@ export async function wrapFor(deps: HookDeps, input: LaunchInput): Promise<Wrap 
           }
         };
         try {
+          deps.beforeProvision?.();
           const start = await ensure(reportStart);
+          deps.beforeProvision?.();
           if (!observed && start) reportStart(start);
           lifecycle("provision", "ready", { ...identity, podUid: start?.podUid }, { since, write: deps.log });
           return start;

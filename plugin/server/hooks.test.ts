@@ -310,3 +310,20 @@ test("only a launch the controller served clears a kept crash; one still waiting
   await wrapFor({ ...deps, ensured: (id: string) => { served.push(id); }, ensure: async () => ({ warm: true as const }) }, launch);
   assert.equal(served.join(), String(launch.workspaceId));
 });
+
+test("an archive during provision prevents the launch from returning a wrapper", async () => {
+  let archived = false;
+  let finished = false;
+  await assert.rejects(wrapFor({
+    ...deps,
+    beforeProvision: () => {
+      if (archived) throw new Error("The workspace has been archived.");
+    },
+    provisioning: () => () => { finished = true; },
+    ensure: async (_settings, _workspace, _paths, options) => {
+      options?.beforeRequest?.();
+      archived = true;
+    },
+  }, launch), /workspace has been archived/);
+  assert.equal(finished, true);
+});

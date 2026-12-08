@@ -161,13 +161,24 @@ export default function contribute(server: PluginServerContext) {
   // A launch the controller served ends a kept crash shown on the badge.
   const ensured = (workspaceId: string) => crashRecovery.launched(workspaceId);
 
-  const provisioning = new Map<string, number>();
+  const provisioning = new Map<string, Set<Promise<void>>>();
+  const archived = new Set<string>();
+
+  function assertNotArchived(workspaceId: string) {
+    if (archived.has(workspaceId)) throw new Error("The workspace has been archived.");
+  }
+
   function trackProvisioning(workspaceId: string) {
-    provisioning.set(workspaceId, (provisioning.get(workspaceId) ?? 0) + 1);
+    assertNotArchived(workspaceId);
+    const pending = provisioning.get(workspaceId) ?? new Set<Promise<void>>();
+    provisioning.set(workspaceId, pending);
+    let resolve!: () => void;
+    const promise = new Promise<void>((done) => { resolve = done; });
+    pending.add(promise);
     return () => {
-      const remaining = (provisioning.get(workspaceId) ?? 1) - 1;
-      if (remaining > 0) provisioning.set(workspaceId, remaining);
-      else provisioning.delete(workspaceId);
+      pending.delete(promise);
+      if (!pending.size) provisioning.delete(workspaceId);
+      resolve();
     };
   }
 
@@ -203,10 +214,17 @@ export default function contribute(server: PluginServerContext) {
       }
       const config = await configuration();
       const saved = config.workspaces.some(({ id }) => id === workspaceId) || config.localWorkspaces.includes(workspaceId);
-      const workspace = saved ? undefined : await paseo.workspaces.ref(workspaceId).refresh();
+      const savedRoute = workspaceRoute(config, workspaceId);
+      const workspace = saved && (input.reuseOnly || !savedRoute) ? undefined
+        : await paseo.workspaces.ref(workspaceId).refresh();
       if (!saved && !workspace) throw new Error("Kubernetes Sandbox could not read the workspace execution route.");
       const effective = withWorkspaceExecution(config, workspace ? [workspace] : []);
-      const tracked = Boolean(workspaceRoute(effective, workspaceId) && !input.reuseOnly && !input.allowUnassigned);
+      const routed = Boolean(workspaceRoute(effective, workspaceId));
+      if (routed && !input.reuseOnly && (!workspace || workspace.archivingAt || archived.has(workspaceId))) {
+        if (!input.allowUnassigned) throw new Error("The workspace is unavailable or is being archived.");
+        input = { ...input, reuseOnly: true };
+      }
+      const tracked = routed && !input.reuseOnly && !input.allowUnassigned;
       if (tracked) lifecycle("launch", "start", identity);
       try {
         const startTimeoutMs = () => Math.max(1_000, timeoutMs - (Date.now() - started));
@@ -220,7 +238,8 @@ export default function contribute(server: PluginServerContext) {
           return result;
         } : undefined;
         const options = { startTimeoutMs: startTimeoutMs(), ...(setup && { setup }), replaceStale,
-          identity, provisioning: () => trackProvisioning(workspaceId) };
+          identity, provisioning: () => trackProvisioning(workspaceId),
+          beforeProvision: () => assertNotArchived(workspaceId) };
         const wrap = await wrapFor({ configuration: async () => effective, ...options, restarted, crashKept, ensured, warmLaunch: planner.launch }, input);
         if (tracked && wrap) lifecycle("launch", "wrapped", identity, { since });
         return wrap;
@@ -497,11 +516,15 @@ export default function contribute(server: PluginServerContext) {
       void crashRecovery.turnFailed(agent, paseo.agents.ref(agent.id));
     }),
     server.addHook("workspace.archive.after", async ({ workspace }) => {
+      archived.add(workspace.id);
+      const pending = [...(provisioning.get(workspace.id) ?? [])];
       void reservations.forget(workspace.cwd).catch(() => undefined);
       void setupGate.forget(workspace.id).catch(() => undefined);
       crashRecovery.forget(workspace.id);
       const route = workspaceRoute(withWorkspaceExecution(await configuration(), [workspace]), workspace.id);
       if (!route || !isConfigured(route.connection)) return;
+      // Wait for the last PUT response before DELETE so an in-flight create cannot follow cleanup.
+      await Promise.all(pending);
       await stopWithLog(route.connection, workspace.id, true).catch(() => {
         console.error("Kubernetes Sandbox could not delete the sandbox of an archived workspace; the idle timeout will remove it.");
       });

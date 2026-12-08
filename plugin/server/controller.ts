@@ -61,11 +61,12 @@ export type SandboxStart = z.infer<typeof sandboxStart>;
 export type SandboxStatus = z.infer<typeof sandboxStatus>;
 
 // Retry only a named refusal before the sandbox operation was dispatched, using a fresh connection.
-export async function call<T>(c: Connection, method: string, path: string, body?: unknown, timeoutMs = 15_000): Promise<T> {
+export async function call<T>(c: Connection, method: string, path: string, body?: unknown, timeoutMs = 15_000, beforeRequest?: () => void): Promise<T> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
+    beforeRequest?.();
     try {
-      return await requestGateway<T>(c, method, path, body, Math.max(1, deadline - Date.now()));
+      return await requestGateway<T>(c, method, path, body, Math.max(1, deadline - Date.now()), false, beforeRequest);
     } catch (error) {
       if (!(error instanceof RolloutRefusal) || Date.now() + 500 >= deadline) throw error;
       await new Promise((resolve) => setTimeout(resolve, 500));
@@ -91,7 +92,7 @@ function gatewayConnectionError(error: NodeJS.ErrnoException): ControllerError {
 }
 
 // One JSON request to the Gateway. The token is read per call (a rotated file is picked up) and never logged.
-function requestGateway<T>(c: Connection, method: string, path: string, body?: unknown, timeoutMs = 15_000, retried = false): Promise<T> {
+function requestGateway<T>(c: Connection, method: string, path: string, body?: unknown, timeoutMs = 15_000, retried = false, beforeRequest?: () => void): Promise<T> {
   const level = gatewayLevels.get(c.controllerUrl) ?? initialSandboxApi;
   return new Promise((resolve, reject) => {
     let token = "";
@@ -154,7 +155,10 @@ function requestGateway<T>(c: Connection, method: string, path: string, body?: u
           // A refused request was never acted on, so it is safe to resend at the level the Gateway serves.
           // The body is the same at every level today; see internal/gateway/upstream.go before adding a level.
           if (status === 409 && parsed?.sandboxApi && next !== undefined && next !== level && !retried) {
-            return void requestGateway<T>(c, method, path, body, timeoutMs, true).then(resolve, reject);
+            return void Promise.resolve().then(() => {
+              beforeRequest?.();
+              return requestGateway<T>(c, method, path, body, timeoutMs, true);
+            }).then(resolve, reject);
           }
           if (status >= 200 && status < 300) resolve(parsed as T);
           else reject(new ControllerError(status, String(parsed?.error ?? `The Gateway answered ${status}.`),
@@ -205,7 +209,7 @@ export async function ensureSandbox(
   c: Connection & { profile: string; privileged?: boolean },
   workspaceId: string,
   paths: { root: string; gitDir: string | null; git: GitLayout; ssh?: string[] },
-  { timeoutMs = 25_000, intervalMs = 1000, credentialRevision, launchId, onStart }: { timeoutMs?: number; intervalMs?: number; credentialRevision?: string; launchId?: string; onStart?: (start: SandboxStart) => void } = {},
+  { timeoutMs = 25_000, intervalMs = 1000, credentialRevision, launchId, onStart, beforeRequest }: { timeoutMs?: number; intervalMs?: number; credentialRevision?: string; launchId?: string; onStart?: (start: SandboxStart) => void; beforeRequest?: () => void } = {},
 ): Promise<(SandboxStart & { gitSubmodules?: string[]; podUid?: string }) | undefined> {
   let start: SandboxStart | undefined;
   const deadline = Date.now() + timeoutMs;
@@ -222,7 +226,8 @@ export async function ensureSandbox(
   for (;;) {
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw new SandboxProvisioningPending();
-    const response = await call<{ sandbox: SandboxStatus; start?: unknown }>(c, "PUT", sandboxPath(workspaceId), body, Math.min(remaining, 15_000));
+    const response = await call<{ sandbox: SandboxStatus; start?: unknown }>(c, "PUT", sandboxPath(workspaceId), body, Math.min(remaining, 15_000), beforeRequest);
+    beforeRequest?.();
     const { sandbox } = response;
     // The request that started the sandbox says whether it claimed a warm pod (newer controllers; older ones omit it).
     const parsed = sandboxStart.safeParse(response.start);
