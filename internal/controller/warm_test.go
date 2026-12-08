@@ -557,3 +557,25 @@ func TestWarmReconcileRemovesUnassignedPodWhenClaimHoldEnds(t *testing.T) {
 		t.Fatalf("abandoned standby cleanup: deleted %v, reason %q", f.deleted, reason)
 	}
 }
+
+func TestWarmInventoryRefreshDelayDoesNotRecreateStandby(t *testing.T) {
+	w, current, f := rotationFixture(t, 1, "one")
+	entry := current.reservations[0]
+	rotationSeed(w, current, f, entry, false, true)
+	current.until = time.Now().Add(-time.Second)
+	rotationReconcile(t, w, current)
+	call := Request{Principal: current.principal, Profile: current.name}
+	pod, _, outcome, err := w.claim(context.Background(), call, current.profile, "workspace", entry.staged, "")
+	if err != nil || pod != nil || outcome != "unavailable" || len(f.deleted) != 0 || f.created != 0 {
+		t.Fatalf("expired inventory changed or assigned its standby: outcome %q, pod %v, error %v, deleted %v, created %d", outcome, pod, err, f.deleted, f.created)
+	}
+	current.until = time.Now().Add(inventoryTTL)
+	if states := rotationReconcile(t, w, current); states["one"] != "ready" || len(f.deleted) != 0 || f.created != 0 {
+		t.Fatalf("refresh did not reuse standby: states %v, deleted %v, created %d", states, f.deleted, f.created)
+	}
+	current.until = time.Now().Add(-inventoryCleanupGrace - time.Second)
+	rotationReconcile(t, w, current)
+	if len(f.deleted) != 1 || f.deleted[0] != "one" {
+		t.Fatalf("expired standby was not cleaned up: %v", f.deleted)
+	}
+}

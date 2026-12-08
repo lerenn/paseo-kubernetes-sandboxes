@@ -20,10 +20,11 @@ import (
 )
 
 const (
-	reservationLabel = "paseo.dev/reservation"
-	poolRevision     = "paseo.dev/pool-revision"
-	inventoryTTL     = 30 * time.Second
-	warmReadyTimeout = 5 * time.Minute
+	reservationLabel      = "paseo.dev/reservation"
+	poolRevision          = "paseo.dev/pool-revision"
+	inventoryTTL          = 30 * time.Second
+	inventoryCleanupGrace = 2 * time.Minute
+	warmReadyTimeout      = 5 * time.Minute
 )
 
 var reservationID = regexp.MustCompile(`^[a-f0-9]{32}$`)
@@ -291,9 +292,15 @@ func (current *warmInventory) retry(id string, problem warmProblem) {
 }
 
 func (w *warmPool) reconcile(ctx context.Context, current *warmInventory) (map[string]string, error) {
+	now := time.Now()
+	valid := current.until.After(now)
+	// A late refresh prevents claims immediately. Keep the existing pods briefly
+	// so a slow checkout verification does not force another provisioning cycle.
+	if !valid && current.invalid == "" && current.until.Add(inventoryCleanupGrace).After(now) {
+		return nil, nil
+	}
 	c := w.controller
 	rev, components, selected := w.revision(current, "")
-	valid := current.until.After(time.Now())
 	pending := map[string]reservation{}
 	if valid {
 		for _, entry := range current.reservations {
