@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.9.16
+
+- Rename the sidebar entry to Kubernetes Sandboxes and move the sandbox requirement into Profiles.
+
 ## v0.9.15
 
 - Preserve stdin bytes across Kubernetes exec WebSocket frames, including long JSON-RPC requests sent to Codex through non-PTY pipes.
