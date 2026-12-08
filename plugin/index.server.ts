@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { lifecycle, type Identity } from "./server/lifecycle-log.js";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
@@ -305,6 +306,48 @@ export default function contribute(server: PluginServerContext) {
       return { localAllowed, profiles: [], error: "This host’s Gateway profiles are unavailable." };
     }
   });
+  // Host-local discovery for other trusted workspace creators. Only labels and
+  // workspace metadata are exported. The create hook still authorizes each choice.
+  const executionCatalogDirectory = join(paseoHome, "plugin-data", "workspace-executions");
+  const executionCatalogPath = join(executionCatalogDirectory, "kubernetes-sandbox.json");
+  const catalogPublisher = randomUUID();
+  let catalogStopped = false;
+  let catalogTimer: ReturnType<typeof setTimeout>;
+  async function refreshExecutionCatalog() {
+    try {
+      const config = await configuration();
+      const gateways = config.connections.filter(isConfigured);
+      const choices = config.requireSandboxProfile ? [] : [
+        { id: "local", label: "Local", isolation: "local", metadata: { [executionKey]: "local" } },
+      ];
+      const routes = await Promise.all(gateways.map(async (gateway) => {
+        const allowed = await profiles(gateway, 5_000);
+        return executionProfiles(allowed).map(({ id, label, privileged }) => ({
+          id: JSON.stringify([gateway.id, id, privileged]),
+          label: gateways.length > 1 ? `${label} (${gateway.name})` : label,
+          isolation: "worktree",
+          metadata: { [executionKey]: { connectionId: gateway.id, profile: id, privileged } },
+        }));
+      }));
+      if (catalogStopped) return;
+      await mkdir(executionCatalogDirectory, { recursive: true, mode: 0o700 });
+      const temporary = `${executionCatalogPath}.${randomUUID()}.tmp`;
+      try {
+        await writeFile(temporary, JSON.stringify({
+          version: 1, publisher: catalogPublisher, pid: process.pid, expiresAt: Date.now() + 60_000, choices: [...choices, ...routes.flat()],
+        }), { mode: 0o600 });
+        if (!catalogStopped) await rename(temporary, executionCatalogPath);
+      } finally {
+        await rm(temporary, { force: true });
+      }
+    } catch {
+      // Preserve the last successful snapshot until it expires.
+    } finally {
+      if (!catalogStopped) catalogTimer = setTimeout(() => void refreshExecutionCatalog(), 20_000).unref();
+    }
+  }
+  void refreshExecutionCatalog();
+
   async function mountRequest(connectionId: string, profile: string, update?: { id: string; enabled: boolean; revision: string }) {
     const { connections } = await configuration();
     const connection = connections.find((candidate) => candidate.id === connectionId && isConfigured(candidate));
@@ -545,6 +588,11 @@ export default function contribute(server: PluginServerContext) {
   });
 
   return () => {
+    catalogStopped = true;
+    clearTimeout(catalogTimer);
+    void readFile(executionCatalogPath, "utf8").then(async (contents) => {
+      if (JSON.parse(contents).publisher === catalogPublisher) await rm(executionCatalogPath, { force: true });
+    }).catch(() => undefined);
     planner.stop();
     for (const remove of removers) remove();
     void ensureSocket.then((socket) => {
