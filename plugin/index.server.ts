@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
+import { createSandboxChats, sandboxChatLabel } from "./server/sandbox-chat.js";
 import { lifecycle, type Identity } from "./server/lifecycle-log.js";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { podsList, controllerCheck, executionOptions, prepareCheckout, prepareSettingsSave, profileMounts, readProfileMounts, readWarmPool, setProfileMount, sandboxRestarts, sandboxStop, workspaceSetupRetry, workspaceSetupStatus, workspaceLaunchStatus, workspacesList, type SandboxState, type WorkspaceProgress, type WorkspaceSetup } from "./shared/contracts.js";
+import { podsList, readSandboxChat, submitSandboxChat, controllerCheck, executionOptions, prepareCheckout, prepareSettingsSave, profileMounts, readProfileMounts, readWarmPool, setProfileMount, sandboxRestarts, sandboxStop, workspaceSetupRetry, workspaceSetupStatus, workspaceLaunchStatus, workspacesList, type SandboxState, type WorkspaceProgress, type WorkspaceSetup } from "./shared/contracts.js";
 import { isConfigured, workspaceRoute, sandboxSettings, type Configuration } from "./shared/settings.js";
 import { call, ControllerError, GatewayUnavailable, getSandbox, getSandboxFailure, health, profiles, SandboxProvisioningPending, stopSandbox, type SandboxStatus } from "./server/controller.js";
 import { createCrashRecovery } from "./server/crash-recovery.js";
@@ -252,6 +253,43 @@ export default function contribute(server: PluginServerContext) {
     }
   }
 
+  async function chatWorkspace(workspaceId: string, paseo: PaseoApi) {
+    const workspace = await paseo.workspaces.ref(workspaceId).refresh();
+    if (!workspace?.workspaceDirectory || workspace.archivingAt || archived.has(workspaceId)) {
+      throw new Error("The workspace is unavailable.");
+    }
+    const route = workspaceRoute(withWorkspaceExecution(await configuration(), [workspace]), workspaceId);
+    if (!route?.workspace.profile || !isConfigured(route.connection)) throw new Error("Assign a sandbox profile to this workspace first.");
+    return workspace;
+  }
+
+  const chats = createSandboxChats(join(paseoHome, ".kubernetes-sandbox", "chats"), async (workspaceId, paseo, signal) => {
+    const workspace = await chatWorkspace(workspaceId, paseo);
+    const started = Date.now();
+    for (;;) {
+      signal.throwIfAborted();
+      assertNotArchived(workspaceId);
+      const pending = await setupGate.check(workspaceId, { budgetMs: 1_000 });
+      if (!pending) break;
+      if (Date.now() - started >= pending.timeoutSeconds * 1_000) throw new Error("The workspace did not finish setup in time.");
+    }
+    signal.throwIfAborted();
+    const wrap = await launch({ workspaceId, cwd: workspace.workspaceDirectory!, env: {} }, paseo, { withSetup: false, timeoutMs: 300_000 });
+    signal.throwIfAborted();
+    if (!wrap) throw new Error("The workspace no longer has a sandbox profile.");
+    await chatWorkspace(workspaceId, paseo);
+  });
+
+  server.handle(readSandboxChat, async ({ workspaceId }, { paseo }) => {
+    await chats.resume(paseo);
+    return chats.status(workspaceId, paseo);
+  });
+  server.handle(submitSandboxChat, async ({ workspaceId, request }, { paseo }) => {
+    await chats.resume(paseo);
+    await chatWorkspace(workspaceId, paseo);
+    return chats.submit(workspaceId, request, paseo);
+  });
+
   server.handle(prepareSettingsSave, async ({ revision, values }, { paseo }) => {
     const current = await settings.read();
     if (current.revision !== revision) throw new Error("Settings changed. Try again.");
@@ -348,6 +386,7 @@ export default function contribute(server: PluginServerContext) {
     return workspaceProgress(config, workspaceId, workspace.workspaceDirectory ?? workspace.projectRootPath);
   });
   server.handle(workspacesList, async (_, { paseo }) => {
+    void chats.resume(paseo);
     const c = await configuration();
     const list = await paseo.workspaces.list();
     const effective = withWorkspaceExecution(c, list.entries);
@@ -455,6 +494,9 @@ export default function contribute(server: PluginServerContext) {
       return prepared;
     }),
     server.addHook("agent.open.before", async ({ request }, { paseo }) => {
+      const queuedChat = request.purpose !== "history" && request.labels[sandboxChatLabel] === request.agentId;
+      if (queuedChat && !request.workspaceId) throw new Error("The sandbox chat has no workspace.");
+      if (queuedChat) await chatWorkspace(request.workspaceId!, paseo);
       const notes: string[] = [];
       let wrap;
       try {
@@ -464,6 +506,7 @@ export default function contribute(server: PluginServerContext) {
           env: request.env,
           wrap: request.wrap,
           allowUnassigned: request.purpose === "history",
+          reuseOnly: queuedChat && request.reason === "create",
           provider: request.provider,
           notes,
         }, paseo);
@@ -471,6 +514,7 @@ export default function contribute(server: PluginServerContext) {
         if (error instanceof SandboxProvisioningPending) throw error;
         throw new Error("Kubernetes Sandbox could not open the agent. Check the workspace status and Execution settings before retrying.");
       }
+      if (!wrap && queuedChat) throw new Error("The workspace sandbox is not ready.");
       if (!wrap) return undefined;
       return { ...request, wrap, ...(notes.length && { appendSystemPrompt: [...(request.appendSystemPrompt ?? []), ...notes] }) };
     }),
@@ -545,6 +589,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   return () => {
+    chats.dispose();
     planner.stop();
     for (const remove of removers) remove();
     void ensureSocket.then((socket) => {

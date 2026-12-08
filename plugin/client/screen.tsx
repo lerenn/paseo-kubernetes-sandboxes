@@ -11,6 +11,7 @@ import {
 } from "../shared/settings.js";
 import { executionProfiles } from "../shared/execution.js";
 import { ProfilePage } from "./profile-details.js";
+import { SandboxChat } from "./sandbox-chat.js";
 import { PodsPage } from "./pods.js";
 import { Badge, Button, Card, Choice, Field } from "./components.js";
 
@@ -139,13 +140,14 @@ function blankConnection(id: string, name = ""): NamedConnection {
   return { id, name, gateway: true, controllerUrl: "", tokenFile: "", caFile: "" };
 }
 
-export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
+export function SandboxScreen({ host, theme, layout, navigation }: PluginScreenProps) {
   const settings = useSettings(sandboxSettings);
   const check = useRpc(controllerCheck);
   const list = useRpc(workspacesList);
   const stop = useRpc(sandboxStop);
   const retrySetup = useRpc(workspaceSetupRetry);
   const prepareSave = useRpc(prepareSettingsSave);
+  const [chat, setChat] = useState<{ workspaceId: string; title: string; hostId: string } | null>(null);
   const [tab, setTab] = useState<TabId>(TABS[0].id);
   const [editor, setEditor] = useState<{ connection: NamedConnection; existing: boolean } | null>(null);
   const [editorCheck, setEditorCheck] = useState<Awaited<ReturnType<typeof check>> | null>(null);
@@ -386,6 +388,9 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
             </ProfilePage>
           )}
 
+          {tab === "workspaces" && chat?.hostId === host.id && <SandboxChat key={chat.workspaceId}
+            workspaceId={chat.workspaceId} title={chat.title} host={host} theme={theme} navigation={navigation} onClose={() => setChat(null)} />}
+
           {tab === "workspaces" && <Card theme={theme} icon="FolderGit2" title="Workspaces" description="Manage workspaces assigned to a sandbox.">
             <Button theme={theme} label="Refresh status" disabled={busy || settings.status !== "ready"}
               onPress={() => void action(async () => setRows((await list({})).workspaces))} />
@@ -432,6 +437,10 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
                       </View>
                       <View role="cell" style={workspaceTable.actions}>
                         <View style={workspaceTable.buttons}>
+                          {row.assignedProfile && isConfigured(connection) && <Button theme={theme} label="Sandboxed chat"
+                            accessibilityLabel={rowActionLabel("Sandboxed chat")}
+                            onPress={() => setChat({ workspaceId: row.id, title, hostId: host.id })} />}
+
                           {!hasSandbox && !choosing && (
                             <Button theme={theme} label="Change profile"
                               accessibilityLabel={rowActionLabel("Change profile")}

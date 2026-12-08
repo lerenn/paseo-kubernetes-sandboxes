@@ -277,3 +277,29 @@ export function compatibleSandboxApi(value: string | string[] | undefined): bool
 // Controllers may append "(privileged)" to a label; views that mark privilege separately drop it.
 export const displayLabel = ({ label, privileged }: { label: string; privileged: boolean }) =>
   privileged ? label.replace(/\s*\(privileged\)$/i, "") : label;
+
+export const sandboxChatStatus = z.object({
+  id: z.string().uuid(),
+  state: z.enum(["waiting", "starting", "ready", "failed", "uncertain"]),
+  agentId: z.string().optional(),
+  error: z.string().optional(),
+});
+export type SandboxChatStatus = z.infer<typeof sandboxChatStatus>;
+
+const sandboxChatWorkspace = z.string().min(1).max(200);
+export const readSandboxChat = defineRpc({
+  name: "sandbox-chat.status",
+  input: z.object({ workspaceId: sandboxChatWorkspace }),
+  output: sandboxChatStatus.nullable(),
+});
+export const submitSandboxChat = defineRpc({
+  name: "sandbox-chat.submit",
+  input: z.object({
+    workspaceId: sandboxChatWorkspace,
+    request: z.union([
+      z.object({ prompt: z.string().trim().min(1).max(64_000), previousId: z.string().uuid().optional() }),
+      z.object({ retryId: z.string().uuid() }),
+    ]),
+  }),
+  output: sandboxChatStatus.nullable(),
+});
