@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.9.21
+
+- Run independent launch-time submodule checks with up to four workers.
+
 ## v0.9.20
 
 - Retain warm standby pods briefly during delayed inventory refreshes while rejecting stale claims.
