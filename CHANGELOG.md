@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.9.17
+
+- Prevent a pending launch from recreating a sandbox after its workspace is archived.
+
 ## v0.9.16
 
 - Rename the sidebar entry to Kubernetes Sandboxes and move the sandbox requirement into Profiles.
