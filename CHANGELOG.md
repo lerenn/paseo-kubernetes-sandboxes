@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.9.19
+
+- Remove the Sandboxed chat launcher and its background launch handlers.
+- Wrap worktree paths, badges, and actions in the Workspaces list to eliminate horizontal scrolling.
+
 ## v0.9.18
 
 - Add a Sandboxed chat action that saves the first message and starts Codex after workspace readiness.
