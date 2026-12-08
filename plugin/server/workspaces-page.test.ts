@@ -86,10 +86,14 @@ test("Workspaces shows sandbox assignments regardless of pod state", async (t) =
   assert.doesNotMatch(display(), /PPM daemon|Enable sandbox|Stop sandbox for Stuck sandbox/);
 
   await checkWidths(() => {
-    const table = view.root.findAllByProps({ role: "table" })[0];
-    assert.equal(table.parent?.props.horizontal, true);
-    assert.ok(table.findAllByProps({ selectable: true }).some((cell) =>
-      cell.children.includes(workspaces[1]!.directory)));
+    const list = view.root.findByProps({ accessibilityLabel: "Sandbox workspaces" });
+    assert.equal(list.parent?.props.horizontal, undefined);
+    const path = list.findAllByProps({ selectable: true }).find((cell) =>
+      cell.children.includes(workspaces[1]!.directory));
+    assert.ok(path);
+    assert.equal(path.parent?.props.style.minWidth, 0);
+    assert.equal(path.parent?.parent?.props.style[0].flexWrap, "wrap");
+    assert.doesNotMatch(display(), /Sandboxed chat/);
   });
 
   workspaces = [daemon];
