@@ -269,7 +269,7 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
             <Icon name="Boxes" size={26} color={theme.colors.accentForeground} />
           </View>
           <View style={{ flex: 1, gap: 2 }}>
-            <Text style={{ color: theme.colors.foreground, fontSize: layout.compact ? 20 : 24, fontWeight: "700" }}>Kubernetes Sandbox</Text>
+            <Text style={{ color: theme.colors.foreground, fontSize: layout.compact ? 20 : 24, fontWeight: "700" }}>Kubernetes Sandboxes</Text>
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>Run a workspace's agents, terminals and commands in a Kubernetes pod.</Text>
           </View>
           <ExternalLink href={setupGuide}>Setup guide</ExternalLink>
@@ -300,12 +300,6 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
           {(error || settings.saveError) && <Text accessibilityRole="alert" style={{ ...text, color: theme.colors.statusDanger }}>{error ?? settings.saveError}</Text>}
           {tab === "pods" && <PodsPage hostId={host.id} theme={theme} revision={revision}
             configured={config.connections.some(isConfigured)} />}
-          {tab === "connection" && <Card theme={theme} icon="Shield" title="Execution policy" description="Applies to new launches on this Paseo host.">
-            <SettingsSwitch label="Require a sandbox profile"
-              hint="Require an authorized profile for workspace agent sessions, terminals and setup commands. Existing sessions and unassigned workspace history and teardown stay available."
-              value={config.requireSandboxProfile} disabled={busy || migrating || settings.status !== "ready"}
-              onValueChange={(required) => void action(() => save({ ...config, requireSandboxProfile: required }))} />
-          </Card>}
           {tab === "connection" && <WorktreeSetupCard theme={theme} entries={config.worktreeSetup}
             disabled={busy || settings.status !== "ready"}
             onSave={(worktreeSetup) => action(() => save({ ...config, worktreeSetup }))} />}
@@ -376,6 +370,10 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
             <ProfilePage theme={theme} rows={profileRows} config={config} revision={revision}
               disabled={profileControlsDisabled} defaultPicker={defaultPicker}
               onRefresh={() => setDiscoveryRun((run) => run + 1)}>
+              <SettingsSwitch label="Require a sandbox profile"
+                hint="Require an authorized profile for workspace agent sessions, terminals and setup commands. Existing sessions and unassigned workspace history and teardown stay available."
+                value={config.requireSandboxProfile} disabled={busy || migrating || settings.status !== "ready"}
+                onValueChange={(required) => void action(() => save({ ...config, requireSandboxProfile: required }))} />
               {config.connections.length === 0 && <Text style={text}>Set up the Gateway to see available profiles.</Text>}
               {profileSources.map(({ connection, status }) => status && (
                 <View key={connection.id} style={[table.divider, { borderColor: theme.colors.border, paddingTop: 12, gap: 4 }]}>
