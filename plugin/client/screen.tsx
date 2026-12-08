@@ -11,7 +11,6 @@ import {
 } from "../shared/settings.js";
 import { executionProfiles } from "../shared/execution.js";
 import { ProfilePage } from "./profile-details.js";
-import { SandboxChat } from "./sandbox-chat.js";
 import { PodsPage } from "./pods.js";
 import { Badge, Button, Card, Choice, Field } from "./components.js";
 
@@ -131,23 +130,17 @@ function DefaultExecutionPicker({ config, rows, theme, disabled, onChange }: {
   );
 }
 
-const workspaceColumns = [
-  ["title", "Workspace"], ["path", "Worktree path"], ["profile", "Profile"],
-  ["status", "Status"], ["actions", "Actions"],
-] as const;
-
 function blankConnection(id: string, name = ""): NamedConnection {
   return { id, name, gateway: true, controllerUrl: "", tokenFile: "", caFile: "" };
 }
 
-export function SandboxScreen({ host, theme, layout, navigation }: PluginScreenProps) {
+export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
   const settings = useSettings(sandboxSettings);
   const check = useRpc(controllerCheck);
   const list = useRpc(workspacesList);
   const stop = useRpc(sandboxStop);
   const retrySetup = useRpc(workspaceSetupRetry);
   const prepareSave = useRpc(prepareSettingsSave);
-  const [chat, setChat] = useState<{ workspaceId: string; title: string; hostId: string } | null>(null);
   const [tab, setTab] = useState<TabId>(TABS[0].id);
   const [editor, setEditor] = useState<{ connection: NamedConnection; existing: boolean } | null>(null);
   const [editorCheck, setEditorCheck] = useState<Awaited<ReturnType<typeof check>> | null>(null);
@@ -388,22 +381,14 @@ export function SandboxScreen({ host, theme, layout, navigation }: PluginScreenP
             </ProfilePage>
           )}
 
-          {tab === "workspaces" && chat?.hostId === host.id && <SandboxChat key={chat.workspaceId}
-            workspaceId={chat.workspaceId} title={chat.title} host={host} theme={theme} navigation={navigation} onClose={() => setChat(null)} />}
-
-          {tab === "workspaces" && <Card theme={theme} icon="FolderGit2" title="Workspaces" description="Manage workspaces assigned to a sandbox.">
-            <Button theme={theme} label="Refresh status" disabled={busy || settings.status !== "ready"}
-              onPress={() => void action(async () => setRows((await list({})).workspaces))} />
+          {tab === "workspaces" && <Card theme={theme} icon="FolderGit2" title="Workspaces"
+            headerActions={<Button theme={theme} label="Refresh status" disabled={busy || settings.status !== "ready"}
+              onPress={() => void action(async () => setRows((await list({})).workspaces))} />}>
             {sandboxRows?.length === 0 && <Text style={text}>No sandbox workspaces on this host.</Text>}
             {!available.length && sandboxRows?.length ? <Text style={text}>Save a Gateway credential that grants access to at least one profile.</Text> : null}
-            {sandboxRows && sandboxRows.length > 0 && <ScrollView horizontal style={profileTable.scroll} contentContainerStyle={profileTable.content}>
-              <View role="table" accessibilityLabel="Workspaces" style={[table.frame, workspaceTable.frame, { borderColor: theme.colors.border }]}>
-                <View role="row" style={[table.row, workspaceTable.row, { backgroundColor: theme.colors.surface2 }]}>
-                  {workspaceColumns.map(([key, label]) => (
-                    <Text key={key} role="columnheader" style={[text, table.heading, workspaceTable[key]]}>{label}</Text>
-                  ))}
-                </View>
-                {sandboxRows.map(({ row, connection }) => {
+            {sandboxRows && sandboxRows.length > 0 &&
+              <View accessibilityLabel="Sandbox workspaces" style={[table.frame, { borderColor: theme.colors.border }]}>
+                {sandboxRows.map(({ row, connection }, index) => {
                   const chosen = checks?.get(connection.id)?.profiles.find(({ id, privileged }) =>
                     id === row.assignedProfile && (row.assignedPrivilege === undefined || privileged === row.assignedPrivilege));
                   const choosing = selection?.workspace === row.id ? selection : null;
@@ -415,16 +400,18 @@ export function SandboxScreen({ host, theme, layout, navigation }: PluginScreenP
                   const choices = choosing ? checks?.get(choosing.connectionId)?.profiles ?? [] : [];
                   const selected = choices.find(({ id }) => id === choosing?.profile);
                   return (
-                    <View key={row.id} role="row" style={[table.row, workspaceTable.row, table.divider, { borderColor: theme.colors.border }]}>
-                      <Text role="rowheader" style={[text, workspaceTable.title, table.heading, { color: theme.colors.foreground }]}>{title}</Text>
-                      <Text role="cell" style={[text, workspaceTable.path]} selectable>{row.directory}</Text>
-                      <View role="cell" style={workspaceTable.profile}>
-                        {chosen ? <Badge theme={theme} label={chosen.label} tone={chosen.privileged ? "warning" : "muted"} />
-                          : <Text style={text}>{row.assignedProfile ?? "Choose a profile"}</Text>}
+                    <View key={row.id} style={[workspaceList.item, index > 0 && table.divider, { borderColor: theme.colors.border }]}>
+                      <View style={workspaceList.summary}>
+                        <Text role="heading" style={[text, table.heading, { color: theme.colors.foreground }]}>{title}</Text>
+                        <Text style={text} selectable>{row.directory}</Text>
                       </View>
-                      <View role="cell" style={workspaceTable.status}>
-                        <Badge theme={theme} label={row.sandbox === "stuck" ? statusLabels.stuck : phase ?? statusLabels[row.sandbox]}
-                          tone={phase === "Sandbox ready" ? "success" : "muted"} />
+                      <View style={workspaceList.details}>
+                        <View style={workspaceList.wrap}>
+                          {chosen ? <Badge theme={theme} label={chosen.label} tone={chosen.privileged ? "warning" : "muted"} />
+                            : <Text style={text}>{row.assignedProfile ?? "Choose a profile"}</Text>}
+                          <Badge theme={theme} label={row.sandbox === "stuck" ? statusLabels.stuck : phase ?? statusLabels[row.sandbox]}
+                            tone={phase === "Sandbox ready" ? "success" : "muted"} />
+                        </View>
                         {row.setup?.state === "failed" && <View style={{ gap: 6, marginTop: 6 }}>
                           {row.setup.message && <Text style={text}>{row.setup.message}</Text>}
                           <Button theme={theme} label={row.setup.provisioning ? "Retry provisioning" : "Retry setup"}
@@ -434,13 +421,7 @@ export function SandboxScreen({ host, theme, layout, navigation }: PluginScreenP
                                 setRows((await list({})).workspaces);
                               }, row.id)} />
                         </View>}
-                      </View>
-                      <View role="cell" style={workspaceTable.actions}>
-                        <View style={workspaceTable.buttons}>
-                          {row.assignedProfile && isConfigured(connection) && <Button theme={theme} label="Sandboxed chat"
-                            accessibilityLabel={rowActionLabel("Sandboxed chat")}
-                            onPress={() => setChat({ workspaceId: row.id, title, hostId: host.id })} />}
-
+                        <View style={workspaceList.wrap}>
                           {!hasSandbox && !choosing && (
                             <Button theme={theme} label="Change profile"
                               accessibilityLabel={rowActionLabel("Change profile")}
@@ -463,9 +444,6 @@ export function SandboxScreen({ host, theme, layout, navigation }: PluginScreenP
                               }), row.id)} />
                           )}
                         </View>
-                        {hasSandbox && !confirming && (
-                          <Text style={text}>Stop the sandbox and wait for No sandbox before changing its profile.</Text>
-                        )}
                         {confirming && (
                           <View style={{ gap: 8 }}>
                             <Text style={text}>Stopping deletes this sandbox. Running processes and ephemeral state are lost. Shared worktree files are kept.</Text>
@@ -510,8 +488,7 @@ export function SandboxScreen({ host, theme, layout, navigation }: PluginScreenP
                     </View>
                   );
                 })}
-              </View>
-            </ScrollView>}
+              </View>}
           </Card>}
         </View>
       </ScrollView>
@@ -525,35 +502,11 @@ const table = StyleSheet.create({
   frame: { borderWidth: 1, borderRadius: 8 },
   divider: { borderTopWidth: 1 },
   heading: { fontWeight: "600" },
-  row: { flexDirection: "row", gap: 8, paddingHorizontal: 10 },
 });
 
-const profileTable = StyleSheet.create({
-  scroll: { flexGrow: 0, minWidth: 0 },
-  content: { flexGrow: 1 },
-  frame: { flexGrow: 1, minWidth: 1060, overflow: "hidden" },
-  row: { alignItems: "flex-start", paddingVertical: 8 },
-  groupHeader: { paddingBottom: 2 },
-  subHeader: { paddingTop: 0 },
-  profile: { flex: 1.15, minWidth: 95 },
-  id: { flex: 1, minWidth: 80 },
-  controller: { flex: 1.4, minWidth: 125 },
-  controllerCell: { flexDirection: "row", alignItems: "center", gap: 4 },
-  controllerLabel: { flex: 1, minWidth: 0 },
-  privilege: { width: 80 },
-  container: { flex: 1.25, minWidth: 105 },
-  resourceGroup: { flex: 2, minWidth: 160, flexDirection: "row", gap: 8 },
-  groupLabel: { textAlign: "center" },
-  quantity: { flex: 1, minWidth: 0, textAlign: "center", fontVariant: ["tabular-nums"] },
-});
-
-const workspaceTable = StyleSheet.create({
-  frame: { flexGrow: 1, minWidth: 760, overflow: "hidden" },
-  row: { alignItems: "flex-start", paddingVertical: 10 },
-  title: { flex: 1, minWidth: 105 },
-  path: { flex: 1.5, minWidth: 140 },
-  profile: { flex: 1, minWidth: 100 },
-  status: { flex: 1, minWidth: 112 },
-  actions: { width: 220, gap: 8 },
-  buttons: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
+const workspaceList = StyleSheet.create({
+  item: { flexDirection: "row", flexWrap: "wrap", alignItems: "flex-start", gap: 12, padding: 12 },
+  summary: { flexGrow: 2, flexBasis: 320, flexShrink: 1, minWidth: 0, gap: 4 },
+  details: { flexGrow: 1, flexBasis: 240, flexShrink: 1, minWidth: 0, gap: 8 },
+  wrap: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 },
 });
