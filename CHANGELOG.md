@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.9.18
+
+- Add a Sandboxed chat action that saves the first message and starts Codex after workspace readiness.
+
 ## v0.9.17
 
 - Prevent a pending launch from recreating a sandbox after its workspace is archived.
