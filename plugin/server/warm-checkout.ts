@@ -1,3 +1,4 @@
+import { verifyModules, type VerificationOptions } from "./module-verification.js";
 import { createHash } from "node:crypto";
 import { lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -335,38 +336,6 @@ async function submoduleConfig(gitDir: string) {
 
 function localModuleUrls(config: Awaited<ReturnType<typeof submoduleConfig>>, name: string) {
   return config.filter(({ key }) => key === `submodule.${name}.url`).map(({ value }) => value);
-}
-
-type VerificationOptions = { parallel?: boolean; signal?: AbortSignal };
-const verificationWorkers = 4;
-
-async function verifyModules(
-  modules: PreparedSubmodule[],
-  { parallel, signal }: VerificationOptions,
-  verify: (module: PreparedSubmodule) => Promise<void>,
-) {
-  let next = 0;
-  let failed = false;
-  const worker = async () => {
-    try {
-      while (!failed && next < modules.length) {
-        signal?.throwIfAborted();
-        await verify(modules[next++]!);
-      }
-    } catch (error) {
-      failed = true;
-      throw error;
-    }
-  };
-
-  // Drain commands already in flight before the caller can release its reservation lock
-  // or retire the checkout. Stop taking new modules on failure or cancellation.
-  const results = await Promise.allSettled(Array.from(
-    { length: Math.min(modules.length, parallel ? verificationWorkers : 1) }, worker,
-  ));
-  const failure = results.find((result) => result.status === "rejected");
-  if (failure) throw failure.reason;
-  signal?.throwIfAborted();
 }
 
 export async function checkWarmSubmoduleOrigins(r: Reservation, modules: PreparedSubmodule[], options: VerificationOptions = {}) {
