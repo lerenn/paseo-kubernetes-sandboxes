@@ -84,6 +84,7 @@ async function mirrorDirectory(home: string, file: string) {
 
 // A logged-out file for a mapped provider whose daemon file is gone, so sandboxes stop using it.
 const loggedOut = Buffer.from("{}");
+const codexMcpCredentials = ".codex/.credentials.json";
 
 async function mirrorFile(home: string, file: string, log: (message: string) => void): Promise<MirrorResult> {
   const source = join(home, file);
@@ -98,7 +99,7 @@ async function mirrorFile(home: string, file: string, log: (message: string) => 
   if (sourceEntry?.isFile()) {
     content = mirrorContent(file, await readFile(source), log);
     if (!content) return { file, state: "refused" };
-  } else if (redactions[file] && (await entry(target))?.isFile()) {
+  } else if ((!sourceEntry && file === codexMcpCredentials) || (redactions[file] && (await entry(target))?.isFile())) {
     content = loggedOut;
   } else {
     return { file, state: "absent" };
@@ -121,7 +122,7 @@ async function mirrorFile(home: string, file: string, log: (message: string) => 
   }
   // In place, so the inode that running sandboxes have mounted stays the same, and in one write.
   const handle = await open(target, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NOFOLLOW,
-    (sourceEntry?.mode ?? 0o600) & 0o777);
+    file === codexMcpCredentials ? 0o600 : (sourceEntry?.mode ?? 0o600) & 0o777);
   try {
     await handle.writeFile(content);
   } finally {

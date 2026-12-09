@@ -8,7 +8,7 @@ import { z } from "zod";
 // daemon's home directory. Mirrors the provider list in charts/paseo-sandboxes/templates/_helpers.tpl.
 export const providerFiles = Object.freeze([
   ".claude/.credentials.json", ".claude/settings.json",
-  ".codex/auth.json", ".codex/config.toml",
+  ".codex/auth.json", ".codex/config.toml", ".codex/.credentials.json",
 ]);
 
 // The real path of a regular file, following symlinks such as those a dotfile manager creates.
