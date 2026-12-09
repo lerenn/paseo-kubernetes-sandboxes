@@ -1,4 +1,7 @@
 # Changelog
+## v0.9.22
+
+- Keep session retirement working when Kubernetes pod lists exceed a single response page.
 
 ## v0.9.21
 
