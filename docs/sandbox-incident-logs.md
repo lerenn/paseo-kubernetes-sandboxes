@@ -33,7 +33,7 @@ a reservation ID, launch ID, pod UID, or exec ID from the results to expand the
 search. An empty value disables that match.
 
 ```bash
-ns=anyshift-vcluster
+ns=sandbox-vcluster
 since=2026-12-07T10:00:00Z
 workspace=wks_REPLACE_ME
 workspace_key=$(printf '%s' "$workspace" | sha256sum | cut -d ' ' -f 1)

@@ -27,8 +27,8 @@ profile --set controller.sandbox.ssh.path=.ssh/paseo-sandbox --set-json 'control
 gitconfig --set-json 'controller.sandbox.ssh.hosts=["gitlab.example.com"]' | grep -qF '[url "git@gitlab.example.com:"]'
 if gitconfig --set-json 'controller.sandbox.ssh.hosts=["gitlab.example.com"]' | grep -qF github.com; then exit 1; fi
 # Owner prefixes: only those owners go over SSH.
-gitconfig --set-json 'controller.sandbox.ssh.hosts=["github.com/anyshift-io"]' | grep -qF '[url "git@github.com:anyshift-io/"]'
-gitconfig --set-json 'controller.sandbox.ssh.hosts=["github.com/anyshift-io"]' | grep -qF 'insteadOf = git@github.com:anyshift-io/'
+gitconfig --set-json 'controller.sandbox.ssh.hosts=["github.com/example-org"]' | grep -qF '[url "git@github.com:example-org/"]'
+gitconfig --set-json 'controller.sandbox.ssh.hosts=["github.com/example-org"]' | grep -qF 'insteadOf = git@github.com:example-org/'
 # Off: no setting, no Git config.
 profile --set controller.sandbox.ssh.enabled=false | jq -e 'has("ssh") | not' > /dev/null
 test -z "$(gitconfig --set controller.sandbox.ssh.enabled=false)"
@@ -53,8 +53,8 @@ fails_with "sandbox.ssh.path .claude overlaps" --set controller.sandbox.ssh.path
 fails_with "sandbox.ssh.path .ssh overlaps .ssh/config" \
   --set-json 'controller.sandbox.sharedHome.mounts=[{"subPath":".ssh/config","mountPath":"/home/paseo/.ssh-config","access":"rw"}]'
 # Verify the generated rewrite table with Git, including canonical SSH and push URLs.
-gitconfig --set-json 'controller.sandbox.ssh.hosts=["github.com/anyshift-io","gitlab.example.com/a/b"]' > "$work/gitconfig"
-for scope in github.com/anyshift-io gitlab.example.com/a/b; do
+gitconfig --set-json 'controller.sandbox.ssh.hosts=["github.com/example-org","gitlab.example.com/a/b"]' > "$work/gitconfig"
+for scope in github.com/example-org gitlab.example.com/a/b; do
   host=${scope%%/*}
   owner=${scope#*/}
   canonical="git@$host:$owner/"
@@ -74,17 +74,17 @@ cat > "$work/image-gitconfig" <<'EOF'
 EOF
 export GIT_CONFIG_SYSTEM="$work/system-gitconfig" GIT_CONFIG_GLOBAL=/dev/null
 git init -q "$work/repo"
-git -C "$work/repo" remote add fixture https://github.com/anyshift-io/x
-for scope in github.com github.com/anyshift-io; do
+git -C "$work/repo" remote add fixture https://github.com/example-org/x
+for scope in github.com github.com/example-org; do
   gitconfig --set "controller.sandbox.ssh.hosts={$scope}" |
     sed "s@/etc/gitconfig@$work/image-gitconfig@" > "$GIT_CONFIG_SYSTEM"
-  for url in git@github.com:anyshift-io/x https://github.com/anyshift-io/x ssh://git@github.com/anyshift-io/x; do
-    test "$(git -C "$work/repo" ls-remote --get-url "$url")" = git@github.com:anyshift-io/x
+  for url in git@github.com:example-org/x https://github.com/example-org/x ssh://git@github.com/example-org/x; do
+    test "$(git -C "$work/repo" ls-remote --get-url "$url")" = git@github.com:example-org/x
     git -C "$work/repo" remote set-url fixture "$url"
     git -C "$work/repo" remote get-url --push fixture |
-      grep -Fxq 'git@github.com:anyshift-io/x'
+      grep -Fxq 'git@github.com:example-org/x'
   done
 done
 test "$(git -C "$work/repo" ls-remote --get-url git@github.com:other/y)" = https://github.com/other/y
-test "$(git -C "$work/repo" ls-remote --get-url https://github.com/anyshift-iox/y)" = https://github.com/anyshift-iox/y
+test "$(git -C "$work/repo" ls-remote --get-url https://github.com/example-orgx/y)" = https://github.com/example-orgx/y
 echo "SSH: on by default with a shared home, off when disabled or without one, validated, Git config per host."
