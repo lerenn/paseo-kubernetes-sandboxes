@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -159,6 +160,10 @@ func (k *KubeClient) path(api, resource, name string) string {
 	return path
 }
 
+const maxAPIResponseBytes = 4 << 20
+
+var errAPIResponseTooLarge = errors.New("Kubernetes API response exceeds size limit")
+
 func (k *KubeClient) request(ctx context.Context, method, path string, input, result any) (bool, error) {
 	return k.requestWithType(ctx, method, path, input, result, "application/json")
 }
@@ -205,7 +210,14 @@ func (k *KubeClient) requestWithType(ctx context.Context, method, path string, i
 		}
 		return false, failure
 	default:
-		if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(result); err != nil {
+		data, err := io.ReadAll(io.LimitReader(resp.Body, maxAPIResponseBytes+1))
+		if err != nil {
+			return false, err
+		}
+		if len(data) > maxAPIResponseBytes {
+			return false, fmt.Errorf("%w (%d bytes)", errAPIResponseTooLarge, maxAPIResponseBytes)
+		}
+		if err := json.Unmarshal(data, result); err != nil {
 			return false, err
 		}
 		return true, nil

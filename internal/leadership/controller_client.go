@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"time"
 )
 
@@ -131,7 +132,8 @@ func (k *KubeClient) ListLeases(ctx context.Context, selector string) ([]Lease, 
 }
 
 func listResource[T any](ctx context.Context, client *KubeClient, path, selector string) ([]T, error) {
-	query := url.Values{"labelSelector": {selector}, "limit": {"100"}}
+	pageSize := 10
+	query := url.Values{"labelSelector": {selector}}
 	var items []T
 	for {
 		var page struct {
@@ -140,9 +142,15 @@ func listResource[T any](ctx context.Context, client *KubeClient, path, selector
 				Continue string
 			}
 		}
+		query.Set("limit", strconv.Itoa(pageSize))
 		found, err := client.request(ctx, http.MethodGet, path+"?"+query.Encode(), nil, &page)
+		if errors.Is(err, errAPIResponseTooLarge) && pageSize > 1 {
+			// Keep the continuation token so the retry starts at the same position.
+			pageSize /= 2
+			continue
+		}
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("list %s (page size %d): %w", path, pageSize, err)
 		}
 		if !found {
 			return nil, errors.New("Kubernetes resource collection not found")
