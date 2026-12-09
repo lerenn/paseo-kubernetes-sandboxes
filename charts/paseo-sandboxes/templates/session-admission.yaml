@@ -219,6 +219,9 @@ spec:
             {{- if $controllerRolling }}
             (e.name == 'PASEO_SANDBOX_POD_REVISION' && e.value.matches('^[a-f0-9]{64}$') && !has(e.valueFrom)) ||
             {{- end }}
+            {{- if (default false (default dict $.Values.controller).firecrackerJobsEnabled) }}
+            (e.name == 'CONTROLLER_FIRECRACKER_JOBS_ENABLED' && e.value == 'true' && !has(e.valueFrom)) ||
+            {{- end }}
             (e.name == 'CONTROLLER_SERVICE' && e.value == {{ $controller | toJson }} && !has(e.valueFrom)) ||
             (e.name == 'GATEWAY_CLIENT_CA_FILE' && e.value == '/gateway-trust/ca.crt' && !has(e.valueFrom)) ||
             (e.name == 'MOUNT_SELECTIONS_CONFIG_MAP' && e.value == {{ $mountsName | toJson }} && !has(e.valueFrom)) ||
