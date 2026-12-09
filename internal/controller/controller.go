@@ -32,6 +32,7 @@ const (
 )
 
 type controllerProfile struct {
+	firecrackerImage                  string
 	info, requiredMounts              any
 	idle                              time.Duration
 	docker, immediate                 bool

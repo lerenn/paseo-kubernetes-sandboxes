@@ -17,8 +17,7 @@ func (p Profile) FirecrackerJob(workspaceName, workspaceUID, guestName string) (
 		!firecrackerGuestName.MatchString(guestName) {
 		return nil, fmt.Errorf("invalid Firecracker worker configuration")
 	}
-	id := sha256.Sum256([]byte(workspaceUID + "\x00" + guestName))
-	name := fmt.Sprintf("fc-%x", id[:16])
+	name := FirecrackerJobName(workspaceUID, guestName)
 	labels := map[string]string{FirecrackerWorkspaceLabel: workspaceUID}
 	worker := firecrackerSidecar(p.FirecrackerImage, Object{
 		"name": firecrackerName, "mountPath": firecrackerMount,
@@ -51,4 +50,9 @@ func (p Profile) FirecrackerJob(workspaceName, workspaceUID, guestName string) (
 			},
 		},
 	}, nil
+}
+
+func FirecrackerJobName(workspaceUID, guestName string) string {
+	id := sha256.Sum256([]byte(workspaceUID + "\x00" + guestName))
+	return fmt.Sprintf("fc-%x", id[:16])
 }

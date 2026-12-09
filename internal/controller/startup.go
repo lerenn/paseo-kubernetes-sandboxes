@@ -132,6 +132,9 @@ func runController(ctx context.Context, load profileLoader, logError func(error)
 	if err != nil {
 		return err
 	}
+	if os.Getenv("CONTROLLER_FIRECRACKER_JOBS_ENABLED") == "true" {
+		server.enableFirecracker(firecrackerAPI{controller: c, client: client})
+	}
 	grace, err := drainGrace(os.Getenv("CONTROLLER_DRAIN_GRACE_MS"))
 	if err != nil {
 		return err
