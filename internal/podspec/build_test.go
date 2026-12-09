@@ -172,3 +172,43 @@ func TestRequiredMountsMatchLegacyBuilder(t *testing.T) {
 		})
 	}
 }
+
+func TestFirecrackerDevicesStayInSidecar(t *testing.T) {
+	image := "registry.example/firecracker@sha256:" + strings.Repeat("a", 64)
+	raw := json.RawMessage(strings.TrimSuffix(fixtureProfile, "}") +
+		`,"docker":{"enabled":true,"image":"docker:dind","socketGroup":1000},"firecrackerImage":"` + image + `"}`)
+	if _, err := DecodeProfile("standard", raw); err == nil {
+		t.Fatal("Unprivileged profile accepted a Firecracker image")
+	}
+	profile, err := DecodeProfile("docker", raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pod, err := Build(fixturePodName, "daemon", "docker", profile,
+		parseRequest(t, `{"root":"/home/paseo/worktrees/one","git":{"layout":"none"}}`), fixtureOwner, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sidecarFound bool
+	for _, container := range objects(pod.Spec["containers"]) {
+		limits := object(object(container["resources"])["limits"])
+		if container["name"] != firecrackerName {
+			if limits[defaultFirecrackerResource] != nil {
+				t.Fatalf("device exposed to %s", container["name"])
+			}
+			continue
+		}
+		sidecarFound = true
+		if container["image"] != image || limits[defaultFirecrackerResource] != "1" {
+			t.Fatalf("unexpected Firecracker container: %#v", container)
+		}
+		security := object(container["securityContext"])
+		if security["privileged"] != false || security["allowPrivilegeEscalation"] != false ||
+			!reflect.DeepEqual(object(security["capabilities"])["add"], []string{"NET_ADMIN"}) {
+			t.Fatalf("unexpected Firecracker security context: %#v", security)
+		}
+	}
+	if !sidecarFound {
+		t.Fatal("Firecracker sidecar missing")
+	}
+}

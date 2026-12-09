@@ -177,6 +177,15 @@ func Build(name, principal, profileName string, profile Profile, request map[str
 	}
 
 	containers := []Object{main}
+	if profile.FirecrackerImage != "" {
+		built.volumes = append(built.volumes, Object{"name": firecrackerName, "emptyDir": Object{"sizeLimit": "12Gi"}})
+		mount := Object{"name": firecrackerName, "mountPath": firecrackerMount}
+		main["volumeMounts"] = append(objects(main["volumeMounts"]), mount)
+		main["env"] = append(objects(main["env"]), Object{
+			"name": "E2E_FIRECRACKER_SOCKET", "value": firecrackerMount + "/control/supervisor.sock",
+		})
+		containers = append(containers, firecrackerSidecar(profile.FirecrackerImage, profile.FirecrackerResource, mount))
+	}
 	for _, sidecar := range profile.Sidecars {
 		containers = append(containers, restricted(sidecar))
 	}

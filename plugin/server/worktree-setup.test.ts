@@ -16,9 +16,9 @@ function scratch() {
 }
 
 test("repository slugs match across https, ssh and scp-style origins", () => {
-  for (const url of ["https://github.com/example-org/example-repo.git", "git@github.com:example-org/example-repo.git",
-    "ssh://git@GitHub.com/example-org/example-repo", "https://github.com/example-org/example-repo/"]) {
-    assert.equal(repositorySlug(url), "github.com/example-org/example-repo");
+  for (const url of ["https://github.com/example-org/sample-monorepo.git", "git@github.com:example-org/sample-monorepo.git",
+    "ssh://git@GitHub.com/example-org/sample-monorepo", "https://github.com/example-org/sample-monorepo/"]) {
+    assert.equal(repositorySlug(url), "github.com/example-org/sample-monorepo");
   }
   assert.equal(repositorySlug("file:///srv/repo"), undefined);
 });
@@ -30,8 +30,8 @@ test("setup is chosen by the source checkout's origin or path, and profile", asy
   try {
     const repo = join(dir, "repo");
     execFileSync("git", ["init", "-q", repo]);
-    execFileSync("git", ["-C", repo, "remote", "add", "origin", "git@github.com:example-org/example-repo.git"]);
-    const entry = { repository: "github.com/example-org/example-repo", command: ["true"], timeoutSeconds: 60 };
+    execFileSync("git", ["-C", repo, "remote", "add", "origin", "git@github.com:example-org/sample-monorepo.git"]);
+    const entry = { repository: "github.com/example-org/sample-monorepo", command: ["true"], timeoutSeconds: 60 };
     assert.equal(await setupFor([entry], { sourceCheckout: repo, profile: "lab/docker" }), entry);
     assert.equal(await setupFor([{ ...entry, profiles: ["lab/standard"] }], { sourceCheckout: repo, profile: "lab/docker" }), undefined);
     assert.equal(await setupFor([{ ...entry, repository: "github.com/other/repo" }], { sourceCheckout: repo, profile: "lab/docker" }), undefined);

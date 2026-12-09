@@ -148,7 +148,7 @@ sandbox:
     hosts: [github.com]    # hosts, or host/owner prefixes, whose remotes go over SSH
 ```
 
-`hosts` entries are a host (`github.com`: every repository there) or a host and owner prefix (`github.com/example-org`, `gitlab.example.com/group/subgroup`: only repositories under it). For example, `hosts: [github.com/example-org, github.com/example-engineering]` sends those two organizations over SSH and leaves other GitHub repositories to the image's own Git settings. Any matching repository the key can write to is pushable from every sandbox: scope `hosts` and the key's access to what agents may push to directly.
+`hosts` entries are a host (`github.com`: every repository there) or a host and owner prefix (`github.com/example-org`, `gitlab.example.com/group/subgroup`: only repositories under it). For example, `hosts: [github.com/example-org, github.com/engineering-example]` sends those two organizations over SSH and leaves other GitHub repositories to the image's own Git settings. Any matching repository the key can write to is pushable from every sandbox: scope `hosts` and the key's access to what agents may push to directly.
 
 To expose a dedicated key only, put it in its own directory, such as `~/.ssh/paseo-sandbox/` with its `.pub` and a `known_hosts`, and set `path: .ssh/paseo-sandbox`.
 
