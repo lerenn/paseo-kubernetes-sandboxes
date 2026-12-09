@@ -89,7 +89,7 @@ func (p Profile) RequiredMounts() ([]Object, error) {
 	if p.SSH != nil {
 		request["ssh"] = json.RawMessage(`["config","id_KEY","id_KEY.pub","known_hosts"]`)
 	}
-	pod, err := Build("sbx-00000000000000000000000000000000", "inventory", "inventory", placeholder, request, Object{"name": "inventory"}, nil, "")
+	pod, err := Build("sbx-00000000000000000000000000000000", "inventory", "inventory", placeholder, request, Object{"name": "inventory", "namespace": "inventory"}, nil, "")
 	if err != nil {
 		return nil, err
 	}

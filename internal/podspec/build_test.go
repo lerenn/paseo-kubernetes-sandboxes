@@ -222,6 +222,9 @@ func TestAnyshiftStackFirecrackerJobsLeaveWorkspaceWithoutDevice(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := profile.RequiredMounts(); err != nil {
+		t.Fatalf("on-demand profile cannot start the controller: %v", err)
+	}
 	owner := cloneObject(fixtureOwner)
 	owner["namespace"] = "workspaces"
 	pod, err := Build(fixturePodName, "daemon", "anyshift-stack", profile,
