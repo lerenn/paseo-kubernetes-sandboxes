@@ -568,12 +568,15 @@ export default function contribute(server: PluginServerContext) {
       void reservations.forget(workspace.cwd).catch(() => undefined);
       void setupGate.forget(workspace.id).catch(() => undefined);
       crashRecovery.forget(workspace.id);
-      const route = workspaceRoute(withWorkspaceExecution(await configuration(), [workspace]), workspace.id);
-      if (!route || !isConfigured(route.connection)) return;
-      // Wait for the last PUT response before DELETE so an in-flight create cannot follow cleanup.
-      await Promise.all(pending);
-      await stopWithLog(route.connection, workspace.id, true).catch(() => {
-        console.error("Kubernetes Sandbox could not delete the sandbox of an archived workspace; the idle timeout will remove it.");
+      // Let the archive hook return while sandbox cleanup runs in the background.
+      void configuration().then(async (config) => {
+        const route = workspaceRoute(withWorkspaceExecution(config, [workspace]), workspace.id);
+        if (!route || !isConfigured(route.connection)) return;
+        // Wait for the last PUT response before DELETE so an in-flight create cannot follow cleanup.
+        await Promise.all(pending);
+        await stopWithLog(route.connection, workspace.id, true);
+      }).catch(() => {
+        console.error("Kubernetes Sandbox could not clean up the sandbox of an archived workspace.");
       });
     }),
   ];
