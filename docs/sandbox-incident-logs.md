@@ -28,12 +28,12 @@ state again, with the same pod UID.
 
 ## Query Lab
 
-Run from the Lab host Kubernetes context. Replace the first two values. Include
-a reservation ID, launch ID, pod UID, or exec ID from the results to expand the
-search. An empty value disables that match.
+Run from the Lab host Kubernetes context. Set the namespace, incident start
+time, and workspace ID. Include a reservation ID, launch ID, pod UID, or exec ID
+from the results to expand the search. An empty value disables that match.
 
 ```bash
-ns=sandbox-vcluster
+ns=REPLACE_WITH_NAMESPACE
 since=2026-12-07T10:00:00Z
 workspace=wks_REPLACE_ME
 workspace_key=$(printf '%s' "$workspace" | sha256sum | cut -d ' ' -f 1)
