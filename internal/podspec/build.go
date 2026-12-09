@@ -181,10 +181,18 @@ func Build(name, principal, profileName string, profile Profile, request map[str
 		built.volumes = append(built.volumes, Object{"name": firecrackerName, "emptyDir": Object{"sizeLimit": "12Gi"}})
 		mount := Object{"name": firecrackerName, "mountPath": firecrackerMount}
 		main["volumeMounts"] = append(objects(main["volumeMounts"]), mount)
-		main["env"] = append(objects(main["env"]), Object{
-			"name": "E2E_FIRECRACKER_SOCKET", "value": firecrackerMount + "/control/supervisor.sock",
-		})
-		containers = append(containers, firecrackerSidecar(profile.FirecrackerImage, mount))
+		if profile.FirecrackerJobCA != "" {
+			built.volumes = append(built.volumes, firecrackerAuth(profile.FirecrackerJobCA))
+			if str(owner["namespace"]) == "" {
+				return pod, errors.New("Firecracker Jobs require the controller Service namespace")
+			}
+			configureFirecrackerClient(main, str(owner["name"]), str(owner["namespace"]))
+		} else {
+			main["env"] = append(objects(main["env"]), Object{
+				"name": "E2E_FIRECRACKER_SOCKET", "value": firecrackerMount + "/control/supervisor.sock",
+			})
+			containers = append(containers, firecrackerSidecar(profile.FirecrackerImage, mount))
+		}
 	}
 	for _, sidecar := range profile.Sidecars {
 		containers = append(containers, restricted(sidecar))
@@ -213,8 +221,10 @@ func Build(name, principal, profileName string, profile Profile, request map[str
 	}
 
 	profileRevision, settingsRevision := profile.Revisions()
+	controllerOwner := cloneObject(owner)
+	delete(controllerOwner, "namespace")
 	meta := PodMeta{
-		Name: name, OwnerReferences: []Object{cloneObject(owner)},
+		Name: name, OwnerReferences: []Object{controllerOwner},
 		Labels: map[string]string{"app.kubernetes.io/managed-by": ManagedBy, "app.kubernetes.io/instance": str(owner["name"]), "paseo.dev/principal": principal},
 		Annotations: map[string]string{
 			"paseo.dev/profile": profileName, "paseo.dev/profile-revision": profileRevision, "paseo.dev/settings-revision": settingsRevision,

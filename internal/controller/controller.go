@@ -765,7 +765,7 @@ func keptEnvironment(pod *leadership.SandboxPod, docker bool) []string {
 	for _, container := range pod.Spec.Containers {
 		if container.Name == "main" {
 			for _, entry := range container.Env {
-				if strings.HasPrefix(entry.Name, "GIT_") {
+				if strings.HasPrefix(entry.Name, "GIT_") || strings.HasPrefix(entry.Name, "E2E_FIRECRACKER_") {
 					env = append(env, entry.Name)
 				}
 			}

@@ -116,6 +116,7 @@ type Profile struct {
 	OptionalMounts         map[string]Mount `json:"optionalMounts"`
 	SessionPersistence     *Sessions        `json:"sessionPersistence"`
 	FirecrackerImage       string           `json:"firecrackerImage"`
+	FirecrackerJobCA       string           `json:"firecrackerJobCA,omitempty"`
 	Docker                 *Docker          `json:"docker"`
 	MCPRelay               *Relay           `json:"mcpRelay"`
 	SSH                    *SSH             `json:"ssh"`
@@ -334,22 +335,26 @@ func DecodeProfile(id string, input json.RawMessage) (Profile, error) {
 	if id == "docker" && !p.Privileged() {
 		return p, errors.New("enable Docker for the docker profile")
 	}
+	if p.FirecrackerJobCA != "" && (p.FirecrackerImage == "" ||
+		!sshConfigMap.MatchString(p.FirecrackerJobCA)) {
+		return p, errors.New("Firecracker Jobs require a Firecracker image and a backend CA ConfigMap")
+	}
 	if p.FirecrackerImage != "" {
 		if id != "anyshift-stack" || !p.Privileged() || !digestImage.MatchString(p.FirecrackerImage) {
 			return p, errors.New("Firecracker requires the Docker-enabled anyshift-stack profile and a digest-pinned image")
 		}
 		for _, c := range containerList(p) {
-			if c["name"] == firecrackerName || hasVolume(c, firecrackerName) {
+			if c["name"] == firecrackerName || hasVolume(c, firecrackerName) || hasVolume(c, firecrackerAuthName) {
 				return p, errors.New("Firecracker container and mounts are controller-managed")
 			}
 			for _, m := range objects(c["volumeMounts"]) {
-				if PathsOverlap(str(m["mountPath"]), firecrackerMount) {
+				if PathsOverlap(str(m["mountPath"]), firecrackerMount) || PathsOverlap(str(m["mountPath"]), firecrackerAuthMount) {
 					return p, errors.New("mount overlaps Firecracker state")
 				}
 			}
 		}
 		for _, volume := range objects(p.PodSpec["volumes"]) {
-			if volume["name"] == firecrackerName {
+			if volume["name"] == firecrackerName || volume["name"] == firecrackerAuthName {
 				return p, errors.New("Firecracker volume is controller-managed")
 			}
 		}
@@ -728,7 +733,7 @@ func (p Profile) Info(id string) Object {
 	if privileged {
 		resources = append(resources, containerResources("sidecar", "docker", p.Docker.Resources))
 	}
-	if p.FirecrackerImage != "" {
+	if p.FirecrackerImage != "" && p.FirecrackerJobCA == "" {
 		resources = append(resources, containerResources("sidecar", firecrackerName, firecrackerResources()))
 	}
 	if p.MCPRelay != nil {

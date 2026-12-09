@@ -212,3 +212,34 @@ func TestAnyshiftStackFirecrackerDevicesStayInSidecar(t *testing.T) {
 		t.Fatal("Firecracker sidecar missing")
 	}
 }
+
+func TestAnyshiftStackFirecrackerJobsLeaveWorkspaceWithoutDevice(t *testing.T) {
+	image := "registry.example/firecracker@sha256:" + strings.Repeat("a", 64)
+	raw := json.RawMessage(strings.TrimSuffix(fixtureProfile, "}") +
+		`,"docker":{"enabled":true,"image":"docker:dind","socketGroup":1000},"firecrackerImage":"` + image +
+		`","firecrackerJobCA":"firecracker-ca"}`)
+	profile, err := DecodeProfile("anyshift-stack", raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := cloneObject(fixtureOwner)
+	owner["namespace"] = "workspaces"
+	pod, err := Build(fixturePodName, "daemon", "anyshift-stack", profile,
+		parseRequest(t, `{"root":"/home/paseo/worktrees/one","git":{"layout":"none"}}`), owner, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, container := range objects(pod.Spec["containers"]) {
+		limits := object(object(container["resources"])["limits"])
+		if container["name"] == firecrackerName || limits["lab.lerenn.net/firecracker"] != nil {
+			t.Fatalf("workspace reserved a Firecracker device: %v", container)
+		}
+	}
+	main := objects(pod.Spec["containers"])[0]
+	for _, entry := range objects(main["env"]) {
+		if entry["name"] == "E2E_FIRECRACKER_URL" && entry["value"] == "https://controller.workspaces.svc:8444" {
+			return
+		}
+	}
+	t.Fatal("workspace missing Firecracker controller endpoint")
+}

@@ -39,7 +39,6 @@ type SandboxPod struct {
 		Metadata
 		Labels     map[string]string `json:"labels"`
 		Finalizers []string          `json:"finalizers"`
-		Namespace  string            `json:"namespace"`
 	} `json:"metadata"`
 	Spec struct {
 		NodeName   string `json:"nodeName"`
