@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { podsList, controllerCheck, executionOptions, prepareCheckout, prepareSettingsSave, profileMounts, readProfileMounts, readWarmPool, setProfileMount, sandboxRestarts, sandboxStop, workspaceSetupRetry, workspaceSetupStatus, workspaceLaunchStatus, workspacesList, type SandboxState, type WorkspaceProgress, type WorkspaceSetup } from "./shared/contracts.js";
 import { isConfigured, workspaceRoute, sandboxSettings, type Configuration } from "./shared/settings.js";
-import { call, ControllerError, GatewayUnavailable, getSandbox, getSandboxFailure, health, profiles, SandboxProvisioningPending, stopSandbox, type SandboxStatus } from "./server/controller.js";
+import { call, ControllerError, GatewayUnavailable, getSandbox, getSandboxFailure, getSandboxProgress, health, profiles, SandboxProvisioningPending, stopSandbox, type SandboxStatus } from "./server/controller.js";
 import { createCrashRecovery } from "./server/crash-recovery.js";
 import { serveEnsureSocket } from "./server/ensure-socket.js";
 import { clearEnsureSocket, setEnsureSocket } from "./server/launch.js";
@@ -377,7 +377,7 @@ export default function contribute(server: PluginServerContext) {
     if (!route) return { sandbox: "absent" as const };
     const [lookup, checkout, setup] = await Promise.all([
       isConfigured(route.connection)
-        ? getSandbox(route.connection, id).then((sandbox) => ({ sandbox: state(sandbox) }), sandboxLookupFailure)
+        ? getSandboxProgress(route.connection, id).then((sandbox) => ({ sandbox: state(sandbox) }), sandboxLookupFailure)
         : { sandbox: "unknown" as const },
       reservations.checkoutStatus(cwd).catch(() => undefined),
       setupSummary(id),
@@ -512,6 +512,10 @@ export default function contribute(server: PluginServerContext) {
         }, paseo);
       } catch (error) {
         if (error instanceof SandboxProvisioningPending) throw error;
+        if (error instanceof GatewayUnavailable && error.previousController) {
+          // Playbooks recognizes this hook error as safe to retry before an agent is created.
+          throw new Error("Your sandbox is reconnecting. Try again shortly.", { cause: error });
+        }
         throw new Error("Kubernetes Sandbox could not open the agent. Check the workspace status and Execution settings before retrying.");
       }
       if (!wrap) return undefined;

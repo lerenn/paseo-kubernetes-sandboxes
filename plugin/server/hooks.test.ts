@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { migrateSettings, settingsSchema } from "../shared/settings.js";
 import { executionKey, withWorkspaceExecution } from "../shared/execution.js";
-import { ControllerError } from "./controller.js";
+import { ControllerError, GatewayUnavailable } from "./controller.js";
 import { wrapFor, type HookDeps } from "./hooks.js";
 
 const legacy = {
@@ -72,6 +72,14 @@ test("launch shows sanitized Gateway admission guidance", async () => {
     ...deps,
     ensure: async () => { throw new ControllerError(403, message); },
   }, launch), { message: `Kubernetes Sandbox could not start the sandbox: ${message}` });
+});
+
+test("launch preserves the previous controller's retryable refusal", async () => {
+  const refusal = new GatewayUnavailable(503, "This workspace is still running a command on the previous controller. Retry shortly.", true);
+  await assert.rejects(wrapFor({
+    ...deps,
+    ensure: async () => { throw refusal; },
+  }, launch), (error) => error === refusal);
 });
 
 test("teardown reuses a ready sandbox without creating one", async () => {
