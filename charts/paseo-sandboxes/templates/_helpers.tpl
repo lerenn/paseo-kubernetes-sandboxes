@@ -356,14 +356,14 @@ whose claim holds the daemon's home; otherwise NOTES and the installation helper
       {{- fail "sharedHome.providers must be a map of codex and claude booleans." -}}
     {{- end -}}
     {{- $mounts := default (list) $profile.sharedHome.mounts -}}
-    {{- $files := dict "codex" (list ".codex/auth.json" ".codex/config.toml" ".codex/.credentials.json") "claude" (list ".claude/.credentials.json" ".claude/settings.json") -}}
+    {{- $files := dict "codex" (list ".codex/auth.json" ".codex/config.toml") "claude" (list ".claude/.credentials.json" ".claude/settings.json") -}}
     {{- range $provider, $enabled := $providers -}}
       {{- if not (and (hasKey $files $provider) (kindIs "bool" $enabled)) -}}
         {{- fail "sharedHome.providers accepts only codex and claude booleans." -}}
       {{- end -}}
       {{- if $enabled -}}
         {{- range index $files $provider -}}
-          {{- /* Sandboxes mount the plugin's credential mirror, never the daemon's own files. */ -}}
+          {{- /* Sandboxes mount the plugin's redacted credential mirror, never the daemon's own files. */ -}}
           {{- $mounts = append $mounts (dict "subPath" (printf ".paseo-sandbox/credentials/%s" .) "mountPath" (printf "/home/paseo/%s" .) "access" "ro") -}}
         {{- end -}}
       {{- end -}}
