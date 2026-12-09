@@ -512,6 +512,10 @@ export default function contribute(server: PluginServerContext) {
         }, paseo);
       } catch (error) {
         if (error instanceof SandboxProvisioningPending) throw error;
+        if (error instanceof GatewayUnavailable && error.previousController) {
+          // Playbooks recognizes this hook error as safe to retry before an agent is created.
+          throw new Error("Your sandbox is reconnecting. Try again shortly.", { cause: error });
+        }
         throw new Error("Kubernetes Sandbox could not open the agent. Check the workspace status and Execution settings before retrying.");
       }
       if (!wrap) return undefined;

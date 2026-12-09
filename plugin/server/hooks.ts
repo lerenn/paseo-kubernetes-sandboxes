@@ -1,7 +1,7 @@
 import { lifecycle, warmMissReason, type Identity } from "./lifecycle-log.js";
 import { discoverSshFiles } from "./ssh-files.js";
 import { isConfigured, profileRequiredMessage, workspaceRoute, type Configuration } from "../shared/settings.js";
-import { ensureSandbox, getSandbox, keptFailure, SandboxProvisioningPending, profiles, stopSandbox, type SandboxFailure, type SandboxStart } from "./controller.js";
+import { ensureSandbox, GatewayUnavailable, getSandbox, keptFailure, SandboxProvisioningPending, profiles, stopSandbox, type SandboxFailure, type SandboxStart } from "./controller.js";
 import { credentialRevision } from "./provider-files.js";
 import { syncCredentialMirror } from "./credential-mirror.js";
 import { resolveRepo, type RepoInfo } from "./repo.js";
@@ -186,6 +186,7 @@ export async function wrapFor(deps: HookDeps, input: LaunchInput): Promise<Wrap 
     const kept = keptFailure(e);
     if (kept && input.workspaceId) deps.crashKept?.(input.workspaceId, kept);
     if (e instanceof SandboxProvisioningPending) throw e;
+    if (e instanceof GatewayUnavailable && e.previousController) throw e;
     // Fail the launch: running unwrapped would silently leave the sandbox.
     throw new Error(`Kubernetes Sandbox could not start the sandbox: ${e instanceof Error ? e.message : "unknown error"}`);
   } finally {
