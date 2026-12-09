@@ -20,7 +20,7 @@ const fixtureProfile = `{
     "securityContext":{"runAsUser":1000,"runAsGroup":1000}
   },
   "sidecars":[{"name":"side","image":"side:test"}],
-  "podSpec":{"initContainers":[{"name":"init","image":"init:test"}],"nodeSelector":{"pool":"anyshift"}},
+  "podSpec":{"initContainers":[{"name":"init","image":"init:test"}],"nodeSelector":{"pool":"sandbox"}},
   "sharedHome":{"claimName":"home","mounts":[
     {"subPath":".paseo-sandbox/credentials/.codex/auth.json","mountPath":"/home/paseo/.codex/auth.json","access":"ro"}
   ]},
