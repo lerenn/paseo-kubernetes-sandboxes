@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -42,5 +44,49 @@ func TestClaimSandboxPreservesAnnotations(t *testing.T) {
 	got, err := client.ClaimSandbox(context.Background(), pod, map[string]string{"paseo.dev/assignment": "workspace"}, nil)
 	if err != nil || got.Metadata.Annotations["paseo.dev/git-layout"] != "linked" {
 		t.Fatalf("claim = %+v, %v", got, err)
+	}
+}
+
+func TestListSandboxPodsRetriesOversizedContinuationPage(t *testing.T) {
+	oversized := []byte(`{"items":[{"metadata":{"annotations":{"large":"` +
+		strings.Repeat("x", maxAPIResponseBytes) + `"}}}]}`)
+	type request struct{ limit, cursor string }
+	requests := make(chan request, 8)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query()
+		got := request{query.Get("limit"), query.Get("continue")}
+		requests <- got
+		if query.Get("labelSelector") != "profile=standard" {
+			t.Errorf("selector changed: %s", r.URL.RawQuery)
+		}
+		switch got {
+		case request{"10", ""}:
+			_, _ = w.Write([]byte(`{"items":[{"metadata":{"name":"first"}}],"metadata":{"continue":"second+token"}}`))
+		case request{"10", "second+token"}:
+			_, _ = w.Write(oversized)
+		case request{"5", "second+token"}:
+			_, _ = w.Write([]byte(`{"items":[{"metadata":{"name":"second"}}],"metadata":{"continue":"third"}}`))
+		case request{"5", "third"}:
+			_, _ = w.Write([]byte(`{"items":[{"metadata":{"name":"third"}}]}`))
+		default:
+			http.Error(w, "unexpected request", http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+	tokenPath := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenPath, []byte("projected-token"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	client := &KubeClient{origin: server.URL, namespace: "test", tokenFile: tokenPath, http: server.Client()}
+	pods, err := client.ListSandboxPods(context.Background(), "profile=standard")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, pod := range pods {
+		names = append(names, pod.Metadata.Name)
+	}
+	if !slices.Equal(names, []string{"first", "second", "third"}) || len(requests) != 4 {
+		t.Fatalf("pods = %v, request count = %d", names, len(requests))
 	}
 }
