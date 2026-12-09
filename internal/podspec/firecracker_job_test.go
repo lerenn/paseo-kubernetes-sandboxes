@@ -4,7 +4,7 @@ import "testing"
 
 func TestFirecrackerJobIsScopedToWorkspacePod(t *testing.T) {
 	profile := Profile{FirecrackerImage: "firecracker-image"}
-	job, err := profile.FirecrackerJob("sandbox", "workspace-uid", "guest", "disk")
+	job, err := profile.FirecrackerJob("sandbox", "workspace-uid", "guest")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -13,7 +13,7 @@ func TestFirecrackerJobIsScopedToWorkspacePod(t *testing.T) {
 	if owner["kind"] != "Pod" || owner["uid"] != "workspace-uid" {
 		t.Fatalf("unexpected owner: %v", owner)
 	}
-	replacement, err := profile.FirecrackerJob("sandbox", "replacement-uid", "guest", "disk")
+	replacement, err := profile.FirecrackerJob("sandbox", "replacement-uid", "guest")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -42,11 +42,21 @@ func main() {
 func run(args []string) error {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer cancel()
-	if len(args) != 0 {
-		if len(args) != 2 || args[0] != "run-guest" || !guestName.MatchString(args[1]) {
-			return errors.New("usage: paseo-firecracker [run-guest NAME]")
+	if len(args) == 2 && args[0] == "await-guest" && guestName.MatchString(args[1]) {
+		if err := waitForDisk(ctx, args[1]); err != nil {
+			return err
 		}
 		return runGuest(ctx, args[1])
+	}
+	if len(args) == 3 && args[0] == "receive-disk" && guestName.MatchString(args[1]) {
+		size, err := strconv.ParseInt(args[2], 10, 64)
+		if err != nil || size <= 0 || size > maxDiskSize {
+			return errors.New("invalid Firecracker disk size")
+		}
+		return receiveDisk(filepath.Join(state, "images"), args[1], size, os.Stdin)
+	}
+	if len(args) != 0 {
+		return errors.New("usage: paseo-firecracker [await-guest NAME | receive-disk NAME SIZE]")
 	}
 
 	// Keep the socket in a directory owned by the sidecar. The runner group

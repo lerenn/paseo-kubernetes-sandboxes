@@ -11,9 +11,9 @@ const FirecrackerWorkspaceLabel = "paseo.dev/firecracker-workspace"
 var firecrackerGuestName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$`)
 
 // FirecrackerJob builds a single-guest worker owned by the requesting sandbox
-// Pod. The claim is allocated by the controller and contains the staged disk.
-func (p Profile) FirecrackerJob(workspaceName, workspaceUID, guestName, claim string) (Object, error) {
-	if p.FirecrackerImage == "" || workspaceName == "" || workspaceUID == "" || claim == "" ||
+// Pod. The guest disk is streamed into the worker after it is scheduled.
+func (p Profile) FirecrackerJob(workspaceName, workspaceUID, guestName string) (Object, error) {
+	if p.FirecrackerImage == "" || workspaceName == "" || workspaceUID == "" ||
 		!firecrackerGuestName.MatchString(guestName) {
 		return nil, fmt.Errorf("invalid Firecracker worker configuration")
 	}
@@ -23,7 +23,7 @@ func (p Profile) FirecrackerJob(workspaceName, workspaceUID, guestName, claim st
 	worker := firecrackerSidecar(p.FirecrackerImage, Object{
 		"name": firecrackerName, "mountPath": firecrackerMount,
 	})
-	worker["args"] = []string{"run-guest", guestName}
+	worker["args"] = []string{"await-guest", guestName}
 
 	return Object{
 		"apiVersion": "batch/v1",
@@ -44,8 +44,8 @@ func (p Profile) FirecrackerJob(workspaceName, workspaceUID, guestName, claim st
 					"enableServiceLinks":           false,
 					"containers":                   []Object{worker},
 					"volumes": []Object{{
-						"name":                  firecrackerName,
-						"persistentVolumeClaim": Object{"claimName": claim},
+						"name":     firecrackerName,
+						"emptyDir": Object{"sizeLimit": "12Gi"},
 					}},
 				},
 			},
