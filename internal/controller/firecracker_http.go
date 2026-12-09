@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"regexp"
 	"slices"
@@ -10,11 +11,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/execstream"
 	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
 	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/podspec"
 )
 
-var firecrackerGuestPath = regexp.MustCompile(`^/v1/guests/([a-zA-Z0-9][a-zA-Z0-9_-]{0,62})$`)
+var firecrackerGuestPath = regexp.MustCompile(`^/v1/guests/([a-zA-Z0-9][a-zA-Z0-9_-]{0,62})(/ssh)?$`)
 
 type firecrackerAPIClient interface {
 	firecrackerJobs
@@ -33,10 +35,14 @@ func (api firecrackerAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reject(w, http.StatusNotFound, "Unknown Firecracker endpoint.")
 		return
 	}
-	switch r.Method {
-	case http.MethodPut, http.MethodGet, http.MethodDelete:
-	default:
-		w.Header().Set("Allow", "PUT, GET, DELETE")
+	ssh := guest[2] != ""
+	allowed := "PUT, GET, DELETE"
+	if ssh {
+		allowed = "POST"
+	}
+	if (ssh && r.Method != http.MethodPost) ||
+		(!ssh && r.Method != http.MethodPut && r.Method != http.MethodGet && r.Method != http.MethodDelete) {
+		w.Header().Set("Allow", allowed)
 		reject(w, http.StatusMethodNotAllowed, "Unsupported Firecracker operation.")
 		return
 	}
@@ -112,6 +118,10 @@ func (api firecrackerAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reject(w, http.StatusNotFound, "Guest Job was not found.")
 		return
 	}
+	if ssh {
+		api.connectSSH(ctx, w, r, job)
+		return
+	}
 	if r.Method == http.MethodGet {
 		sendJSON(w, http.StatusOK, map[string]string{"job": job.Metadata.Name})
 		return
@@ -121,4 +131,59 @@ func (api firecrackerAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (api firecrackerAPI) connectSSH(ctx context.Context, w http.ResponseWriter, r *http.Request, job *leadership.FirecrackerJob) {
+	lookup, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	worker, err := waitFirecrackerWorker(lookup, api.client, job)
+	if err != nil {
+		reject(w, http.StatusServiceUnavailable, "Firecracker worker is unavailable.")
+		return
+	}
+	response := http.NewResponseController(w)
+	if r.ProtoMajor == 1 {
+		if err := response.EnableFullDuplex(); err != nil {
+			report(w, err)
+			return
+		}
+	}
+	// Interrupt any in-flight HTTP body read when the remote SSH command exits.
+	input := sshRequestBody{ReadCloser: r.Body, response: response}
+	stop := context.AfterFunc(ctx, func() {
+		_ = response.SetReadDeadline(time.Now())
+		_ = response.SetWriteDeadline(time.Now())
+	})
+	defer stop()
+	w.Header().Set("Content-Type", "application/octet-stream")
+	err = execstream.Exchange(ctx, api.controller.opener, execstream.PodCommand{
+		Pod: worker, Container: "firecracker",
+		Args: []string{"/usr/local/bin/paseo-firecracker", "connect-ssh"},
+	}, input, flushedResponse{w, response})
+	if err != nil {
+		api.controller.logError(err)
+	}
+}
+
+type sshRequestBody struct {
+	io.ReadCloser
+	response *http.ResponseController
+}
+
+func (b sshRequestBody) Close() error {
+	_ = b.response.SetReadDeadline(time.Now())
+	return b.ReadCloser.Close()
+}
+
+type flushedResponse struct {
+	io.Writer
+	response *http.ResponseController
+}
+
+func (w flushedResponse) Write(data []byte) (int, error) {
+	n, err := w.Writer.Write(data)
+	if err == nil {
+		err = w.response.Flush()
+	}
+	return n, err
 }

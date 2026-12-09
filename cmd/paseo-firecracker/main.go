@@ -55,8 +55,11 @@ func run(args []string) error {
 		}
 		return receiveDisk(filepath.Join(state, "images"), args[1], size, os.Stdin)
 	}
+	if len(args) == 1 && args[0] == "connect-ssh" {
+		return connectSSH(ctx)
+	}
 	if len(args) != 0 {
-		return errors.New("usage: paseo-firecracker [await-guest NAME | receive-disk NAME SIZE]")
+		return errors.New("usage: paseo-firecracker [await-guest NAME | receive-disk NAME SIZE | connect-ssh]")
 	}
 
 	// Keep the socket in a directory owned by the sidecar. The runner group
