@@ -112,10 +112,18 @@ func (api firecrackerAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		report(w, err)
 		return
 	}
+	if job == nil && r.Method == http.MethodDelete {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	if job == nil || !slices.ContainsFunc(job.Metadata.Owners, func(owner leadership.Owner) bool {
 		return owner.Kind == "Pod" && owner.Name == identity.Name && owner.UID == identity.UID
 	}) {
 		reject(w, http.StatusNotFound, "Guest Job was not found.")
+		return
+	}
+	if r.Method != http.MethodDelete && (job.Finished() || job.Metadata.DeletionTimestamp != nil) {
+		reject(w, http.StatusNotFound, "Guest Job has ended.")
 		return
 	}
 	if ssh {

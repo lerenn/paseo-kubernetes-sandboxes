@@ -9,6 +9,21 @@ import (
 
 type FirecrackerJob struct {
 	Metadata Metadata `json:"metadata"`
+	Status   struct {
+		Conditions []struct {
+			Type   string `json:"type"`
+			Status string `json:"status"`
+		} `json:"conditions"`
+	} `json:"status"`
+}
+
+func (j FirecrackerJob) Finished() bool {
+	for _, condition := range j.Status.Conditions {
+		if condition.Status == "True" && (condition.Type == "Complete" || condition.Type == "Failed") {
+			return true
+		}
+	}
+	return false
 }
 
 func (k *KubeClient) GetFirecrackerJob(ctx context.Context, name string) (*FirecrackerJob, error) {
