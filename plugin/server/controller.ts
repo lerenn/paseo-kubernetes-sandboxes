@@ -183,6 +183,9 @@ export const profiles = async (c: Connection, timeoutMs?: number) =>
   z.object({ profiles: z.array(sandboxProfile) }).parse(await call(c, "GET", "/v1/profiles", undefined, timeoutMs)).profiles;
 export const getSandbox = async (c: Connection, workspaceId: string) =>
   statusResponse.parse(await call(c, "GET", sandboxPath(workspaceId))).sandbox;
+// Progress is polled by the client. Return the current refusal before the status RPC times out.
+export const getSandboxProgress = async (c: Connection, workspaceId: string) =>
+  statusResponse.parse(await requestGateway(c, "GET", sandboxPath(workspaceId), undefined, 4_000, false)).sandbox;
 // The failure in a crash-loop error from a launch: the replacement died too and was kept.
 export function keptFailure(error: unknown): SandboxFailure | undefined {
   if (!(error instanceof ControllerError) || error.status !== 409) return undefined;

@@ -13,7 +13,7 @@ test("Gateway status distinguishes temporary transport failures from auth, versi
       });
     },
   } });
-  const { call, ControllerError, GatewayUnavailable } = await import("./controller.js");
+  const { call, ControllerError, GatewayUnavailable, getSandboxProgress } = await import("./controller.js");
   const connection = {
     controllerUrl: "https://gateway",
     tokenFile: new URL("./gateway-status.test.ts", import.meta.url).pathname,
@@ -46,6 +46,17 @@ test("Gateway status distinguishes temporary transport failures from auth, versi
       error instanceof ControllerError && error.status === statusCode &&
       (error instanceof GatewayUnavailable) === temporary &&
       (error instanceof GatewayUnavailable ? error.previousController === previousController : !previousController));
+    if (previousController) {
+      const refusal = respond;
+      let requests = 0;
+      respond = (request, onResponse) => {
+        assert.equal(++requests, 1, "the badge should poll again rather than retry within its RPC");
+        refusal(request, onResponse);
+      };
+      await assert.rejects(getSandboxProgress(connection, "workspace"),
+        (error) => error instanceof GatewayUnavailable && error.previousController);
+      assert.equal(requests, 1);
+    }
   }
 
   for (const [code, temporary] of [["ECONNRESET", true], ["CERT_HAS_EXPIRED", false], ["ENOTFOUND", false]] as const) {
