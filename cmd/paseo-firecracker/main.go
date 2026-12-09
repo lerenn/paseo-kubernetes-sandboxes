@@ -34,14 +34,20 @@ type supervisor struct {
 }
 
 func main() {
-	if err := run(); err != nil {
+	if err := run(os.Args[1:]); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func run() error {
+func run(args []string) error {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer cancel()
+	if len(args) != 0 {
+		if len(args) != 2 || args[0] != "run-guest" || !guestName.MatchString(args[1]) {
+			return errors.New("usage: paseo-firecracker [run-guest NAME]")
+		}
+		return runGuest(ctx, args[1])
+	}
 
 	// Keep the socket in a directory owned by the sidecar. The runner group
 	// can connect without being able to replace the socket.
@@ -138,27 +144,78 @@ func (s *supervisor) start(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *supervisor) launch(name, tap, host string) error {
+	cmd, config, err := startGuest(name, tap, host)
+	if err != nil {
+		return err
+	}
+	s.guests[name] = guest{cmd.Process, tap}
+	go func() {
+		if err := cmd.Wait(); err != nil {
+			log.Printf("guest %s: %v", name, err)
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		cleanupGuest(tap, config)
+		delete(s.guests, name)
+	}()
+	return nil
+}
+
+// runGuest keeps the container alive for exactly one VM. Each Kubernetes Job
+// pod has its own network namespace, so its guest can use the first subnet.
+func runGuest(ctx context.Context, name string) error {
+	const tap = "pfc1"
+	cmd, config, err := startGuest(name, tap, "198.18.0.1")
+	if err != nil {
+		return err
+	}
+	defer cleanupGuest(tap, config)
+
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	select {
+	case err := <-exited:
+		return err
+	case <-ctx.Done():
+		if err := cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+			return err
+		}
+		<-exited
+		return nil
+	}
+}
+
+func cleanupGuest(tap, config string) {
+	if err := os.Remove(config); err != nil {
+		log.Print(err)
+	}
+	if err := ip("tuntap", "del", "dev", tap, "mode", "tap"); err != nil {
+		log.Print(err)
+	}
+}
+
+func startGuest(name, tap, host string) (*exec.Cmd, string, error) {
 	// Accept a rootfs image only. Keep the kernel, process arguments, TAP
 	// configuration and Firecracker API mode under supervisor control.
 	disk, err := os.OpenRoot(filepath.Join(state, "images"))
 	if err != nil {
-		return err
+		return nil, "", err
 	}
 	defer disk.Close()
 	file, err := disk.OpenFile(name+".ext4", os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return err
+		return nil, "", err
 	}
 	defer file.Close()
 	info, err := file.Stat()
 	if err != nil {
-		return err
+		return nil, "", err
 	}
 	if !info.Mode().IsRegular() {
-		return errors.New("guest rootfs must be a regular file")
+		return nil, "", errors.New("guest rootfs must be a regular file")
 	}
 	if err := ip("tuntap", "add", "dev", tap, "mode", "tap"); err != nil {
-		return err
+		return nil, "", err
 	}
 	success := false
 	defer func() {
@@ -167,14 +224,14 @@ func (s *supervisor) launch(name, tap, host string) error {
 		}
 	}()
 	if err := ip("addr", "add", host+"/30", "dev", tap); err != nil {
-		return err
+		return nil, "", err
 	}
 	if err := ip("link", "set", "dev", tap, "up"); err != nil {
-		return err
+		return nil, "", err
 	}
 	config, err := os.CreateTemp("", "firecracker-*.json")
 	if err != nil {
-		return err
+		return nil, "", err
 	}
 	defer config.Close()
 	defer func() {
@@ -189,30 +246,17 @@ func (s *supervisor) launch(name, tap, host string) error {
 		"network-interfaces": []any{map[string]any{"iface_id": "eth0", "guest_mac": "06:00:00:00:00:01", "host_dev_name": tap}},
 	})
 	if err != nil {
-		return err
+		return nil, "", err
 	}
 	cmd := exec.Command("/usr/local/bin/firecracker", "--enable-pci", "--no-api", "--config-file", config.Name())
 	cmd.ExtraFiles = []*os.File{file}
 	cmd.Stdout = log.Writer()
 	cmd.Stderr = log.Writer()
 	if err := cmd.Start(); err != nil {
-		return err
+		return nil, "", err
 	}
-	s.guests[name] = guest{cmd.Process, tap}
 	success = true
-	go func() {
-		if err := cmd.Wait(); err != nil {
-			log.Printf("guest %s: %v", name, err)
-		}
-		_ = os.Remove(config.Name())
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if err := ip("tuntap", "del", "dev", tap, "mode", "tap"); err != nil {
-			log.Print(err)
-		}
-		delete(s.guests, name)
-	}()
-	return nil
+	return cmd, config.Name(), nil
 }
 
 func (s *supervisor) status(w http.ResponseWriter, r *http.Request) {
