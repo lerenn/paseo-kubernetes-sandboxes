@@ -510,6 +510,43 @@ spec:
               {{- end }}
               !has(c.securityContext.seccompProfile)))))
         ) ||
+        {{- if $firecrackerJobCA }}
+        (
+          request.userInfo.username == {{ $jobUser | toJson }} &&
+          object.metadata.name.matches('^fc-[0-9a-f]{32}-[a-z0-9]+$') &&
+          has(object.metadata.ownerReferences) && size(object.metadata.ownerReferences) == 1 &&
+          object.metadata.ownerReferences.all(o, o.apiVersion == 'batch/v1' && o.kind == 'Job' &&
+            o.name.matches('^fc-[0-9a-f]{32}$') && has(o.controller) && o.controller) &&
+          has(object.metadata.labels) && 'paseo.dev/firecracker-workspace' in object.metadata.labels &&
+          object.metadata.labels['paseo.dev/firecracker-workspace'].matches('^[a-f0-9-]{36}$') &&
+          variables.pod.serviceAccountName == 'default' &&
+          has(variables.pod.automountServiceAccountToken) && !variables.pod.automountServiceAccountToken &&
+          has(variables.pod.enableServiceLinks) && !variables.pod.enableServiceLinks &&
+          variables.pod.restartPolicy == 'Never' &&
+          has(variables.pod.nodeSelector) && variables.pod.nodeSelector == {'node-pool': 'anyshift'} &&
+          !has(variables.pod.securityContext.fsGroup) &&
+          size(variables.pod.volumes) == 1 && variables.pod.volumes.all(v,
+            v.name == 'firecracker' && has(v.emptyDir) &&
+            (!has(v.emptyDir.medium) || v.emptyDir.medium == '') &&
+            has(v.emptyDir.sizeLimit) && quantity(v.emptyDir.sizeLimit).compareTo(quantity('12Gi')) == 0) &&
+          size(variables.pod.containers) == 1 && variables.pod.containers.all(c,
+            c.name == 'firecracker' && c.image == {{ $firecrackerImage | toJson }} &&
+            c.command == ['/usr/local/bin/paseo-firecracker'] && size(c.args) == 2 &&
+            c.args[0] == 'await-guest' && c.args[1].matches('^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$') &&
+            !has(c.env) && !has(c.envFrom) && !has(c.lifecycle) && !has(c.ports) &&
+            !has(c.livenessProbe) && !has(c.readinessProbe) && !has(c.startupProbe) &&
+            c.securityContext.runAsUser == 0 && c.securityContext.runAsGroup == 1000 &&
+            !c.securityContext.privileged && !c.securityContext.allowPrivilegeEscalation &&
+            c.securityContext.seccompProfile.type == 'RuntimeDefault' &&
+            c.securityContext.capabilities.drop == ['ALL'] &&
+            c.securityContext.capabilities.add == ['NET_ADMIN'] &&
+            'lab.lerenn.net/firecracker' in c.resources.limits &&
+            quantity(c.resources.limits['lab.lerenn.net/firecracker']).compareTo(quantity('1')) == 0 &&
+            size(c.volumeMounts) == 1 && c.volumeMounts.all(m,
+              m.name == 'firecracker' && m.mountPath == '/run/paseo-firecracker' &&
+              !has(m.subPath) && !has(m.subPathExpr) && (!has(m.mountPropagation) || m.mountPropagation == 'None')))
+        ) ||
+        {{- end }}
         (
           {{- include "sandbox.sessionBootstrapPodCEL" (dict "root" $ "user" $jobUser) | nindent 10 }}
         )
