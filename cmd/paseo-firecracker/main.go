@@ -177,6 +177,23 @@ func (s *supervisor) launch(name, tap, host string) error {
 // runGuest keeps the container alive for exactly one VM. Each Kubernetes Job
 // pod has its own network namespace, so its guest can use the first subnet.
 func runGuest(ctx context.Context, name string) error {
+	for ctx.Err() == nil {
+		if err := runGuestBoot(ctx, name); err != nil {
+			return err
+		}
+		// On x86 the guest reset exits Firecracker successfully. Restart
+		// in the same worker to retain the staged disk and device allocation.
+		timer := time.NewTimer(time.Second)
+		select {
+		case <-ctx.Done():
+		case <-timer.C:
+		}
+		timer.Stop()
+	}
+	return nil
+}
+
+func runGuestBoot(ctx context.Context, name string) error {
 	const tap = "pfc1"
 	cmd, config, err := startGuest(name, tap, "198.18.0.1")
 	if err != nil {
