@@ -26,7 +26,7 @@ test("the mirror holds every provider file, with no refresh token, and updates i
   const results = await syncCredentialMirror(root, (message) => logs.push(message));
   assert.deepEqual(results.map(({ file, state }) => [file, state]), [
     [".claude/.credentials.json", "written"], [".claude/settings.json", "written"],
-    [".codex/auth.json", "written"], [".codex/config.toml", "absent"],
+    [".codex/auth.json", "written"], [".codex/config.toml", "absent"], [".codex/.credentials.json", "written"],
   ]);
   const mirror = (file: string) => join(root, mirrorRoot, file);
   const claudeMirror = JSON.parse(await readFile(mirror(".claude/.credentials.json"), "utf8"));
@@ -64,7 +64,7 @@ test("a mapped file that can't be parsed is never copied, and the mirror never f
   const results = await syncCredentialMirror(root, (message) => logs.push(message));
   assert.deepEqual(results.map(({ file, state }) => [file, state]), [
     [".claude/.credentials.json", "refused"], [".claude/settings.json", "written"],
-    [".codex/auth.json", "refused"], [".codex/config.toml", "absent"],
+    [".codex/auth.json", "refused"], [".codex/config.toml", "absent"], [".codex/.credentials.json", "written"],
   ]);
   await assert.rejects(stat(join(root, mirrorRoot, ".claude/.credentials.json")));
   assert.equal(await readFile(elsewhere, "utf8"), "untouched");
@@ -112,7 +112,7 @@ test("the mirror refuses a symlinked directory, follows a symlinked source and l
   const results = await syncCredentialMirror(root, (message) => logs.push(message));
   assert.deepEqual(results.map(({ file, state }) => [file, state]), [
     [".claude/.credentials.json", "written"], [".claude/settings.json", "absent"],
-    [".codex/auth.json", "refused"], [".codex/config.toml", "absent"],
+    [".codex/auth.json", "refused"], [".codex/config.toml", "absent"], [".codex/.credentials.json", "refused"],
   ]);
   assert.equal(JSON.parse(await readFile(join(root, mirrorRoot, ".claude/.credentials.json"), "utf8")).claudeAiOauth.accessToken, "linked");
   assert.deepEqual(await readdir(outside), []);
@@ -134,4 +134,23 @@ test("a transient error on the daemon's file leaves the mirror unchanged", async
   const results = await syncCredentialMirror(root, (message) => logs.push(message));
   assert.equal(results[0]?.state, "refused");
   assert.equal(JSON.parse(await readFile(join(root, mirrorRoot, ".claude/.credentials.json"), "utf8")).claudeAiOauth.accessToken, "kept");
+});
+
+test("the Codex MCP OAuth mirror preserves the daemon store and clears it on logout", async (t) => {
+  const root = await home(t);
+  const relative = ".codex/.credentials.json";
+  const source = join(root, relative);
+  const mirror = join(root, mirrorRoot, relative);
+  await syncCredentialMirror(root);
+  assert.equal(await readFile(mirror, "utf8"), "{}");
+  const inode = (await stat(mirror)).ino;
+  const credentials = JSON.stringify({ linear: { access_token: "fixture-access", refresh_token: "fixture-refresh" } });
+  await writeFile(source, credentials);
+  await syncCredentialMirror(root);
+  assert.equal(await readFile(mirror, "utf8"), credentials);
+  assert.equal((await stat(mirror)).mode & 0o777, 0o600);
+  await rm(source);
+  await syncCredentialMirror(root);
+  assert.equal(await readFile(mirror, "utf8"), "{}");
+  assert.equal((await stat(mirror)).ino, inode);
 });

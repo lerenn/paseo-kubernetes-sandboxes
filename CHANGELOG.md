@@ -1,4 +1,7 @@
 # Changelog
+## v0.9.23
+
+- Mirror daemon Codex MCP OAuth credentials into Codex-enabled sandbox profiles.
 ## v0.9.22
 
 - Keep session retirement working when Kubernetes pod lists exceed a single response page.

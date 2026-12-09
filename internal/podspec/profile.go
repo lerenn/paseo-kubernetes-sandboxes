@@ -472,10 +472,11 @@ func (p Profile) validateContainers() error {
 	return nil
 }
 
-var credentialFiles = []string{".claude/.credentials.json", ".codex/auth.json"}
+var credentialFiles = []string{".claude/.credentials.json", ".codex/auth.json", ".codex/.credentials.json"}
 var mirroredFiles = []string{
 	".paseo-sandbox/credentials/.claude/.credentials.json", ".paseo-sandbox/credentials/.claude/settings.json",
 	".paseo-sandbox/credentials/.codex/auth.json", ".paseo-sandbox/credentials/.codex/config.toml",
+	".paseo-sandbox/credentials/.codex/.credentials.json",
 }
 
 func (p Profile) validateSharedHome() error {

@@ -97,6 +97,23 @@ func TestGoPodMatchesLegacyBuilder(t *testing.T) {
 	}
 }
 
+func TestCodexMCPOAuthUsesReadOnlyMirror(t *testing.T) {
+	const mirror = ".paseo-sandbox/credentials/.codex/.credentials.json"
+	const raw = ".codex/.credentials.json"
+	profile := strings.ReplaceAll(fixtureProfile, ".codex/auth.json", raw)
+	if _, err := DecodeProfile("standard", json.RawMessage(profile)); err != nil {
+		t.Fatalf("read-only mirror rejected: %v", err)
+	}
+	for _, unsafe := range []string{
+		strings.Replace(profile, mirror, raw, 1),
+		strings.Replace(profile, `"access":"ro"`, `"access":"rw"`, 1),
+	} {
+		if _, err := DecodeProfile("standard", json.RawMessage(unsafe)); err == nil {
+			t.Fatal("unsafe Codex MCP OAuth mount accepted")
+		}
+	}
+}
+
 func TestUnsafeProfileMountsCannotBuild(t *testing.T) {
 	for _, tc := range []struct{ old, new string }{
 		{`".paseo-sandbox/credentials/.codex/auth.json"`, `".codex/auth.json"`},

@@ -221,15 +221,15 @@ grep -Fq "m.subPath == 'data/slots/' + object.metadata.name" "$dir/session-data.
 grep -Fq "m.mountPath == '/sessions' && has(m.subPath) && m.subPath == 'data'" "$dir/session-data.yaml"
 reject 'accepts claimName' "$helper" "$values" standard template standard "$chart" --set 'controller.sessionStorage.subPath=other'
 
-# Provider presets mount the plugin's redacted credential mirror, never the daemon's own files.
+# Provider presets mount the plugin's credential mirror, never the daemon's own files.
 "$helper" "$values" standard template standard "$chart" \
   --set-json 'controller.sandbox.sharedHome={"claimName":"paseo-home","providers":{"claude":true,"codex":true}}' \
   > "$dir/providers.yaml"
 yq -r 'select(.kind == "ConfigMap" and .data."config.json") | .data."config.json"' "$dir/providers.yaml" | jq -e '
   [.profiles[].sharedHome.mounts[]] as $mounts |
-  ($mounts | length) == 4 and
+  ($mounts | length) == 5 and
   ($mounts | all(.subPath | startswith(".paseo-sandbox/credentials/"))) and
   ($mounts | all(.access == "ro")) and
   ($mounts | map(.mountPath) | sort) == ["/home/paseo/.claude/.credentials.json", "/home/paseo/.claude/settings.json",
-    "/home/paseo/.codex/auth.json", "/home/paseo/.codex/config.toml"]
+    "/home/paseo/.codex/.credentials.json", "/home/paseo/.codex/auth.json", "/home/paseo/.codex/config.toml"]
 '

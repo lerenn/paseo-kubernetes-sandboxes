@@ -566,11 +566,12 @@ const sharedHome = {
 };
 if (generated) sharedHome.mounts.push(
   { subPath: ".codex/config.toml", mountPath: "/home/paseo/.codex/config.toml", access: "ro" },
+  { subPath: ".codex/.credentials.json", mountPath: "/home/paseo/.codex/.credentials.json", access: "ro" },
   { subPath: ".claude/.credentials.json", mountPath: "/home/paseo/.claude/.credentials.json", access: "ro" },
   { subPath: ".claude/settings.json", mountPath: "/home/paseo/.claude/settings.json", access: "ro" },
 );
-// Provider files are mounted from the plugin's redacted credential mirror, never the daemon's own files.
-const providerFiles = [".claude/.credentials.json", ".claude/settings.json", ".codex/auth.json", ".codex/config.toml"];
+// Provider files are mounted from the plugin's credential mirror, never the daemon's own files.
+const providerFiles = [".claude/.credentials.json", ".claude/settings.json", ".codex/auth.json", ".codex/config.toml", ".codex/.credentials.json"];
 for (const mount of sharedHome.mounts) {
   if (providerFiles.includes(mount.subPath)) mount.subPath = ".paseo-sandbox/credentials/" + mount.subPath;
 }
