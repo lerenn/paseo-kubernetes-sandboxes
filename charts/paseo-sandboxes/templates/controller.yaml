@@ -3,6 +3,8 @@
 {{- $tls := include "sandbox.backendTLSNames" . | fromJson }}
 {{- $managedTLS := $tls.managed }}
 {{- $controller := default dict .Values.controller }}
+{{- $firecrackerJobs := default false $controller.firecrackerJobsEnabled }}
+{{- $firecrackerReviewer := printf "paseo-firecracker-review-%s" (printf "%s/%s" .Release.Namespace $name | sha256sum | trunc 24) }}
 {{- $servingSecret := coalesce $controller.tlsSecretName .Values.tlsSecretName }}
 {{- $tlsName := $tls.serving }}
 {{- $principals := .Values.principals }}
@@ -111,6 +113,11 @@ rules:
   - apiGroups: [""]
     resources: ["pods/exec"]
     verbs: ["get", "create"]
+  {{- if $firecrackerJobs }}
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["get", "create", "delete"]
+  {{- end }}
   # Warning Events on sandbox pods whose session writer can't be confirmed stopped.
   - apiGroups: [""]
     resources: ["events"]
@@ -143,6 +150,30 @@ subjects:
     name: {{ $name }}
     namespace: {{ .Release.Namespace }}
 ---
+{{- if $firecrackerJobs }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $firecrackerReviewer }}
+rules:
+  - apiGroups: ["authentication.k8s.io"]
+    resources: ["tokenreviews"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $firecrackerReviewer }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $firecrackerReviewer }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ .Release.Namespace }}
+---
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -215,6 +246,10 @@ spec:
             - name: MOUNT_SELECTIONS_CONFIG_MAP
               value: {{ $mountsName | quote }}
             {{- end }}
+            {{- if $firecrackerJobs }}
+            - name: CONTROLLER_FIRECRACKER_JOBS_ENABLED
+              value: "true"
+            {{- end }}
             - name: CONTROLLER_SERVICE
               value: {{ $name | quote }}
             {{- if (default dict (default dict .Values.controller).sessionStorage).nfsSyncExport }}
@@ -244,6 +279,10 @@ spec:
           ports:
             - name: https
               containerPort: 8443
+            {{- if $firecrackerJobs }}
+            - name: firecracker
+              containerPort: 8444
+            {{- end }}
           readinessProbe:
             {{- if $leadership }}
             httpGet:
@@ -313,4 +352,9 @@ spec:
     - name: https
       port: 443
       targetPort: https
+    {{- if $firecrackerJobs }}
+    - name: firecracker
+      port: 8444
+      targetPort: firecracker
+    {{- end }}
 {{- end }}
