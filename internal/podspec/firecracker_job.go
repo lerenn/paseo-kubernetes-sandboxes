@@ -41,6 +41,7 @@ func (p Profile) FirecrackerJob(workspaceName, workspaceUID, guestName string) (
 					"automountServiceAccountToken": false,
 					"restartPolicy":                "Never",
 					"enableServiceLinks":           false,
+					"nodeSelector":                 Object{"node-pool": "anyshift"},
 					"containers":                   []Object{worker},
 					"volumes": []Object{{
 						"name":     firecrackerName,
