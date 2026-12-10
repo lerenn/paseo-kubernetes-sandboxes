@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.9.27
+
+- Record interrupted agent recovery after the resume prompt is accepted.
+- Let controllers verify stopped session writers with an authenticated host verifier.
+
 ## v0.9.26
 
 - Refine the sandbox Workspaces list with compact rows, clearer status and actions, and readable generated titles and paths.
