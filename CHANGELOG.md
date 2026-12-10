@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.9.25
+
+- Let sandbox agents forward workspace ports before opening local apps in the Paseo browser.
+
 ## v0.9.24
 
 - Forward workspace pod ports to daemon loopback and retain assigned ports across pod replacement.

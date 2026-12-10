@@ -21,6 +21,8 @@ The controller creates a pod on first use. Agents and terminals in the same work
 
 In **Kubernetes Sandbox → Workspaces → Forward ports**, enter a comma-separated list such as `3000, 8080:18080`. Paseo assigns a free daemon-host port for 3000 and binds 18080 for 8080. The workspace row displays the assigned addresses. Connect from the daemon host using the listed `127.0.0.1` addresses.
 
+You can also ask an agent running in the sandbox to forward a TCP port. It can call `forward_port` with the sandbox port and return the assigned daemon-host address. If that port is already forwarded, the tool returns the existing address. You can manage agent-created forwards in the same **Forward ports** menu.
+
 The listener keeps its address across pod replacement. Existing TCP connections end with the old pod, and new connections use the replacement when it becomes ready. Clear the port list and apply it to remove the forwards. Stopping the sandbox, archiving the workspace, or unloading the plugin also releases them.
 
 Port forwarding requires a Gateway, controller, and Helm role that support it. The controller uses Kubernetes pod port forwarding, so it can reach services listening on pod loopback.

@@ -3,8 +3,9 @@ import { lifecycle, type Identity } from "./server/lifecycle-log.js";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { podsList, portForwards, controllerCheck, executionOptions, prepareCheckout, prepareSettingsSave, profileMounts, readProfileMounts, readWarmPool, setProfileMount, sandboxRestarts, sandboxStop, workspaceSetupRetry, workspaceSetupStatus, workspaceLaunchStatus, workspacesList, type SandboxState, type WorkspaceProgress, type WorkspaceSetup } from "./shared/contracts.js";
+import { defineAgentTool, type PluginServerContext } from "@getpaseo/plugin/server";
+import { z } from "zod";
+import { podsList, portForwards, tcpPort, controllerCheck, executionOptions, prepareCheckout, prepareSettingsSave, profileMounts, readProfileMounts, readWarmPool, setProfileMount, sandboxRestarts, sandboxStop, workspaceSetupRetry, workspaceSetupStatus, workspaceLaunchStatus, workspacesList, type SandboxState, type WorkspaceProgress, type WorkspaceSetup } from "./shared/contracts.js";
 import { isConfigured, workspaceRoute, sandboxSettings, type Configuration } from "./shared/settings.js";
 import { call, ControllerError, GatewayUnavailable, getSandbox, getSandboxFailure, getSandboxProgress, health, profiles, SandboxProvisioningPending, stopSandbox, type SandboxStatus } from "./server/controller.js";
 import { createControllerHandoff } from "./server/controller-handoff.js";
@@ -497,8 +498,8 @@ export default function contribute(server: PluginServerContext) {
   server.handle(sandboxRestarts, async () => ({ restarts: crashRecovery.recentRestarts() }));
 
   const forwards = createPortForwards();
-  server.handle(portForwards, async ({ workspaceId, ports }, { paseo }) => {
-    const resolveRoute = async () => {
+  function resolveForwardRoute(workspaceId: string, paseo: PaseoApi) {
+    return async () => {
       const config = await configuration();
       const workspace = await paseo.workspaces.ref(workspaceId).refresh();
       if (!workspace || workspace.archivingAt || archived.has(workspaceId)) {
@@ -510,6 +511,25 @@ export default function contribute(server: PluginServerContext) {
       }
       return { ...route.connection, profile: route.workspace.profile, privileged: route.workspace.privileged };
     };
+  }
+
+  const forwardPort = defineAgentTool({
+    name: "forward_port",
+    description: "Forward a TCP port in your workspace sandbox to a loopback address on the Paseo daemon host. Use the returned address to open the sandbox app in a Paseo browser that can reach the daemon host's loopback.",
+    input: z.strictObject({ podPort: tcpPort.describe("TCP port in the workspace sandbox") }),
+    async execute({ podPort }, { agent, paseo, signal }) {
+      if (!agent.workspaceId) throw new Error("This agent has no workspace.");
+      signal.throwIfAborted();
+      const mapping = await forwards.add(agent.workspaceId, podPort, resolveForwardRoute(agent.workspaceId, paseo));
+      return {
+        text: `Sandbox port ${podPort} is forwarded to ${mapping.host}:${mapping.hostPort} on the Paseo daemon host.`,
+        structuredContent: mapping,
+      };
+    },
+  });
+
+  server.handle(portForwards, async ({ workspaceId, ports }, { paseo }) => {
+    const resolveRoute = resolveForwardRoute(workspaceId, paseo);
     if (ports === undefined) {
       await resolveRoute();
       return { forwards: forwards.list(workspaceId) };
@@ -594,8 +614,24 @@ export default function contribute(server: PluginServerContext) {
         throw new Error("Kubernetes Sandbox could not open the agent. Check the workspace status and Execution settings before retrying.");
       }
       if (!wrap) return undefined;
-      if (request.workspaceId && request.purpose === "interactive") handoff.track(request.agentId, request.workspaceId);
-      return { ...request, wrap, ...(notes.length && { appendSystemPrompt: [...(request.appendSystemPrompt ?? []), ...notes] }) };
+      const workspaceId = request.workspaceId;
+      const interactive = workspaceId && request.purpose === "interactive";
+      if (interactive) {
+        handoff.track(request.agentId, workspaceId);
+        notes.unshift(
+          "Your commands run inside this workspace's Kubernetes sandbox. In your shell, localhost refers to the sandbox pod. " +
+          "Before opening a service running in the sandbox with browser_new_tab or browser_navigate, call forward_port " +
+          "with the service's sandbox port without asking the user to configure a forward. Then open the URL using the returned host and hostPort, keeping " +
+          "the original scheme, path, and query. The forwarded address is loopback on the Paseo daemon host, " +
+          "so use a Paseo browser that can reach that loopback.",
+        );
+      }
+      return {
+        ...request,
+        wrap,
+        ...(interactive && { tools: [...request.tools, forwardPort] }),
+        ...(notes.length && { appendSystemPrompt: [...(request.appendSystemPrompt ?? []), ...notes] }),
+      };
     }),
     server.addHook("terminal.create.before", async ({ request }, { paseo }) => {
       const wrap = await launch({ workspaceId: request.workspaceId, cwd: request.cwd, env: request.env, wrap: request.wrap }, paseo);

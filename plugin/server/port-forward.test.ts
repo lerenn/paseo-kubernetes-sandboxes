@@ -100,10 +100,16 @@ test("workspace forwards isolate identical pod ports, survive replacement, and c
 
     const [explicit] = await manager.configure("team/first", [{ podPort: 3000, hostPort: first.hostPort }], resolveRoute);
     assert.deepEqual(explicit, first);
+    const added = await manager.add("team/first", 8080, resolveRoute);
+    assert.deepEqual(await manager.add("team/first", 8080, resolveRoute), added);
+    assert.deepEqual(await manager.add("team/first", 3000, resolveRoute), explicit);
+    assert.deepEqual(manager.list("team/first"), [explicit, added]);
+    assert.equal(await exchange(added.hostPort), "first-v2/8080:request");
+    assert.deepEqual(manager.list("second"), [second]);
     await assert.rejects(manager.configure("team/first", [
       { podPort: 5000 }, { podPort: 6000, hostPort: second.hostPort },
     ], resolveRoute), { code: "EADDRINUSE" });
-    assert.deepEqual(manager.list("team/first"), [first]);
+    assert.deepEqual(manager.list("team/first"), [explicit, added]);
     assert.deepEqual(await manager.configure("team/first", [], resolveRoute), []);
     const listener = createServer().listen(first.hostPort, first.host);
     await once(listener, "listening");
