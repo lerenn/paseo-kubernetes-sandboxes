@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { connect } from "node:http2";
 import { createServer, type Socket } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
-import { compatibleSandboxApi, initialSandboxApi, sandboxApiHeader } from "../shared/contracts.js";
+import { compatibleSandboxApi, initialSandboxApi, maxPortForwards, sandboxApiHeader } from "../shared/contracts.js";
 import type { Connection } from "../shared/settings.js";
 
 export const forwardHost = "127.0.0.1";
@@ -130,53 +130,67 @@ export function createPortForwards() {
     }
   }
 
-  return {
-    list(workspaceId: string): Mapping[] {
-      return [...(workspaces.get(workspaceId)?.listeners.values() ?? [])].map(({ mapping }) => mapping);
-    },
-    async configure(workspaceId: string, ports: RequestedPort[], resolveRoute: ResolveRoute): Promise<Mapping[]> {
-      if (closed) throw new Error("Kubernetes Sandbox is shutting down.");
-      const workspace = workspaces.get(workspaceId) ?? { listeners: new Map<number, Listener>(), staged: new Set<Promise<Listener>>(), configuring: false };
-      if (workspace.configuring) throw new Error("Port forwarding is already being configured for this workspace.");
-      workspace.configuring = true;
-      workspaces.set(workspaceId, workspace);
-      const next = new Map<number, Listener>();
-      const created: Listener[] = [];
-      const assertCurrent = () => {
-        if (workspaces.get(workspaceId) !== workspace) throw new Error("The workspace stopped during port forwarding setup.");
-      };
-      try {
-        await resolveRoute();
-        assertCurrent();
-        for (const port of ports) {
-          const existing = workspace.listeners.get(port.podPort);
-          if (existing && (port.hostPort === undefined || existing.mapping.hostPort === port.hostPort)) {
-            next.set(port.podPort, existing);
-            continue;
-          }
-          const binding = listen(workspaceId, port, resolveRoute);
-          workspace.staged.add(binding);
-          const listener = await binding;
-          created.push(listener);
-          assertCurrent();
-          next.set(port.podPort, listener);
+  function list(workspaceId: string): Mapping[] {
+    return [...(workspaces.get(workspaceId)?.listeners.values() ?? [])].map(({ mapping }) => mapping);
+  }
+
+  async function configure(workspaceId: string, ports: RequestedPort[], resolveRoute: ResolveRoute): Promise<Mapping[]> {
+    if (closed) throw new Error("Kubernetes Sandbox is shutting down.");
+    const workspace = workspaces.get(workspaceId) ?? { listeners: new Map<number, Listener>(), staged: new Set<Promise<Listener>>(), configuring: false };
+    if (workspace.configuring) throw new Error("Port forwarding is already being configured for this workspace.");
+    workspace.configuring = true;
+    workspaces.set(workspaceId, workspace);
+    const next = new Map<number, Listener>();
+    const created: Listener[] = [];
+    const assertCurrent = () => {
+      if (workspaces.get(workspaceId) !== workspace) throw new Error("The workspace stopped during port forwarding setup.");
+    };
+    try {
+      await resolveRoute();
+      assertCurrent();
+      for (const port of ports) {
+        const existing = workspace.listeners.get(port.podPort);
+        if (existing && (port.hostPort === undefined || existing.mapping.hostPort === port.hostPort)) {
+          next.set(port.podPort, existing);
+          continue;
         }
-      } catch (error) {
-        await Promise.all(created.map((listener) => listener.close()));
-        throw error;
-      } finally {
-        workspace.staged.clear();
-        workspace.configuring = false;
-        if (!workspace.listeners.size && workspaces.get(workspaceId) === workspace) workspaces.delete(workspaceId);
+        const binding = listen(workspaceId, port, resolveRoute);
+        workspace.staged.add(binding);
+        const listener = await binding;
+        created.push(listener);
+        assertCurrent();
+        next.set(port.podPort, listener);
       }
-      const removed = [...workspace.listeners].filter(([port, listener]) => next.get(port) !== listener);
-      workspace.listeners = next;
-      if (next.size) workspaces.set(workspaceId, workspace);
-      else workspaces.delete(workspaceId);
-      for (const listener of created) listener.activate();
-      await Promise.all(removed.map(([, listener]) => listener.close()));
-      if (next.size) assertCurrent();
-      return [...next.values()].map(({ mapping }) => mapping);
+    } catch (error) {
+      await Promise.all(created.map((listener) => listener.close()));
+      throw error;
+    } finally {
+      workspace.staged.clear();
+      workspace.configuring = false;
+      if (!workspace.listeners.size && workspaces.get(workspaceId) === workspace) workspaces.delete(workspaceId);
+    }
+    const removed = [...workspace.listeners].filter(([port, listener]) => next.get(port) !== listener);
+    workspace.listeners = next;
+    if (next.size) workspaces.set(workspaceId, workspace);
+    else workspaces.delete(workspaceId);
+    for (const listener of created) listener.activate();
+    await Promise.all(removed.map(([, listener]) => listener.close()));
+    if (next.size) assertCurrent();
+    return [...next.values()].map(({ mapping }) => mapping);
+  }
+
+  return {
+    list,
+    configure,
+    async add(workspaceId: string, podPort: number, resolveRoute: ResolveRoute): Promise<Mapping> {
+      const current = list(workspaceId);
+      const existing = current.find((mapping) => mapping.podPort === podPort);
+      if (!existing && current.length >= maxPortForwards) {
+        throw new Error(`A workspace can have at most ${maxPortForwards} forwarded ports.`);
+      }
+      const ports = existing ? current : [...current, { podPort }];
+      const mappings = await configure(workspaceId, ports, resolveRoute);
+      return mappings.find((mapping) => mapping.podPort === podPort)!;
     },
     stop,
     async dispose() {
