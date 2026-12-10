@@ -559,7 +559,8 @@ export default function contribute(server: PluginServerContext) {
           allowUnassigned: request.purpose === "history",
           provider: request.provider,
           notes,
-          deferHandoff: request.purpose !== "history" && request.reason !== "refresh",
+          deferHandoff: request.purpose !== "history" && (request.reason !== "refresh" || handoff.reopening(request.agentId)),
+          openDuringHandoff: handoff.reopening(request.agentId),
         }, paseo);
       } catch (error) {
         if (error instanceof SandboxProvisioningPending) throw error;

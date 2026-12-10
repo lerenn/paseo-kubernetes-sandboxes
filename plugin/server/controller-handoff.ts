@@ -33,6 +33,7 @@ export function createControllerHandoff(options: {
   const now = options.now ?? Date.now;
   const agents = new Map<string, Session>();
   const pending = new Set<string>();
+  const reopening = new Set<string>();
   const drains = new Map<string, Drain>();
   let deadlineMs: number | undefined;
   let stopped = false;
@@ -54,7 +55,12 @@ export function createControllerHandoff(options: {
     entry.idleAttempt = drain;
     // The controller owns the deadline. The plugin reloads only when the agent is idle.
     if (!resume) entry.reopenAfterDrain = drain;
-    if (!await agent.reload({ requestId: randomUUID() })) return;
+    reopening.add(id);
+    try {
+      if (!await agent.reload({ requestId: randomUUID() })) return;
+    } finally {
+      reopening.delete(id);
+    }
     if (!current()) return;
     entry.reopenAfterDrain = undefined;
     if (!resume) return;
@@ -65,6 +71,7 @@ export function createControllerHandoff(options: {
   }
 
   return {
+    reopening: (id: string) => reopening.has(id),
     track(id: string, workspaceId: string) {
       if (agents.get(id)?.workspaceId !== workspaceId) agents.set(id, { workspaceId, generation: 0 });
     },
