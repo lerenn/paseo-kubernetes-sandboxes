@@ -109,7 +109,11 @@ func runController(ctx context.Context, load profileLoader, logError func(error)
 		crashes: newCrashTracker(time.Now), replacements: newReplacementQueue(store),
 		mounts: mountSelections{client: client, name: os.Getenv("MOUNT_SELECTIONS_CONFIG_MAP")},
 	}
-	c.writers = writerManager{serviceName: service, serviceUID: owner.UID, client: client, slots: store, locks: &c.locks, transition: c.transition}
+	fence, err := newWriterFence(os.Getenv("SESSION_WRITER_FENCE_URL"), os.Getenv("SESSION_WRITER_FENCE_TOKEN_FILE"), os.Getenv("SESSION_WRITER_FENCE_CA_FILE"))
+	if err != nil {
+		return err
+	}
+	c.writers = writerManager{serviceName: service, serviceUID: owner.UID, client: client, slots: store, fence: fence, locks: &c.locks, transition: c.transition}
 	c.warm = &warmPool{client: client, create: c.createWithSlot, report: c.reportPod, controller: c, started: time.Now(), inventory: make(map[string]*warmInventory)}
 	prepare := func() error {
 		if err := store.Initialize(); err != nil {

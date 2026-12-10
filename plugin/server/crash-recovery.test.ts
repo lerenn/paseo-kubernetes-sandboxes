@@ -35,7 +35,7 @@ test("a turn ended by a dead sandbox pod reopens the agent once and asks it to c
   recovery.turnStarted("a1");
   await recovery.turnFailed(agent(), fake.control);
   assert.deepEqual(fake.calls, [
-    `metadata:${JSON.stringify({ [continuedKey]: "pod-1" })}`, "refresh", "reload", "refresh", "reload", "refresh", `send:${continueMessage(oom)}`,
+    "refresh", "reload", "refresh", "reload", "refresh", `send:${continueMessage(oom)}`, `metadata:${JSON.stringify({ [continuedKey]: "pod-1" })}`,
   ]);
   assert.equal(continueMessage(oom),
     "The sandbox pod restarted (OOMKilled in main (limit 6Gi)). Running processes and Docker containers were lost. Continue where you left off.");
@@ -53,7 +53,7 @@ test("a turn interrupted by a controller update reopens the same agent once", as
   await recovery.turnFailed(agent(), existing.control);
   await recovery.turnFailed(agent(existing.metadata), existing.control);
   assert.deepEqual(existing.calls, [
-    `metadata:${JSON.stringify({ [continuedKey]: "retired-pod" })}`, "refresh", "reload", "refresh", `send:${continueMessage(failure)}`,
+    "refresh", "reload", "refresh", `send:${continueMessage(failure)}`, `metadata:${JSON.stringify({ [continuedKey]: "retired-pod" })}`,
   ]);
 });
 
@@ -183,4 +183,14 @@ test("a missing reload result does not trigger a resume prompt", async () => {
   fake.control.reload = async () => null;
   await recovery.turnFailed(agent(), fake.control, "turn-1", streamReset);
   assert.ok(!fake.calls.some((call) => call.startsWith("send:")));
+});
+
+test("exhausted startup attempts leave the crash eligible for a later recovery", async () => {
+  const recovery = createCrashRecovery({ ...quick, lastFailure: async () => oom });
+  const failed = fakeAgent({ reloadFailures: 3 });
+  await recovery.turnFailed(agent(), failed.control);
+  assert.equal(failed.metadata[continuedKey], undefined);
+  const reopened = fakeAgent();
+  await recovery.turnFailed(agent(failed.metadata), reopened.control);
+  assert.equal(reopened.metadata[continuedKey], oom.podUid);
 });
