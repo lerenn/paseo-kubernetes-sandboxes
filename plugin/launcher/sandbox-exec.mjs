@@ -15,6 +15,8 @@
 //   --ensure-socket P  the plugin's socket: when the sandbox is gone (a respawn without a launch hook),
 //                      ask the plugin to start it again, with all its checks, and retry once
 //
+//   --wait-for-handoff true  finish sandbox provisioning through the plugin before issuing exec
+
 // Only Node built-ins are used. A terminal on stdin/stdout gets a real TTY in the sandbox, with window resizes.
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { connect } from "node:http2";
@@ -47,6 +49,7 @@ while (args.length) {
   else if (flag === "--env") options.env.push(value);
   else if (flag === "--setup-state") options.setupState = value;
   else if (flag === "--setup-timeout") options.setupTimeout = Number(value);
+  else if (flag === "--wait-for-handoff") options.waitForHandoff = value === "true";
   else if (flag === "--ensure-socket") options.ensureSocket = value;
   else fail(`unknown option ${flag}`);
 }
@@ -179,13 +182,6 @@ async function openGateway(deadline) {
   }
 }
 
-let session;
-try {
-  session = await openGateway(performance.now() + rolloutRetryMs);
-} catch (error) {
-  if (error instanceof RolloutRefusal) fail(error.message, 125);
-  fail("the HTTPS endpoint did not verify as a Sandbox Gateway", 77);
-}
 // Answers that mean no usable pod serves the workspace: a respawned harness (Paseo reuses the wrap
 // without running the launch hook) asks the plugin to start the sandbox again, then retries once.
 const restartable = (message) => /^Sandbox is not ready\.|Launch again to restart/.test(message);
@@ -208,6 +204,23 @@ function ensureSandbox() {
   });
 }
 
+if (options.waitForHandoff) {
+  if (!options.ensureSocket) fail("sandbox launch socket is unavailable", 125);
+  process.stderr.write("Kubernetes Sandbox: waiting for the controller handoff…\n");
+  try {
+    await ensureSandbox();
+  } catch (error) {
+    fail(`could not finish the controller handoff: ${error.message}`, 125);
+  }
+}
+
+let session;
+try {
+  session = await openGateway(performance.now() + rolloutRetryMs);
+} catch (error) {
+  if (error instanceof RolloutRefusal) fail(error.message, 125);
+  fail("the HTTPS endpoint did not verify as a Sandbox Gateway", 77);
+}
 let exited = false;
 let buffer = Buffer.alloc(0);
 let httpStatus = 0;

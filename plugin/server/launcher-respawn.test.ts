@@ -57,11 +57,12 @@ async function fakeGateway(dir: string, state: { ready: boolean; execs: number; 
   return { server, sessions, url: `https://127.0.0.1:${(server.address() as AddressInfo).port}/`, ca: join(dir, "cert.pem") };
 }
 
-function run(dir: string, url: string, ca: string, socket?: string) {
+function run(dir: string, url: string, ca: string, socket?: string, handoff = false) {
   writeFileSync(join(dir, "token"), "a".repeat(43));
   return new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
     const child = spawn(process.execPath, [launcher, "--url", url, "--token-file", join(dir, "token"), "--ca-file", ca,
-      "--workspace", "w1", "--cwd", "/wt", ...(socket ? ["--ensure-socket", socket] : []), "--", "claude"],
+      "--workspace", "w1", "--cwd", "/wt", ...(socket ? ["--ensure-socket", socket] : []),
+      ...(handoff ? ["--wait-for-handoff", "true"] : []), "--", "claude"],
     { stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
@@ -107,6 +108,28 @@ test("a harness respawned without the launch hook starts its missing sandbox thr
     await refusing!.close();
   } finally {
     await socket?.close().catch(() => undefined);
+    gateway.server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a deferred handoff finishes provisioning before dispatching exec", async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "launcher-handoff-")));
+  const state = { ready: false, execs: 0 };
+  const gateway = await fakeGateway(dir, state);
+  let dispatchesDuringHandoff = -1;
+  const socket = await serveEnsureSocket(join(dir, "plugin"), async () => {
+    dispatchesDuringHandoff = state.execs;
+    state.ready = true;
+  });
+  try {
+    const result = await run(dir, gateway.url, gateway.ca, socket!.path, true);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(result.stdout, "hello\n");
+    assert.equal(dispatchesDuringHandoff, 0);
+    assert.equal(state.execs, 1);
+  } finally {
+    await socket?.close();
     gateway.server.close();
     rmSync(dir, { recursive: true, force: true });
   }
