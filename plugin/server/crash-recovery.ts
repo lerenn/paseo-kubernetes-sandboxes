@@ -62,7 +62,7 @@ export function createCrashRecovery(options: {
   const log = options.log ?? ((message: string) => console.error(message));
   const now = options.now ?? Date.now;
   const confirmDelays = options.confirmDelaysMs ?? [0, 3_000, 10_000];
-  const reloadDelays = options.reloadDelaysMs ?? [0, 5_000, 15_000, 30_000];
+  const reloadDelays = options.reloadDelaysMs ?? [0, 5_000, 15_000, 30_000, 60_000];
   const nearMs = options.nearMs ?? 2 * 60_000;
   const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
   // Turns started per agent: a turn started after the crash means the user (or something else) moved on.
@@ -102,10 +102,9 @@ export function createCrashRecovery(options: {
       note(agent.workspaceId!, failure, true);
       return;
     }
+    const crash = failure && (failure.podUid ?? failure.at ?? describeFailure(failure));
     if (failure) {
-      const crash = failure.podUid ?? failure.at ?? describeFailure(failure);
       if (agent.metadata[continuedKey] === crash) return;
-      await control.setMetadata({ [continuedKey]: crash });
       log(`Kubernetes Sandbox: the sandbox of workspace ${agent.workspaceId} ` +
         `${failure.reason === "ProfileChanged" ? "was replaced (profile changed)"
           : failure.reason === "SandboxUpdated" ? "was replaced (controller updated)" : `failed (${describeFailure(failure)})`}; reopening agent ${agent.id}.`);
@@ -140,7 +139,12 @@ export function createCrashRecovery(options: {
         log(`Kubernetes Sandbox: could not reopen agent ${agent.id} yet: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
-    if (!reopened) return;
+    if (!reopened) {
+      if (!movedOn() && !control.archivedAt) {
+        log(`Kubernetes Sandbox: agent ${agent.id} did not reopen within the recovery retry budget.`);
+      }
+      return;
+    }
     const refreshed = await control.refresh().catch(() => null);
     // Only an agent whose turn the crash ended, and only while nobody has moved it on since.
     if (refreshed === null || control.archivedAt || control.activeTurn || movedOn()) {
@@ -148,6 +152,7 @@ export function createCrashRecovery(options: {
       return;
     }
     await control.send(failure ? continueMessage(failure) : gatewayResumeMessage);
+    if (crash) await control.setMetadata({ [continuedKey]: crash });
     log(`Kubernetes Sandbox: asked agent ${agent.id} to continue after the interruption.`);
   }
 
