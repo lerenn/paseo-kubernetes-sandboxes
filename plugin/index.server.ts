@@ -176,7 +176,7 @@ export default function contribute(server: PluginServerContext) {
         if ((await configuration()).controllerHandoffDeadlineSeconds !== undefined) {
           let cursor: string | undefined;
           do {
-            const list = await recoveryApi.agents.list({ scope: "active", includeBackground: true, page: { limit: 100, cursor } });
+            const list = await recoveryApi.agents.list({ scope: "active", includeBackground: true, filter: { statuses: ["idle", "running"] }, page: { limit: 100, cursor } });
             for (const { agent } of list.entries) {
               if (agent.workspaceId) handoff.track(agent.id, agent.workspaceId);
             }
@@ -618,7 +618,7 @@ export default function contribute(server: PluginServerContext) {
     server.addHook("agent.turn.after", async ({ agent, outcome, turnId }, { paseo }) => {
       if (outcome.kind !== "failed") return;
       recoveryApi = paseo;
-      handoff.turnFailed(agent.id, turnId, outcome.error.message);
+      if (handoff.turnFailed(agent.id, turnId, outcome.error.message)) return;
       void crashRecovery.turnFailed(agent, paseo.agents.ref(agent.id));
     }),
     server.addHook("workspace.archive.after", async ({ workspace }) => {

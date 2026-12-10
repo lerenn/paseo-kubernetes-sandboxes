@@ -90,8 +90,9 @@ export function createControllerHandoff(options: {
       if (!entry || !drain || deadlineMs === undefined || !turnId || entry.observedTurn !== turnId ||
           now() - drain.since < deadlineMs - observationLagMs ||
           (drain.clearedAt !== undefined && now() - drain.clearedAt > observationLagMs) ||
-          !/sandbox-exec|closed the stream|lost the connection to the sandbox|app-server.*(exited|closed)/i.test(message)) return;
+          !/sandbox-exec|closed the stream|lost the connection to the sandbox|app-server.*(exited|closed)/i.test(message)) return false;
       entry.interrupted = drain;
+      return true;
     },
     forget(workspaceId: string) {
       drains.delete(workspaceId);

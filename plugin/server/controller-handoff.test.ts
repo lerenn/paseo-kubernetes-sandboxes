@@ -47,7 +47,7 @@ test("the handoff reopens idle sessions immediately and resumes interrupted work
   await setImmediate();
   assert.deepEqual(calls, ["idle"]);
   running.end();
-  handoff.turnFailed("running", "running", "lost the connection to the sandbox");
+  assert.equal(handoff.turnFailed("running", "running", "lost the connection to the sandbox"), true);
   draining = false;
   await handoff.poll();
   await setImmediate();
