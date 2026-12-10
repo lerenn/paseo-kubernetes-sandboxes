@@ -61,6 +61,7 @@ type Request struct {
 	Profile   string
 	Body      map[string]json.RawMessage
 	Identity  lifecycle.Identity
+	PodPort   string
 }
 
 type Operations interface {
@@ -75,6 +76,7 @@ type Operations interface {
 	// Exec calls releaseAdmission after validating the pod and registering the active
 	// stream. It only returns errors before writing a stream response.
 	Exec(http.ResponseWriter, *http.Request, Request, func()) error
+	PortForward(http.ResponseWriter, *http.Request, Request, func()) error
 }
 
 type Refusal struct {
@@ -92,7 +94,7 @@ var (
 	tokenHash       = regexp.MustCompile(`^[a-f0-9]{64}$`)
 	token           = regexp.MustCompile(`^Bearer ([A-Za-z0-9_-]{43,256})$`)
 	profileMounts   = regexp.MustCompile(`^/v1/profiles/([a-z0-9-]{1,63})/mounts$`)
-	sandboxPath     = regexp.MustCompile(`^/v1/sandboxes/([^/?#]+)(/exec)?$`)
+	sandboxPath     = regexp.MustCompile(`^/v1/sandboxes/([^/?#]+)(/exec|/port-forward/([1-9][0-9]{0,4}))?$`)
 )
 
 func New(principals map[string]Principal, allowDirect bool, leader Leader, operations Operations) (*Handler, error) {
@@ -276,10 +278,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if exec {
 		if r.ProtoMajor != 2 {
-			reject(w, http.StatusHTTPVersionNotSupported, "Command streaming requires HTTP/2.")
+			reject(w, http.StatusHTTPVersionNotSupported, "Sandbox streaming requires HTTP/2.")
 			return
 		}
-		if err := h.operations.Exec(w, r, request, releaseAdmission); err != nil {
+		operation := h.operations.Exec
+		if request.PodPort != "" {
+			operation = h.operations.PortForward
+		}
+		if err := operation(w, r, request, releaseAdmission); err != nil {
 			report(w, err)
 		}
 		return
@@ -361,7 +367,8 @@ func (h *Handler) route(method, path string, request *Request) (operation, int, 
 			return nil, 0, false
 		}
 		request.Workspace = workspace
-		if match[2] == "/exec" {
+		if match[2] != "" {
+			request.PodPort = match[3]
 			return nil, 0, method == http.MethodPost
 		}
 		switch method {

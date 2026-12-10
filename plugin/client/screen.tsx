@@ -3,7 +3,7 @@ import type { z } from "zod";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { ExternalLink, Icon, Loading, ScrollView, SettingsSwitch } from "@getpaseo/plugin/client/ui";
 import { useRpc, useSettings, type PluginScreenProps } from "@getpaseo/plugin/client";
-import { controllerCheck, prepareSettingsSave, sandboxStop, workspaceSetupRetry, workspacesList, type SandboxProfile } from "../shared/contracts.js";
+import { controllerCheck, portForwards, prepareSettingsSave, sandboxStop, workspaceSetupRetry, workspacesList, type SandboxProfile } from "../shared/contracts.js";
 import { WorktreeSetupCard, launchLabel } from "./worktree-setup.js";
 import {
   isConfigured, needsGatewayMigration, namedConnectionSchema, sandboxSettings, settingsSchema, standardConnectionId,
@@ -139,6 +139,7 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
   const check = useRpc(controllerCheck);
   const list = useRpc(workspacesList);
   const stop = useRpc(sandboxStop);
+  const forward = useRpc(portForwards);
   const retrySetup = useRpc(workspaceSetupRetry);
   const prepareSave = useRpc(prepareSettingsSave);
   const [tab, setTab] = useState<TabId>(TABS[0].id);
@@ -151,6 +152,11 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
   const [rows, setRows] = useState<Awaited<ReturnType<typeof list>>["workspaces"] | null>(null);
   const [selection, setSelection] = useState<{ workspace: string; connectionId: string; profile?: string } | null>(null);
   const [confirmation, setConfirmation] = useState<{ id: string; revision: string } | null>(null);
+  const [portEditor, setPortEditor] = useState<{
+    workspaceId: string;
+    input: string;
+    forwards: Awaited<ReturnType<typeof forward>>["forwards"];
+  } | null>(null);
   const [busy, setBusy] = useState(false);
   const [rowErrors, setRowErrors] = useState<Record<string, string>>({});
   const [error, setError] = useState<string | null>(null);
@@ -166,6 +172,7 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
     setRows(null);
     setSelection(null);
     setConfirmation(null);
+    setPortEditor(null);
     void list({}).then(({ workspaces }) => {
       if (current) setRows(workspaces);
     }, () => {
@@ -393,6 +400,7 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
                     id === row.assignedProfile && (row.assignedPrivilege === undefined || privileged === row.assignedPrivilege));
                   const choosing = selection?.workspace === row.id ? selection : null;
                   const confirming = confirmation?.id === row.id && confirmation.revision === revision;
+                  const editingPorts = portEditor?.workspaceId === row.id ? portEditor : null;
                   const title = row.title?.trim() || row.name.trim() || row.directory;
                   const rowActionLabel = (label: string) => `${label} for ${title}`;
                   const hasSandbox = row.sandbox !== "absent";
@@ -431,6 +439,14 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
                                 choose(row.id, connection.id, chosen?.id);
                               }} />
                           )}
+                          {isConfigured(connection) && !editingPorts && (
+                            <Button theme={theme} label="Forward ports" accessibilityLabel={rowActionLabel("Forward ports")} disabled={busy}
+                              onPress={() => void action(async () => {
+                                const { forwards } = await forward({ workspaceId: row.id });
+                                const input = forwards.map(({ podPort, hostPort }) => `${podPort}:${hostPort}`).join(", ");
+                                setPortEditor({ workspaceId: row.id, input, forwards });
+                              }, row.id)} />
+                          )}
                           {hasSandbox && row.sandbox !== "stopping" && row.sandbox !== "stuck" && !confirming && (
                             <Button theme={theme} label="Stop sandbox" accessibilityLabel={rowActionLabel("Stop sandbox")} disabled={busy || !isConfigured(connection)}
                               onPress={() => { setSelection(null); if (revision) setConfirmation({ id: row.id, revision }); }} />
@@ -444,6 +460,29 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
                               }), row.id)} />
                           )}
                         </View>
+                        {editingPorts && (
+                          <View style={{ gap: 8 }}>
+                            <Field theme={theme} label="Pod ports" value={editingPorts.input}
+                              placeholder="3000, 8080:18080" hint="Use pod or pod:host, separated by commas. Leave blank to remove all forwards."
+                              disabled={busy} onChange={(input) => setPortEditor({ ...editingPorts, input })} />
+                            {editingPorts.forwards.map(({ host, hostPort, podPort }) => (
+                              <Text key={podPort} style={text} selectable>{`${host}:${hostPort} on the daemon → pod port ${podPort}`}</Text>
+                            ))}
+                            <View style={workspaceList.wrap}>
+                              <Button theme={theme} label="Apply forwards" disabled={busy} onPress={() => void action(async () => {
+                                const input = editingPorts.input.trim();
+                                const ports = input ? input.split(",").map((entry) => {
+                                  const match = /^([0-9]{1,5})(?::([0-9]{1,5}))?$/.exec(entry.trim());
+                                  if (!match) throw new Error("Enter comma-separated pod or pod:host ports.");
+                                  return { podPort: Number(match[1]), ...(match[2] && { hostPort: Number(match[2]) }) };
+                                }) : [];
+                                const { forwards } = await forward({ workspaceId: row.id, ports });
+                                setPortEditor({ ...editingPorts, forwards });
+                              }, row.id)} />
+                              <Button theme={theme} label="Close" disabled={busy} onPress={() => setPortEditor(null)} />
+                            </View>
+                          </View>
+                        )}
                         {confirming && (
                           <View style={{ gap: 8 }}>
                             <Text style={text}>Stopping deletes this sandbox. Running processes and ephemeral state are lost. Shared worktree files are kept.</Text>
@@ -452,6 +491,7 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
                               <Button theme={theme} label="Stop and delete sandbox" accessibilityLabel={rowActionLabel("Stop and delete sandbox")} danger disabled={busy}
                                 onPress={() => void action(async () => {
                                   await stop({ workspaceId: row.id, revision: confirmation.revision });
+                                  if (editingPorts) setPortEditor(null);
                                   setConfirmation(null);
                                   setRows((await list({})).workspaces);
                                 }, row.id)} />

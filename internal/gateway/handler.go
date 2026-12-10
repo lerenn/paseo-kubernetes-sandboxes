@@ -25,7 +25,7 @@ const rolloutRetryHeader = "X-Paseo-Rollout-Retry"
 
 var (
 	mountEndpoint   = regexp.MustCompile(`^/v1/profiles/([a-z0-9-]{1,63})/mounts$`)
-	sandboxEndpoint = regexp.MustCompile(`^/v1/sandboxes/([^/?#]+)(/exec)?$`)
+	sandboxEndpoint = regexp.MustCompile(`^/v1/sandboxes/([^/?#]+)(/exec|/port-forward/[1-9][0-9]{0,4})?$`)
 )
 
 type MutationLeader interface {
@@ -81,7 +81,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		path = "/v1" + strings.TrimPrefix(path, "/v1/gateway")
 	}
 	if r.ProtoMajor == 2 && r.Method == http.MethodPost {
-		if match := sandboxEndpoint.FindStringSubmatch(path); match != nil && match[2] != "" {
+		if match := sandboxEndpoint.FindStringSubmatch(path); match != nil && match[2] == "/exec" {
 			// Track the ingress request through authorization, route resolution, and relay cleanup.
 			g.openExec.Add(1)
 			defer g.openExec.Add(-1)
@@ -293,15 +293,15 @@ func (g *Gateway) sandbox(w http.ResponseWriter, r *http.Request, principal Prin
 		return nil
 	}
 	workspace, err := url.PathUnescape(match[1])
-	exec := match[2] != ""
+	stream := match[2] != ""
 	if err != nil || workspace == "" || !utf8.ValidString(workspace) || len(utf16.Encode([]rune(workspace))) > 200 ||
-		strings.ContainsRune(workspace, 0) || (exec && r.Method != http.MethodPost) ||
-		(!exec && r.Method != http.MethodPut && r.Method != http.MethodGet && r.Method != http.MethodDelete) {
+		strings.ContainsRune(workspace, 0) || (stream && r.Method != http.MethodPost) ||
+		(!stream && r.Method != http.MethodPut && r.Method != http.MethodGet && r.Method != http.MethodDelete) {
 		sendError(w, http.StatusNotFound, "Unknown endpoint.")
 		return nil
 	}
-	if exec && r.ProtoMajor != 2 {
-		sendError(w, http.StatusHTTPVersionNotSupported, "Command streaming requires HTTP/2.")
+	if stream && r.ProtoMajor != 2 {
+		sendError(w, http.StatusHTTPVersionNotSupported, "Sandbox streaming requires HTTP/2.")
 		return nil
 	}
 
@@ -387,7 +387,7 @@ func (g *Gateway) sandbox(w http.ResponseWriter, r *http.Request, principal Prin
 
 	if route.Alias == "" {
 		switch {
-		case exec:
+		case stream:
 			sendError(w, http.StatusConflict, "Sandbox is not ready.")
 		case r.Method == http.MethodDelete:
 			sendJSON(w, http.StatusAccepted, jsonObject{"sandbox": json.RawMessage("null")})
@@ -398,13 +398,13 @@ func (g *Gateway) sandbox(w http.ResponseWriter, r *http.Request, principal Prin
 	}
 
 	backendPath := SandboxPath(key, route.Alias)
-	if exec {
+	if stream {
 		if !matchesHeader(r.Header, "X-Paseo-Sandbox-Profile", route.Alias) ||
 			!matchesHeader(r.Header, "X-Paseo-Sandbox-Privileged", fmt.Sprint(route.Privileged)) {
 			sendError(w, http.StatusConflict, "Sandbox profile changed. Reopen the session in Paseo.")
 			return nil
 		}
-		return g.exec(w, r, route, backendPath, identity, func() {
+		return g.stream(w, r, route, backendPath+match[2], identity, func() {
 			unlock()
 			release()
 		})
@@ -440,8 +440,12 @@ func (g *Gateway) sandbox(w http.ResponseWriter, r *http.Request, principal Prin
 	return nil
 }
 
-func (g *Gateway) exec(w http.ResponseWriter, r *http.Request, route Route, path string, identity lifecycle.Identity, attached func()) error {
-	identity.ExecID = lifecycle.NewExecID()
+func (g *Gateway) stream(w http.ResponseWriter, r *http.Request, route Route, path string, identity lifecycle.Identity, attached func()) error {
+	phase := "port-forward"
+	if strings.HasSuffix(path, "/exec") {
+		phase = "exec"
+		identity.ExecID = lifecycle.NewExecID()
+	}
 	started := time.Now()
 	outcome, reason := "failed", "transport"
 	defer func() {
@@ -449,10 +453,10 @@ func (g *Gateway) exec(w http.ResponseWriter, r *http.Request, route Route, path
 			outcome, reason = "failed", "disconnected"
 		}
 		elapsed := time.Since(started).Milliseconds()
-		lifecycle.Write(lifecycle.Record{Identity: identity, Component: "gateway", Phase: "exec", Outcome: outcome, Reason: reason, ElapsedMS: &elapsed})
+		lifecycle.Write(lifecycle.Record{Identity: identity, Component: "gateway", Phase: phase, Outcome: outcome, Reason: reason, ElapsedMS: &elapsed})
 	}()
-	lifecycle.Write(lifecycle.Record{Identity: identity, Component: "gateway", Phase: "exec", Outcome: "start"})
-	resp, err := g.upstream.RoundTrip(lifecycle.WithIdentity(r.Context(), identity), route, http.MethodPost, path+"/exec", r.Body, "application/octet-stream")
+	lifecycle.Write(lifecycle.Record{Identity: identity, Component: "gateway", Phase: phase, Outcome: "start"})
+	resp, err := g.upstream.RoundTrip(lifecycle.WithIdentity(r.Context(), identity), route, http.MethodPost, path, r.Body, "application/octet-stream")
 	if err != nil {
 		return &backendError{http.StatusServiceUnavailable, "Controller stream unavailable.", false}
 	}

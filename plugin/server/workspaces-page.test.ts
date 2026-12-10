@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { createElement, type ElementType } from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { controllerCheck, podsList, workspacesList, type workspaceRow } from "../shared/contracts.js";
+import { controllerCheck, podsList, portForwards, workspacesList, type workspaceRow } from "../shared/contracts.js";
 import { settingsSchema } from "../shared/settings.js";
 
 test("Workspaces shows sandbox assignments regardless of pod state", async (t) => {
@@ -36,9 +36,17 @@ test("Workspaces shows sandbox assignments regardless of pod state", async (t) =
   const pod = { name: "sandbox-" + "a".repeat(56), namespace: "sandbox-namespace", profile: "standard",
     controller: "backend", connectionId: "lab", connectionName: "Lab", warmPool: false, state: "ready", phase: "Running" };
   const inventory = { pods: [pod], waiting: [], unavailable: [] };
+  const forwardRequests: unknown[] = [];
   t.mock.module("@getpaseo/plugin/client", { namedExports: {
     useSettings: () => ({ status: "ready", revision: "r", values }),
-    useRpc: (rpc: unknown) => async () => {
+    useRpc: (rpc: unknown) => async (input: unknown) => {
+      if (rpc === portForwards) {
+        forwardRequests.push(input);
+        return { forwards: forwardRequests.length === 1 ? [] : [
+          { host: "127.0.0.1", podPort: 3000, hostPort: 45321 },
+          { host: "127.0.0.1", podPort: 8080, hostPort: 18080 },
+        ] };
+      }
       if (rpc === workspacesList) return { workspaces };
       if (rpc === podsList) return inventory;
       assert.equal(rpc, controllerCheck);
@@ -95,6 +103,20 @@ test("Workspaces shows sandbox assignments regardless of pod state", async (t) =
     assert.equal(path.parent?.parent?.props.style[0].flexWrap, "wrap");
     assert.doesNotMatch(display(), /Sandboxed chat/);
   });
+
+  const forwardButton = view.root.findAllByType("button" as ElementType)
+    .find(({ props }) => props.accessibilityLabel === "Forward ports for Ready workspace")!;
+  await act(async () => forwardButton.props.onPress());
+  const portsInput = view.root.findAllByType("input" as ElementType).find(({ props }) => props.placeholder === "3000, 8080:18080")!;
+  await act(async () => portsInput.props.onChangeText("3000, 8080:18080"));
+  const applyForwards = view.root.findAllByType("button" as ElementType).find((button) =>
+    button.findAllByType("text" as ElementType).some((label) => label.children.includes("Apply forwards")))!;
+  await act(async () => applyForwards.props.onPress());
+  assert.deepEqual(forwardRequests, [
+    { workspaceId: "ready" },
+    { workspaceId: "ready", ports: [{ podPort: 3000 }, { podPort: 8080, hostPort: 18080 }] },
+  ]);
+  assert.match(display(), /127\.0\.0\.1:45321 on the daemon → pod port 3000/);
 
   workspaces = [daemon];
   const refresh = view.root.findAllByType("button" as ElementType).find((button) =>
