@@ -642,7 +642,7 @@ export default function contribute(server: PluginServerContext) {
       if (outcome.kind !== "failed") return;
       recoveryApi = paseo;
       if (handoff.turnFailed(agent.id, turnId, outcome.error.message)) return;
-      void crashRecovery.turnFailed(agent, paseo.agents.ref(agent.id));
+      void crashRecovery.turnFailed(agent, paseo.agents.ref(agent.id), turnId, outcome.error.message);
     }),
     server.addHook("workspace.archive.after", async ({ workspace }) => {
       archived.add(workspace.id);

@@ -18,6 +18,14 @@ export const continueMessage = (failure: SandboxFailure) =>
     : `The sandbox pod restarted (${describeFailure(failure)}).`) +
   " Running processes and Docker containers were lost. Continue where you left off.";
 
+export const gatewayResumeMessage = "Resume work. The sandbox gateway connection dropped during your previous turn. " +
+  "Check the current workspace state before continuing, since some steps may already have completed. " +
+  "Verify that any services your task depends on are healthy, and restart them only if needed.";
+
+const gatewayRecoveryKey = "kubernetesSandbox.gatewayRecovery";
+const gatewayRecoveryCooldownMs = 120_000;
+const gatewayDisconnect = /^sandbox-exec: (?:connection to the Gateway failed(?: \(ERR_HTTP2_STREAM_ERROR\))?|could not reach the Gateway(?: \(E(?:CONNRESET|PIPE|TIMEDOUT)\))?|the Gateway closed the stream early)\s*$/m;
+
 // Stored on the agent: the dead pod it was already continued after, so a crash is handled once,
 // across daemon restarts.
 export const continuedKey = "kubernetesSandbox.continuedAfter";
@@ -25,6 +33,7 @@ export const continuedKey = "kubernetesSandbox.continuedAfter";
 // The part of Paseo's agent handle this needs.
 export interface AgentControl {
   readonly activeTurn: unknown;
+  readonly archivedAt?: unknown;
   refresh(): Promise<unknown>;
   reload(): Promise<unknown>;
   send(text: string): Promise<void>;
@@ -38,8 +47,7 @@ export interface FailedAgent {
   metadata: Record<string, unknown>;
 }
 
-// When a sandbox pod dies mid-turn, its agent's turn fails. The agent is reopened, which launches a
-// replacement pod, and told once what happened, unless the user has moved on.
+// Reopen an agent after a sandbox pod failure or gateway disconnect and resume its turn once.
 export function createCrashRecovery(options: {
   // The workspace's sandbox failure, if its pod died recently; undefined for unsandboxed workspaces.
   lastFailure(workspaceId: string): Promise<SandboxFailure | undefined>;
@@ -81,36 +89,51 @@ export function createCrashRecovery(options: {
     return undefined;
   }
 
-  async function recover(agent: FailedAgent, control: AgentControl) {
+  async function recover(agent: FailedAgent, control: AgentControl, turnId: string | null, message: string) {
     // The baseline is taken when the turn failed: a message sent while the crash is confirmed counts.
     const failedAt = now();
     const turnsAtCrash = turns.get(agent.id) ?? 0;
     const movedOn = () => (turns.get(agent.id) ?? 0) !== turnsAtCrash;
     const failure = await confirmed(agent.workspaceId!, failedAt);
-    if (!failure) return;
+    if (movedOn()) return;
+    if (!failure && !gatewayDisconnect.test(message)) return;
     // A pod kept by the crash-loop guard is shown; launches will report why they fail.
-    if (failure.replaced === false) {
+    if (failure?.replaced === false) {
       note(agent.workspaceId!, failure, true);
       return;
     }
-    const crash = failure.podUid ?? failure.at ?? describeFailure(failure);
-    if (agent.metadata[continuedKey] === crash) return;
-    // Recorded first, so a daemon restart or a second failed turn never sends it twice.
-    await control.setMetadata({ [continuedKey]: crash });
-    log(`Kubernetes Sandbox: the sandbox of workspace ${agent.workspaceId} ` +
-      `${failure.reason === "ProfileChanged" ? "was replaced (profile changed)"
-        : failure.reason === "SandboxUpdated" ? "was replaced (controller updated)" : `failed (${describeFailure(failure)})`}; reopening agent ${agent.id}.`);
+    if (failure) {
+      const crash = failure.podUid ?? failure.at ?? describeFailure(failure);
+      if (agent.metadata[continuedKey] === crash) return;
+      await control.setMetadata({ [continuedKey]: crash });
+      log(`Kubernetes Sandbox: the sandbox of workspace ${agent.workspaceId} ` +
+        `${failure.reason === "ProfileChanged" ? "was replaced (profile changed)"
+          : failure.reason === "SandboxUpdated" ? "was replaced (controller updated)" : `failed (${describeFailure(failure)})`}; reopening agent ${agent.id}.`);
+    } else {
+      const previous = agent.metadata[gatewayRecoveryKey];
+      if (typeof previous === "string") {
+        const separator = previous.indexOf(":");
+        const attemptedAt = Number(previous.slice(0, separator));
+        if ((turnId && previous.slice(separator + 1) === turnId) ||
+            failedAt - attemptedAt < gatewayRecoveryCooldownMs) return;
+      }
+      // Persist before trying so duplicate notifications and rapid failures of the resume turn
+      // cannot start an automatic recovery loop, even across a daemon restart.
+      await control.setMetadata({ [gatewayRecoveryKey]: `${failedAt}:${turnId ?? ""}` });
+      log(`Kubernetes Sandbox: gateway stream lost for workspace ${agent.workspaceId}; reopening agent ${agent.id}.`);
+    }
     let reopened = false;
     for (const delay of reloadDelays) {
       if (delay) await wait(delay);
       // reload() interrupts a running turn: never one the user started meanwhile. A turn still shown
       // as active may only be the failed one not yet settled, so wait for the next attempt.
       if (movedOn()) break;
-      await control.refresh().catch(() => undefined);
-      if (movedOn()) break;
+      const refreshed = await control.refresh().catch(() => null);
+      if (movedOn() || control.archivedAt) break;
+      if (refreshed === null) continue;
       if (control.activeTurn) continue;
       try {
-        await control.reload();
+        if (await control.reload() === null) continue;
         reopened = true;
         break;
       } catch (error) {
@@ -118,24 +141,23 @@ export function createCrashRecovery(options: {
       }
     }
     if (!reopened) return;
-    await control.refresh().catch(() => undefined);
+    const refreshed = await control.refresh().catch(() => null);
     // Only an agent whose turn the crash ended, and only while nobody has moved it on since.
-    if (control.activeTurn || movedOn()) {
-      log(`Kubernetes Sandbox: agent ${agent.id} moved on after the sandbox restarted; not asking it to continue.`);
+    if (refreshed === null || control.archivedAt || control.activeTurn || movedOn()) {
+      log(`Kubernetes Sandbox: agent ${agent.id} is unavailable or has moved on; skipping the recovery prompt.`);
       return;
     }
-    await control.send(continueMessage(failure));
-    log(`Kubernetes Sandbox: asked agent ${agent.id} to continue after the sandbox restarted.`);
+    await control.send(failure ? continueMessage(failure) : gatewayResumeMessage);
+    log(`Kubernetes Sandbox: asked agent ${agent.id} to continue after the interruption.`);
   }
 
   return {
     turnStarted(agentId: string) { turns.set(agentId, (turns.get(agentId) ?? 0) + 1); },
-    // From agent.turn.after: a failed turn in a sandboxed workspace may be a dead pod.
-    turnFailed(agent: FailedAgent, control: AgentControl): Promise<void> {
+    turnFailed(agent: FailedAgent, control: AgentControl, turnId: string | null = null, message = ""): Promise<void> {
       if (agent.background || !agent.workspaceId || running.has(agent.id)) return Promise.resolve();
       running.add(agent.id);
-      return recover(agent, control).catch((error) => {
-        log(`Kubernetes Sandbox: could not continue agent ${agent.id} after its sandbox failed: ` +
+      return recover(agent, control, turnId, message).catch((error) => {
+        log(`Kubernetes Sandbox: could not continue agent ${agent.id} after the interruption: ` +
           `${error instanceof Error ? error.message : String(error)}`);
       }).finally(() => running.delete(agent.id));
     },
