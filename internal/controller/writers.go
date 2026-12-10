@@ -79,6 +79,7 @@ type writerManager struct {
 	serviceName, serviceUID string
 	client                  sandboxClient
 	slots                   sessionSlots
+	fence                   *writerFence
 	locks                   *workspaceLocks
 	draining                func(string) bool
 	transition              func(*leadership.SandboxPod, string, string, string) bool
@@ -160,8 +161,25 @@ func (m *writerManager) retireCandidate(ctx context.Context, candidate *leadersh
 		return err
 	}
 	if current.Metadata.UID != candidate.Metadata.UID || slotWorkspace(current) != workspace ||
-		!m.owns(current, current.Metadata.Labels[principalLabel]) || !canRetireStorage(current) || m.busy(key) {
+		!m.owns(current, current.Metadata.Labels[principalLabel]) || m.busy(key) {
 		return nil
+	}
+	if !canRetireStorage(current) {
+		if !m.fence.eligible(current) {
+			return nil
+		}
+		stopped, err := m.fence.stopped(ctx, current)
+		if err != nil || !stopped {
+			return err
+		}
+		verified := current.Metadata.ResourceVersion
+		current, err = m.client.GetSandbox(ctx, candidate.Metadata.Name)
+		if err != nil || current == nil {
+			return err
+		}
+		if current.Metadata.UID != candidate.Metadata.UID || current.Metadata.ResourceVersion != verified || m.busy(key) {
+			return nil
+		}
 	}
 	if m.transition != nil {
 		m.transition(current, "termination", "started", "")
@@ -215,7 +233,7 @@ func (m *writerManager) retireWriters(ctx context.Context, advanceReplacements f
 	for i := range pods {
 		pod := &pods[i]
 		live[pod.Metadata.Name] = true
-		if canRetireStorage(pod) {
+		if canRetireStorage(pod) || m.fence.eligible(pod) {
 			problems = append(problems, m.retireCandidate(ctx, pod))
 		}
 	}
