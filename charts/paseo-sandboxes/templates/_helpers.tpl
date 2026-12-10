@@ -98,7 +98,7 @@ The resolved profile is validated as before and written to the controller config
 {{- end -}}
 {{- define "sandbox.profileKeys" -}}
 {{- dict
-  "profile" (list "label" "description" "image" "admission" "docker" "firecrackerImage" "firecrackerJobCA" "appendPrivilegedSuffix" "container" "podSpec" "warmPoolCount" "warmPoolSizing" "idleMinutes" "profileChange" "optionalMounts" "sidecars" "mcpRelayEnabled")
+  "profile" (list "label" "description" "image" "admission" "docker" "firecrackerImage" "firecrackerJobCA" "goCacheStorageClass" "appendPrivilegedSuffix" "container" "podSpec" "warmPoolCount" "warmPoolSizing" "idleMinutes" "profileChange" "optionalMounts" "sidecars" "mcpRelayEnabled")
   "container" (list "resources")
   "podSpec" (list "nodeSelector" "tolerations" "affinity" "topologySpreadConstraints" "priorityClassName" "runtimeClassName" "imagePullSecrets" "securityContext")
   "podSecurityContext" (list "supplementalGroups") | toJson -}}

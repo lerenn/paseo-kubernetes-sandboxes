@@ -115,6 +115,7 @@ type Profile struct {
 	SharedHome             *SharedHome      `json:"sharedHome"`
 	OptionalMounts         map[string]Mount `json:"optionalMounts"`
 	SessionPersistence     *Sessions        `json:"sessionPersistence"`
+	GoCacheStorageClass    string           `json:"goCacheStorageClass,omitempty"`
 	FirecrackerImage       string           `json:"firecrackerImage"`
 	FirecrackerJobCA       string           `json:"firecrackerJobCA,omitempty"`
 	Docker                 *Docker          `json:"docker"`
@@ -334,6 +335,12 @@ func DecodeProfile(id string, input json.RawMessage) (Profile, error) {
 	}
 	if id == "docker" && !p.Privileged() {
 		return p, errors.New("enable Docker for the docker profile")
+	}
+	if p.GoCacheStorageClass != "" {
+		if id != "anyshift-stack" || p.FirecrackerJobCA == "" || !sshConfigMap.MatchString(p.GoCacheStorageClass) ||
+			len(objects(p.PodSpec["initContainers"])) != 0 {
+			return p, errors.New("goCacheStorageClass requires the Anyshift Stack Firecracker Jobs profile without custom init containers")
+		}
 	}
 	if p.FirecrackerJobCA != "" && (p.FirecrackerImage == "" ||
 		!sshConfigMap.MatchString(p.FirecrackerJobCA)) {

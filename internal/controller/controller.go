@@ -17,6 +17,7 @@ import (
 	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/execstream"
 	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
 	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/lifecycle"
+	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/podspec"
 	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/sessionstorage"
 )
 
@@ -487,6 +488,9 @@ func (c *Controller) matches(pod *leadership.SandboxPod, principal string, desir
 }
 
 func (c *Controller) createWithSlot(ctx context.Context, manifest podManifest) (*leadership.SandboxPod, error) {
+	if pod, ok := manifest.object.(podspec.Pod); ok && c.directExecImage == "" && podspec.HasGoCache(pod) {
+		return nil, errors.New("the Go cache volume requires direct exec for its filesystem group")
+	}
 	if c.directExecImage != "" {
 		if err := configureDirectExec(&manifest, c.directExecImage); err != nil {
 			return nil, err

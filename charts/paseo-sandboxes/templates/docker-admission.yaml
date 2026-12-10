@@ -11,6 +11,10 @@
 {{- $firecrackerImage := default "" $profile.firecrackerImage }}
 {{- $firecrackerJobCA := default "" $profile.firecrackerJobCA }}
 {{- $firecrackerJobs := default false (default dict $.Values.controller).firecrackerJobsEnabled }}
+{{- $goCache := default "" $profile.goCacheStorageClass }}
+{{- if and $goCache (or (ne $profileName "anyshift-stack") (not $firecrackerJobCA) (not (default false (default dict $.Values.controller).directExec)) (not (regexMatch "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$" $goCache))) }}
+{{- fail "goCacheStorageClass requires the Anyshift Stack Firecracker Jobs profile, direct exec and a storage class name." }}
+{{- end }}
 {{- $firecracker := and $firecrackerImage (not $firecrackerJobCA) }}
 {{- if and $firecrackerJobCA (or (not $firecrackerImage) (not $firecrackerJobs)) }}
 {{- fail "A Firecracker Job CA requires a worker image and controller.firecrackerJobsEnabled." }}
@@ -188,6 +192,25 @@ spec:
         !('paseo.dev/assignment' in oldObject.metadata.labels) &&
         has(object.metadata.labels) && 'paseo.dev/assignment' in object.metadata.labels &&
         object.metadata.labels['paseo.dev/assignment'].matches('^sbx-[0-9a-f]{32}$')
+{{- if $goCache }}
+    - name: goCacheDirectExec
+      expression: >-
+        has(variables.pod.initContainers) && size(variables.pod.initContainers) == 1 &&
+        variables.pod.initContainers.all(c, c.name == 'paseo-direct-exec' && c.image == {{ $controllerImage | toJson }} &&
+          c.command == ['/paseo-sandbox-exec', 'install', '/run/paseo-exec/sandbox-exec'] &&
+          !has(c.args) && !has(c.env) && !has(c.envFrom) && !has(c.lifecycle) && !has(c.restartPolicy) &&
+          !has(c.ports) && !has(c.volumeDevices) && !has(c.workingDir) &&
+          !has(c.livenessProbe) && !has(c.readinessProbe) && !has(c.startupProbe) &&
+          c.securityContext.runAsUser == 1000 && c.securityContext.runAsGroup == 1000 &&
+          c.securityContext.runAsNonRoot && !c.securityContext.allowPrivilegeEscalation &&
+          (!has(c.securityContext.privileged) || !c.securityContext.privileged) &&
+          c.securityContext.capabilities.drop == ['ALL'] &&
+          !has(c.securityContext.capabilities.add) && c.securityContext.seccompProfile.type == 'RuntimeDefault' &&
+          has(c.volumeMounts) && size(c.volumeMounts) == 1 &&
+          c.volumeMounts.all(m, m.name == 'paseo-direct-exec' && m.mountPath == '/run/paseo-exec' &&
+            !has(m.subPath) && !has(m.subPathExpr) && !has(m.mountPropagation) &&
+            !has(m.recursiveReadOnly) && (!has(m.readOnly) || !m.readOnly)))
+{{- end }}
   validations:
     - expression: >-
         (!has(request.subResource) || request.subResource == '') &&
@@ -219,7 +242,7 @@ spec:
         (!has(variables.pod.hostPID) || !variables.pod.hostPID) &&
         (!has(variables.pod.hostIPC) || !variables.pod.hostIPC) &&
         (!has(variables.pod.shareProcessNamespace) || !variables.pod.shareProcessNamespace) &&
-        (!has(variables.pod.initContainers) || size(variables.pod.initContainers) == 0) &&
+        (!has(variables.pod.initContainers) || size(variables.pod.initContainers) == 0{{ if $goCache }} || variables.goCacheDirectExec{{ end }}) &&
         (!has(variables.pod.ephemeralContainers) || size(variables.pod.ephemeralContainers) == 0) &&
         (!has(variables.pod.securityContext) ||
           (!has(variables.pod.securityContext.sysctls) && !has(variables.pod.securityContext.windowsOptions) &&
@@ -329,15 +352,33 @@ spec:
           variables.pod.serviceAccountName == 'default' &&
           variables.pod.restartPolicy == 'Never' &&
           has(object.metadata.finalizers) && object.metadata.finalizers == ['paseo.dev/session-writer'] &&
+          {{- if $goCache }}
+          has(variables.pod.securityContext) && variables.pod.securityContext.fsGroup == 1000 &&
+          {{- else }}
           (!has(variables.pod.securityContext) || !has(variables.pod.securityContext.fsGroup)) &&
+          {{- end }}
           variables.workspaceMount &&
           (variables.repositoryPath == '' || variables.repositoryMount) &&
           variables.gitLayoutValid &&
+            {{- if $goCache }}
+          variables.goCacheDirectExec &&
+            {{- end }}
           size(variables.pod.volumes) == (variables.repositoryPath == '' ? (variables.gitLayout == 'standalone' ? 4 : 3) : 7) +
             (size(variables.sharedHomeMounts) == 0 ? 0 : 1) + 1 + 1 +
-            (variables.pod.volumes.exists(v, v.name == 'sandbox-git') ? 1 : 0) + (size(variables.submodules) > 0 ? 1 : 0){{ if $firecracker }} + 1{{ else if $firecrackerJobCA }} + 2{{ end }} &&
+            (variables.pod.volumes.exists(v, v.name == 'sandbox-git') ? 1 : 0) + (size(variables.submodules) > 0 ? 1 : 0){{ if $firecracker }} + 1{{ else if $firecrackerJobCA }} + 2{{ end }}{{ if $goCache }} + 2{{ end }} &&
           variables.pod.volumes.all(v,
-            ({{ if $firecrackerImage }}(v.name == 'firecracker' && has(v.emptyDir) &&
+            ({{ if $goCache }}(v.name == 'paseo-direct-exec' && has(v.emptyDir) &&
+              (!has(v.emptyDir.medium) || v.emptyDir.medium == '') && !has(v.emptyDir.sizeLimit)) ||
+            (v.name == 'go-cache' && has(v.ephemeral) &&
+              v.ephemeral.volumeClaimTemplate.spec.accessModes == ['ReadWriteOnce'] &&
+              v.ephemeral.volumeClaimTemplate.spec.volumeMode == 'Filesystem' &&
+              v.ephemeral.volumeClaimTemplate.spec.storageClassName == {{ $goCache | toJson }} &&
+              !has(v.ephemeral.volumeClaimTemplate.spec.selector) &&
+              !has(v.ephemeral.volumeClaimTemplate.spec.volumeName) &&
+              !has(v.ephemeral.volumeClaimTemplate.spec.dataSource) &&
+              !has(v.ephemeral.volumeClaimTemplate.spec.dataSourceRef) &&
+              quantity(v.ephemeral.volumeClaimTemplate.spec.resources.requests['storage']).compareTo(quantity('16Gi')) == 0) ||
+            {{ end }}{{ if $firecrackerImage }}(v.name == 'firecracker' && has(v.emptyDir) &&
               (!has(v.emptyDir.medium) || v.emptyDir.medium == '') &&
               has(v.emptyDir.sizeLimit) && quantity(v.emptyDir.sizeLimit).compareTo(quantity('12Gi')) == 0) ||
             {{ end }}{{ if $firecrackerJobCA }}(v.name == 'firecracker-auth' && has(v.projected) &&
@@ -449,10 +490,15 @@ spec:
                 (has(variables.pod.securityContext) && has(variables.pod.securityContext.runAsGroup) ? variables.pod.securityContext.runAsGroup : 0)) == {{ int $sessions.gid }} &&
               size(c.volumeMounts) == (variables.repositoryPath == '' ? 2 : 3) + size(variables.sharedHomeMounts) + 1 +
                 c.volumeMounts.filter(m, (m.name == 'shared-home' && variables.sshPath != '' && has(m.subPath) && m.subPath.startsWith(variables.sshPath + '/')) || m.name == 'sandbox-git').size() +
-                size(variables.gitMounts) + 8 * size(variables.submodules){{ if $firecrackerJobCA }} + 2 &&
+                size(variables.gitMounts) + 8 * size(variables.submodules){{ if $goCache }} + 2{{ end }}{{ if $firecrackerJobCA }} + 2 &&
               c.volumeMounts.exists(m, m.name == 'firecracker-auth' && m.mountPath == '/run/paseo-firecracker-auth' &&
                 !has(m.subPath) && m.readOnly){{ else if $firecracker }} + 1{{ end }}{{ if $firecrackerImage }} &&
               c.volumeMounts.exists(m, m.name == 'firecracker' && m.mountPath == '/run/paseo-firecracker' &&
+                !has(m.subPath) && (!has(m.readOnly) || !m.readOnly)){{ end }}{{ if $goCache }} &&
+              c.command == ['/run/paseo-exec/sandbox-exec'] &&
+              c.volumeMounts.exists(m, m.name == 'paseo-direct-exec' && m.mountPath == '/run/paseo-exec' &&
+                !has(m.subPath) && m.readOnly) &&
+              c.volumeMounts.exists(m, m.name == 'go-cache' && m.mountPath == '/tmp/go-cache' &&
                 !has(m.subPath) && (!has(m.readOnly) || !m.readOnly)){{ end }} &&
               size(variables.submodules) <= 128 &&
           size(c.volumeMounts.filter(m, m.mountPath.startsWith((string(variables.repositoryPath) + '/modules/')))) == 8 * size(variables.submodules) &&

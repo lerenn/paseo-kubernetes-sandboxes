@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -245,4 +246,38 @@ func TestAnyshiftStackFirecrackerJobsLeaveWorkspaceWithoutDevice(t *testing.T) {
 		}
 	}
 	t.Fatal("workspace missing Firecracker controller endpoint")
+}
+
+func TestAnyshiftStackGoCacheVolume(t *testing.T) {
+	fixture := strings.Replace(fixtureProfile, `"initContainers":[{"name":"init","image":"init:test"}],`, "", 1)
+	profile, err := DecodeProfile("anyshift-stack", json.RawMessage(strings.TrimSuffix(fixture, "}")+
+		`,"docker":{"enabled":true,"image":"docker:dind","socketGroup":1000},`+
+		`"firecrackerImage":"registry.example/firecracker@sha256:`+strings.Repeat("a", 64)+`",`+
+		`"firecrackerJobCA":"firecracker-ca","goCacheStorageClass":"cache-class"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := cloneObject(fixtureOwner)
+	owner["namespace"] = "workspaces"
+	pod, err := Build(fixturePodName, "daemon", "anyshift-stack", profile,
+		parseRequest(t, `{"root":"/home/paseo/worktrees/one","git":{"layout":"none"}}`), owner, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(objects(pod.Spec["volumes"]), func(v Object) bool {
+		claim := object(object(object(v["ephemeral"])["volumeClaimTemplate"])["spec"])
+		return v["name"] == goCacheName && claim["storageClassName"] == "cache-class" &&
+			object(object(claim["resources"])["requests"])["storage"] == "16Gi"
+	}) {
+		t.Fatal("missing bounded pod-owned cache claim")
+	}
+	for _, c := range objects(pod.Spec["containers"]) {
+		if hasVolume(c, goCacheName) != (c["name"] == "main") {
+			t.Fatalf("unexpected cache mount for %s", c["name"])
+		}
+	}
+	if !HasGoCache(pod) || len(objects(pod.Spec["initContainers"])) != 0 ||
+		object(pod.Spec["securityContext"])["fsGroup"] != nil {
+		t.Fatal("cache should reuse the direct-exec group without creating a root initializer")
+	}
 }

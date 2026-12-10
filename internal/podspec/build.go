@@ -211,6 +211,9 @@ func Build(name, principal, profileName string, profile Profile, request map[str
 	spec["restartPolicy"], spec["automountServiceAccountToken"] = "Never", false
 	spec["volumes"] = append(slices.Clone(objects(spec["volumes"])), built.volumes...)
 	spec["containers"] = containers
+	if profile.GoCacheStorageClass != "" {
+		configureGoCache(spec, main, profile)
+	}
 	if spec["initContainers"] != nil {
 		init := objects(spec["initContainers"])
 		safe := make([]Object, len(init))
