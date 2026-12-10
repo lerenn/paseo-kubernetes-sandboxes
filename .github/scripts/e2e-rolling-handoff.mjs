@@ -211,6 +211,8 @@ const call = (server, method, path, data) => jsonRequest(server, method, path, d
 const path = (workspace) => `/v1/gateway/sandboxes/${workspace}`;
 const settings = { profile: "standard", privileged: false, root, git: { layout: "none" } };
 
+class RolloutRefusal extends Error {}
+
 function exec(server, workspace, script, onOutput = () => {}) {
   const { port, ...tls } = server;
   const session = connect(`https://127.0.0.1:${port}`, tls);
@@ -224,6 +226,11 @@ function exec(server, workspace, script, onOutput = () => {}) {
   };
   const result = (async () => {
     const [headers] = await once(stream, "response");
+    if (headers[":status"] === 503 && headers[retryHeader] === "1") {
+      const chunks = [];
+      for await (const chunk of stream) chunks.push(chunk);
+      throw new RolloutRefusal(Buffer.concat(chunks).toString());
+    }
     assert.equal(headers[":status"], 200);
     let buffer = Buffer.alloc(0);
     let stdout = "";
@@ -607,6 +614,56 @@ try {
   });
   assert.deepEqual(await exec(newEdge, "long", 'cat "$HOME/.claude/projects/rollout.jsonl"'), { code: 0, stdout: "transcript\n" });
   console.log("Kind controller and Gateway rolling handoff preserved HTTP/2 exec and the session transcript.");
+  // Run the deadline fixture on the Helm-managed policy. The legacy migration stages its policy independently.
+  if (!forwardFromLegacy) {
+    // Enable the deadline, then restart without changing the sandbox pod revision.
+    initial.controller.drainDeadlineMs = 12_000;
+    helm("upgrade", "standard", initial);
+    const deadlineBackend = await until("the deadline-enabled controller", () => {
+      const pod = active(backend);
+      return pod && pod.metadata.uid !== newBackend.metadata.uid && endpoint(backend, pod.metadata.uid) && pod;
+    });
+    await until("the workspace accepting exec on the deadline-enabled backend", async () => {
+      const response = await call(newEdge, "PUT", path("long"), settings);
+      if (!response.body.sandbox?.ready || response.body.sandbox.deleting) return false;
+      const probe = await exec(newEdge, "long", "echo deadline-ready");
+      return probe.code === 0 && probe.stdout === "deadline-ready\n";
+    });
+    const retainedPod = get("pod", workspacePod("long"));
+    const interrupted = (await until("an attached exec on the deadline-enabled controller", async () => {
+      let attached;
+      const started = new Promise((resolve) => { attached = resolve; });
+      const running = exec(newEdge, "long", "echo deadline-started; sleep 180",
+        (output) => { if (output.includes("deadline-started")) attached(); });
+      const result = await Promise.race([
+        started.then(() => ({ running })),
+        running.then(() => ({ error: new Error("Held exec exited before its start marker") }), (error) => ({ error })),
+        delay(20_000, undefined, { ref: false }).then(() => ({ error: new Error("Held exec missed its start marker") })),
+      ]);
+      if (result.error instanceof RolloutRefusal) return false;
+      return result;
+    }));
+    if (interrupted.error) throw interrupted.error;
+    const rolloutStarted = Date.now();
+    k("rollout", "restart", `deployment/${backend}`);
+    await until("a ready successor holding leadership during the deadline drain", () => {
+      const pod = active(backend);
+      return pod && pod.metadata.uid !== deadlineBackend.metadata.uid && endpoint(backend, pod.metadata.uid) && pod;
+    });
+    const interruptedExit = await Promise.race([
+      interrupted.running.then(({ code }) => code, () => 255),
+      delay(45_000, undefined, { ref: false }).then(() => { throw new Error("Controller missed its drain deadline"); }),
+    ]);
+    assert.notEqual(interruptedExit, 0, "the held exec was interrupted at the deadline");
+    assert.ok(Date.now() - rolloutStarted >= initial.controller.drainDeadlineMs, "the controller honored its drain deadline");
+    await until("the old controller to exit at its deadline", () =>
+      podsFor(backend).every(({ metadata }) => metadata.uid !== deadlineBackend.metadata.uid));
+    assert.equal(get("pod", workspacePod("long")).metadata.uid, retainedPod.metadata.uid);
+    const afterDeadline = await until("the successor to clear its cached drain record and accept exec", async () =>
+      exec(newEdge, "long", 'cat "$HOME/.claude/projects/rollout.jsonl"'));
+    assert.deepEqual(afterDeadline, { code: 0, stdout: "transcript\n" });
+    console.log("The controller drain deadline cut off the held exec and preserved its sandbox pod.");
+  }
   let rollbackEdge = newEdge;
   if (nodeGatewayChart) {
     let goStreamStarted = false;

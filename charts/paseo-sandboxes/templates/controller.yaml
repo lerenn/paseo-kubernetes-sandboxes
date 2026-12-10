@@ -65,6 +65,11 @@ spec:
 {{- $sessionStorageValues := default dict $controller.sessionStorage }}
 {{- $sessionAccessMode := include "sandbox.rolloutAccessMode" (dict "root" . "claim" $sessions.claimName "mode" $sessionStorageValues.accessMode "rolling" $rolling "setting" "controller.sessionStorage.accessMode") }}
 {{- $drainGrace := include "sandbox.rolloutDrainGrace" (dict "values" $controller "default" 3540000) }}
+{{- if $controller.drainDeadlineMs }}
+{{- if or (not $leadership) (not (regexMatch "^[1-9][0-9]*$" (toString $controller.drainDeadlineMs))) (ge (int $controller.drainDeadlineMs) (int $drainGrace)) }}
+{{- fail "controller.drainDeadlineMs requires leadership and a positive integer smaller than drainGraceMs." }}
+{{- end }}
+{{- end }}
 {{- range $profile := $workspaceProfiles }}
 {{- if $profile.optionalMounts }}
 {{- $mountSelections = true }}
@@ -235,6 +240,10 @@ spec:
               value: "true"
             - name: CONTROLLER_DRAIN_GRACE_MS
               value: {{ $drainGrace | quote }}
+            {{- if $controller.drainDeadlineMs }}
+            - name: CONTROLLER_DRAIN_DEADLINE_MS
+              value: {{ $controller.drainDeadlineMs | quote }}
+            {{- end }}
             - name: POD_NAME
               valueFrom:
                 fieldRef:

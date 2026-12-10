@@ -53,6 +53,7 @@ export type LaunchInput = {
   // Collects short facts about the sandbox for the agent's system prompt.
   notes?: string[];
   deferHandoff?: boolean;
+  openDuringHandoff?: boolean;
 };
 
 // Returns the wrap for an opted-in workspace, creating its sandbox if needed. `undefined` means run locally.
@@ -125,7 +126,8 @@ export async function wrapFor(deps: HookDeps, input: LaunchInput): Promise<Wrap 
         privileged === undefined ? target : { ...target, privileged },
         input.workspaceId!, { root: repo.root, gitDir: repo.gitDir, git: repo.git, ...(ssh && { ssh }) },
         {
-          timeoutMs: deadline - Date.now(), ...(revision ? { credentialRevision: revision } : {}),
+          timeoutMs: deadline - Date.now(),
+          deferHandoff: input.openDuringHandoff && hasEnsureSocket(), ...(revision ? { credentialRevision: revision } : {}),
           launchId: deps.identity?.launchId,
           beforeRequest: deps.beforeProvision,
           onStart: (start) => {

@@ -62,6 +62,7 @@ export const worktreeSetupEntry = z.object({
 export const settingsSchema = z.object({
   defaultExecution: executionChoice.nullable().default(null),
   requireSandboxProfile: z.boolean().default(false),
+  controllerHandoffDeadlineSeconds: z.number().int().min(1).max(3600).optional(),
   localWorkspaces: z.array(z.string().min(1).max(200)).max(500).default([]),
   connections: z.array(namedConnectionSchema).max(20).default([]),
   // Daemon-side worktree setup per repository (server/worktree-setup.ts). It runs repository code on the

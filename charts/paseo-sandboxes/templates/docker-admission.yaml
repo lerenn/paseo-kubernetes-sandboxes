@@ -253,7 +253,10 @@ spec:
             (!has(c.readinessProbe) || !has(c.readinessProbe.exec)) &&
             has(c.env) && size(c.env) == {{ add (ternary 5 4 (eq (toString (default dict (default dict $.Values.controller).sessionStorage).nfsSyncExport) "true")) (ternary 4 0 $controllerRolling) }}
               {{- if $controllerRolling }}
-              + size(c.env.filter(e, e.name == 'PASEO_SANDBOX_POD_REVISION')) &&
+              + size(c.env.filter(e, e.name == 'PASEO_SANDBOX_POD_REVISION'))
+              {{- if (default dict $.Values.controller).drainDeadlineMs }}
+              + 1
+              {{- end }} &&
               size(c.env.filter(e, e.name == 'PASEO_SANDBOX_POD_REVISION')) <= 1
               {{- end }} &&
             c.env.all(e,
@@ -269,6 +272,9 @@ spec:
               {{- if $controllerRolling }}
               (e.name == 'CONTROLLER_LEADERSHIP_ENABLED' && e.value == 'true' && !has(e.valueFrom)) ||
               (e.name == 'CONTROLLER_DRAIN_GRACE_MS' && e.value == {{ include "sandbox.rolloutDrainGrace" (dict "values" (default dict $.Values.controller) "default" 3540000) | quote }} && !has(e.valueFrom)) ||
+              {{- with (default dict $.Values.controller).drainDeadlineMs }}
+              (e.name == 'CONTROLLER_DRAIN_DEADLINE_MS' && e.value == {{ . | quote }} && !has(e.valueFrom)) ||
+              {{- end }}
               (e.name == 'POD_NAME' && has(e.valueFrom) && has(e.valueFrom.fieldRef) && e.valueFrom.fieldRef.fieldPath == 'metadata.name') ||
               (e.name == 'POD_UID' && has(e.valueFrom) && has(e.valueFrom.fieldRef) && e.valueFrom.fieldRef.fieldPath == 'metadata.uid') ||
               {{- end }}

@@ -216,7 +216,7 @@ export async function ensureSandbox(
   c: Connection & { profile: string; privileged?: boolean },
   workspaceId: string,
   paths: { root: string; gitDir: string | null; git: GitLayout; ssh?: string[] },
-  { timeoutMs = 25_000, intervalMs = 1000, credentialRevision, launchId, onStart, beforeRequest }: { timeoutMs?: number; intervalMs?: number; credentialRevision?: string; launchId?: string; onStart?: (start: SandboxStart) => void; beforeRequest?: () => void } = {},
+  { timeoutMs = 25_000, intervalMs = 1000, credentialRevision, launchId, onStart, beforeRequest, deferHandoff }: { timeoutMs?: number; intervalMs?: number; credentialRevision?: string; launchId?: string; onStart?: (start: SandboxStart) => void; beforeRequest?: () => void; deferHandoff?: boolean } = {},
 ): Promise<(SandboxStart & { gitSubmodules?: string[]; podUid?: string }) | undefined> {
   let start: SandboxStart | undefined;
   const deadline = Date.now() + timeoutMs;
@@ -233,7 +233,7 @@ export async function ensureSandbox(
   for (;;) {
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw new SandboxProvisioningPending();
-    const response = await call<{ sandbox: SandboxStatus; start?: unknown }>(c, "PUT", sandboxPath(workspaceId), body, Math.min(remaining, 15_000), beforeRequest, remaining);
+    const response = await call<{ sandbox: SandboxStatus; start?: unknown }>(c, "PUT", sandboxPath(workspaceId), body, Math.min(remaining, 15_000), beforeRequest, deferHandoff ? 0 : remaining);
     beforeRequest?.();
     const { sandbox } = response;
     // The request that started the sandbox says whether it claimed a warm pod (newer controllers; older ones omit it).

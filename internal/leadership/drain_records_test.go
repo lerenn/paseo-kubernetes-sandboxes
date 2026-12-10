@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"testing"
+	"time"
 )
 
 type fakeDrainClient struct {
@@ -105,5 +107,69 @@ func TestControllerPublishesDrainBeforeReleasingLease(t *testing.T) {
 	tick(next, false)
 	if len(client.records) != 0 || next.WorkspaceDraining("workspace") {
 		t.Fatal("completed stream left the workspace fenced")
+	}
+}
+
+func TestDrainCutoffRequiresReadySuccessorAndKeepsWorkspaceFenced(t *testing.T) {
+	now := time.Now()
+	client := &fakeDrainClient{
+		fakeClient: fakeClient{pods: make(map[string]*Pod), sets: make(map[string]*ReplicaSet)},
+		records:    make(map[string]*Lease),
+	}
+	for i, name := range []string{"old", "new"} {
+		set := &ReplicaSet{Metadata: Metadata{Name: "set-" + name, UID: "rs-" + name,
+			Owners:      []Owner{{UID: "deployment", Kind: "Deployment", Controller: true}},
+			Annotations: map[string]string{revisionAnnotation: strconv.Itoa(i + 1)}}}
+		client.sets[set.Metadata.Name] = set
+		var pod Pod
+		if err := json.Unmarshal([]byte(`{"status":{"containerStatuses":[{"state":{"running":{}}}]}}`), &pod); err != nil {
+			t.Fatal(err)
+		}
+		pod.Metadata = Metadata{Name: name, UID: "uid-" + name,
+			Owners: []Owner{{Name: set.Metadata.Name, UID: set.Metadata.UID, Kind: "ReplicaSet", Controller: true}}}
+		client.pods[name] = &pod
+	}
+	create := func(name string) *Runtime {
+		t.Helper()
+		r, err := New(Config{Client: client, LeaseName: "controller", PodName: name, PodUID: "uid-" + name,
+			Now: func() time.Time { return now }, EnableDrainRecords: true, ControllerDrainDeadline: 5 * time.Minute})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	old, next := create("old"), create("new")
+	step := func(r *Runtime, wantDone bool) {
+		t.Helper()
+		if done, err := r.step(context.Background()); err != nil || done != wantDone {
+			t.Fatalf("step %s: done=%v, err=%v", r.PodName, done, err)
+		}
+	}
+
+	step(old, false)
+	old.ExecStarted("workspace")
+	old.Stop()
+	step(old, false)
+	step(next, false)
+	now = now.Add(5 * time.Minute)
+	step(next, false)
+	step(old, false)
+	if err := json.Unmarshal([]byte(`{"status":{"conditions":[{"type":"Ready","status":"True"}]}}`), client.pods["new"]); err != nil {
+		t.Fatal(err)
+	}
+	step(old, true)
+	select {
+	case <-old.DrainCutoff():
+	default:
+		t.Fatal("old controller did not signal connection cutoff")
+	}
+	step(next, false)
+	if !next.WorkspaceDraining("workspace") {
+		t.Fatal("old workspace was unfenced while its controller was present")
+	}
+	delete(client.pods, "old")
+	step(next, false)
+	if next.WorkspaceDraining("workspace") {
+		t.Fatal("workspace remained fenced after the old controller disappeared")
 	}
 }
