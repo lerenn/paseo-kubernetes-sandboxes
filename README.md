@@ -17,6 +17,14 @@ A caller other than the New workspace screen can pick the Execution through work
 
 The controller creates a pod on first use. Agents and terminals in the same workspace share the pod. Archiving the workspace, disabling its opt-in or using **Stop sandbox** requests pod deletion. The profile's idle timeout also reclaims unused pods. Worktree data persists on the shared volume. To change profiles, confirm stopping an existing sandbox first. Running processes and ephemeral state are lost when the pod is deleted.
 
+## Forward pod ports
+
+In **Kubernetes Sandbox → Workspaces → Forward ports**, enter a comma-separated list such as `3000, 8080:18080`. Paseo assigns a free daemon-host port for 3000 and binds 18080 for 8080. The workspace row displays the assigned addresses. Connect from the daemon host using the listed `127.0.0.1` addresses.
+
+The listener keeps its address across pod replacement. Existing TCP connections end with the old pod, and new connections use the replacement when it becomes ready. Clear the port list and apply it to remove the forwards. Stopping the sandbox, archiving the workspace, or unloading the plugin also releases them.
+
+Port forwarding requires a Gateway, controller, and Helm role that support it. The controller uses Kubernetes pod port forwarding, so it can reach services listening on pod loopback.
+
 ## Development and releases
 
 Run `make test` from the repository root. CI also compiles the plugin with the Paseo compiler, builds the controller image, and renders and packages the chart. The Go module also supports `go test ./...` from the root. The controller and Gateway entry points are `cmd/controller` and `cmd/gateway`.

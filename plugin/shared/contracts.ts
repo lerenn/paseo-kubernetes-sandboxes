@@ -159,6 +159,20 @@ export const sandboxStop = defineRpc({
   output: z.object({}),
 });
 
+const tcpPort = z.number().int().min(1).max(65535);
+export const portForwards = defineRpc({
+  name: "sandbox.port-forwards",
+  input: z.object({
+    workspaceId: z.string().min(1).max(200),
+    ports: z.array(z.object({ podPort: tcpPort, hostPort: tcpPort.optional() })).max(32)
+      .refine((ports) => new Set(ports.map(({ podPort }) => podPort)).size === ports.length, "Pod ports must be unique.")
+      .optional(),
+  }),
+  output: z.object({
+    forwards: z.array(z.object({ host: z.literal("127.0.0.1"), podPort: tcpPort, hostPort: tcpPort })),
+  }),
+});
+
 // Checks live routing before the client saves with the same settings revision.
 export const prepareSettingsSave = defineRpc({
   name: "settings.prepare-save",

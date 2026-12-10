@@ -116,6 +116,9 @@ rules:
   - apiGroups: [""]
     resources: ["pods/exec"]
     verbs: ["get", "create"]
+  - apiGroups: [""]
+    resources: ["pods/portforward"]
+    verbs: ["create"]
   # Warning Events on sandbox pods whose session writer can't be confirmed stopped.
   - apiGroups: [""]
     resources: ["events"]

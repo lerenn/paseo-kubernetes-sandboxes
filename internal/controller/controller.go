@@ -12,6 +12,8 @@ import (
 	"sync"
 	"time"
 
+	"k8s.io/apimachinery/pkg/util/httpstream"
+
 	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/execstream"
 	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
 	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/lifecycle"
@@ -61,6 +63,7 @@ type activityEntry struct {
 }
 
 type sandboxControllerClient interface {
+	OpenPortForward(context.Context, string) (httpstream.Connection, error)
 	GetSandbox(context.Context, string) (*leadership.SandboxPod, error)
 	ListSandboxPods(context.Context, string) ([]leadership.SandboxPod, error)
 	CreateSandbox(context.Context, any) (*leadership.SandboxPod, error)

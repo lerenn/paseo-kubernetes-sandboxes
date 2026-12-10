@@ -4,10 +4,11 @@ import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { podsList, controllerCheck, executionOptions, prepareCheckout, prepareSettingsSave, profileMounts, readProfileMounts, readWarmPool, setProfileMount, sandboxRestarts, sandboxStop, workspaceSetupRetry, workspaceSetupStatus, workspaceLaunchStatus, workspacesList, type SandboxState, type WorkspaceProgress, type WorkspaceSetup } from "./shared/contracts.js";
+import { podsList, portForwards, controllerCheck, executionOptions, prepareCheckout, prepareSettingsSave, profileMounts, readProfileMounts, readWarmPool, setProfileMount, sandboxRestarts, sandboxStop, workspaceSetupRetry, workspaceSetupStatus, workspaceLaunchStatus, workspacesList, type SandboxState, type WorkspaceProgress, type WorkspaceSetup } from "./shared/contracts.js";
 import { isConfigured, workspaceRoute, sandboxSettings, type Configuration } from "./shared/settings.js";
 import { call, ControllerError, GatewayUnavailable, getSandbox, getSandboxFailure, getSandboxProgress, health, profiles, SandboxProvisioningPending, stopSandbox, type SandboxStatus } from "./server/controller.js";
 import { createControllerHandoff } from "./server/controller-handoff.js";
+import { createPortForwards } from "./server/port-forward.js";
 import { createCrashRecovery } from "./server/crash-recovery.js";
 import { serveEnsureSocket } from "./server/ensure-socket.js";
 import { clearEnsureSocket, setEnsureSocket } from "./server/launch.js";
@@ -495,12 +496,34 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(sandboxRestarts, async () => ({ restarts: crashRecovery.recentRestarts() }));
 
+  const forwards = createPortForwards();
+  server.handle(portForwards, async ({ workspaceId, ports }, { paseo }) => {
+    const resolveRoute = async () => {
+      const config = await configuration();
+      const workspace = await paseo.workspaces.ref(workspaceId).refresh();
+      if (!workspace || workspace.archivingAt || archived.has(workspaceId)) {
+        throw new Error("Workspace is unavailable.");
+      }
+      const route = workspaceRoute(withWorkspaceExecution(config, [workspace]), workspaceId);
+      if (!route || !isConfigured(route.connection)) {
+        throw new Error("This workspace has no configured Gateway connection.");
+      }
+      return { ...route.connection, profile: route.workspace.profile, privileged: route.workspace.privileged };
+    };
+    if (ports === undefined) {
+      await resolveRoute();
+      return { forwards: forwards.list(workspaceId) };
+    }
+    return { forwards: await forwards.configure(workspaceId, ports, resolveRoute) };
+  });
+
   async function stopWithLog(connection: Parameters<typeof stopSandbox>[0], workspaceId: string, archive = false) {
     const since = performance.now();
     const reason = archive ? "archive" as const : undefined;
     lifecycle("stop", "start", { workspaceId }, { reason });
     try {
       await stopSandbox(connection, workspaceId);
+      await forwards.stop(workspaceId);
       lifecycle("stop", "requested", { workspaceId }, { since, reason });
     } catch (error) {
       lifecycle("stop", "failed", { workspaceId }, { since, reason });
@@ -624,6 +647,7 @@ export default function contribute(server: PluginServerContext) {
     server.addHook("workspace.archive.after", async ({ workspace }) => {
       archived.add(workspace.id);
       handoff.forget(workspace.id);
+      await forwards.stop(workspace.id);
       const pending = [...(provisioning.get(workspace.id) ?? [])];
       void reservations.forget(workspace.cwd).catch(() => undefined);
       void setupGate.forget(workspace.id).catch(() => undefined);
@@ -658,6 +682,7 @@ export default function contribute(server: PluginServerContext) {
     handoffStopped = true;
     clearTimeout(handoffTimer);
     handoff.stop();
+    void forwards.dispose();
     catalogStopped = true;
     clearTimeout(catalogTimer);
     void readFile(executionCatalogPath, "utf8").then(async (contents) => {
