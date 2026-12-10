@@ -6,28 +6,12 @@ import {
 import { WorkspaceRowBadge } from "@getpaseo/plugin/client/ui";
 import { displayLabel, executionOptions, workspaceLaunchStatus, type WorkspaceProgress } from "../shared/contracts.js";
 import { launchLabel } from "./worktree-setup.js";
-import { sandboxRestarts } from "../shared/contracts.js";
-import { createRestartPoller, type Restart } from "./restart-poller.js";
 import { executionChoice, executionKey } from "../shared/execution.js";
 import { sandboxSettings } from "../shared/settings.js";
 
 export const kubernetesIcon = {
   svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 20 6 22 15 16.5 22h-9L2 15l2-9z"/><circle cx="12" cy="12" r="5"/><path d="M12 12V5m0 7 5.5-4.4M12 12l6.8 1.6M12 12l3 6.3M12 12l-3 6.3M12 12l-6.8 1.6M12 12 6.5 7.6"/></svg>',
 };
-
-// Shared by every badge of a host: one call to that host's daemon per interval, whatever the number
-// of workspaces shown.
-type HostPoller = { read?: () => Promise<Record<string, Restart>>; poller: ReturnType<typeof createRestartPoller> };
-const restartPollers = new Map<string, HostPoller>();
-function restartPoller(hostId: string): HostPoller {
-  const existing = restartPollers.get(hostId);
-  if (existing) return existing;
-  const created: HostPoller = {
-    poller: createRestartPoller({ fetch: () => created.read ? created.read() : Promise.resolve({}) }),
-  };
-  restartPollers.set(hostId, created);
-  return created;
-}
 
 const profileBadgeIcon = { svg: kubernetesIcon.svg.replace('stroke="currentColor"', 'stroke="#326CE5"') };
 
@@ -38,8 +22,6 @@ export function SandboxWorkspaceBadge({ host, workspaceId }: PluginWorkspaceRowB
   const settings = useSettings(sandboxSettings);
   const paseo = usePaseo();
   const discover = useRpc(executionOptions);
-  const restartsRpc = useRpc(sandboxRestarts);
-  const [restart, setRestart] = useState<Restart & { workspaceId: string }>();
   const config = settings.status === "ready" ? settings.values : undefined;
   const revision = settings.status === "ready" ? settings.revision : undefined;
   const saved = config?.workspaces.find(({ id }) => id === workspaceId);
@@ -107,28 +89,12 @@ export function SandboxWorkspaceBadge({ host, workspaceId }: PluginWorkspaceRowB
     return () => { current = false; };
   }, [connectionId, discover, key, privileged, profileId]);
 
-  // A sandbox replaced after its pod failed says so for 10 minutes, and one kept after crashing again
-  // until it launches again, from the shared poller.
-  useEffect(() => {
-    if (!profileId) return;
-    const entry = restartPoller(host.id);
-    entry.read = () => restartsRpc({}).then(({ restarts }) => restarts);
-    return entry.poller.subscribe((restarts) => {
-      const next = restarts[workspaceId];
-      setRestart(next ? { ...next, workspaceId } : undefined);
-    });
-  }, [host.id, profileId, restartsRpc, workspaceId]);
-
   if (!profileId) return null;
   // Paseo keeps the badge to one line, so the privileged suffix is left to the accessibility label.
   const known = label?.key === key ? label : undefined;
   const text = known?.value ?? profileId;
   const privilegedText = (known?.privileged ?? privileged) ? ", privileged" : "";
   const phaseText = phase && phase !== "Sandbox ready" ? ` · ${phase}` : "";
-  const restarted = restart?.workspaceId === workspaceId ? restart : undefined;
-  const state = restarted?.kept ? "crashed" : "restarted";
-  const restartText = restarted ? ` · ${state} (${restarted.short})` : "";
-  return <WorkspaceRowBadge icon={profileBadgeIcon} label={`${text}${phaseText}${restartText}`}
-    accessibilityLabel={`Kubernetes profile: ${text}${privilegedText}${phase ? `, ${phase}` : ""}` +
-      `${restarted ? `; sandbox ${state}: ${restarted.reason}` : ""}`} />;
+  return <WorkspaceRowBadge icon={profileBadgeIcon} label={`${text}${phaseText}`}
+    accessibilityLabel={`Kubernetes profile: ${text}${privilegedText}${phase ? `, ${phase}` : ""}`} />;
 }

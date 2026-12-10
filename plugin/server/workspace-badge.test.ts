@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { createElement, type ElementType } from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { executionOptions, sandboxRestarts, workspaceLaunchStatus, type WorkspaceProgress } from "../shared/contracts.js";
+import { executionOptions, workspaceLaunchStatus, type WorkspaceProgress } from "../shared/contracts.js";
 import { settingsSchema } from "../shared/settings.js";
 
 test("workspace badge bounds reconnection and keeps actionable states", async (t) => {
@@ -18,14 +18,12 @@ test("workspace badge bounds reconnection and keeps actionable states", async (t
   });
   let progress: WorkspaceProgress = { sandbox: "running" };
   const discover = async () => ({ profiles: [{ id: "standard", label: "Pod", privileged: false }] });
-  const restarts = async () => ({ restarts: {} });
   const getProgress = async () => progress;
   t.mock.module("@getpaseo/plugin/client", { namedExports: {
     useSettings: () => ({ status: "ready", revision: "r", values }),
     usePaseo: () => ({}),
     useRpc: (rpc: unknown) => {
       if (rpc === executionOptions) return discover;
-      if (rpc === sandboxRestarts) return restarts;
       assert.equal(rpc, workspaceLaunchStatus);
       return getProgress;
     },
