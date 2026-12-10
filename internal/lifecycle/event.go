@@ -137,7 +137,7 @@ func allowedTransition(phase, outcome string) bool {
 	switch phase {
 	case "route":
 		return outcome == "assigned"
-	case "exec":
+	case "exec", "port-forward":
 		return outcome == "start" || outcome == "end" || outcome == "failed"
 	case "pool":
 		return outcome == "eligible" || outcome == "ineligible" || outcome == "enqueued" ||

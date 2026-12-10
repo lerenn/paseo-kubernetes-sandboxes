@@ -1,4 +1,9 @@
 # Changelog
+
+## v0.9.24
+
+- Forward workspace pod ports to daemon loopback and retain assigned ports across pod replacement.
+
 ## v0.9.23
 
 - Mirror daemon Codex MCP OAuth credentials into Codex-enabled sandbox profiles.

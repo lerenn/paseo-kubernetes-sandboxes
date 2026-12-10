@@ -510,3 +510,71 @@ func TestWarmPoolForwardsSurgeTargetAndLargeMountPlans(t *testing.T) {
 			forwarded["standbyTarget"], forwarded["profile"], len(forwarded["reservations"]))
 	}
 }
+
+func TestPortForwardUsesCredentialScopedWorkspaceRoute(t *testing.T) {
+	first := strings.Repeat("X", 43)
+	second := strings.Repeat("Y", 43)
+	hash := func(token string) string {
+		sum := sha256.Sum256([]byte(token))
+		return hex.EncodeToString(sum[:])
+	}
+	unprivileged := false
+	policy, err := NewPolicy(Config{
+		Backends: map[string]BackendConfig{"standard": {URL: "https://standard.test"}},
+		Profiles: map[string]ProfileConfig{"standard": {Backend: "standard", Profile: "pod", Privileged: &unprivileged}},
+		Principals: map[string]PrincipalConfig{
+			"first":  {TokenSHA256: hash(first), Profiles: []string{"standard"}, BackendPrincipals: map[string]string{"standard": "agent"}},
+			"second": {TokenSHA256: hash(second), Profiles: []string{"standard"}, BackendPrincipals: map[string]string{"standard": "agent-second"}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := RouteStore{Directory: t.TempDir()}
+	workspace := "team/workspace"
+	key := WorkspaceKey("first", workspace)
+	principal, _ := policy.Authenticate("Bearer " + first)
+	route, _ := principal.Route("standard")
+	if err := store.Save(key, route.Record); err != nil {
+		t.Fatal(err)
+	}
+	upstream := backendFunc(func(_ context.Context, route Route, method, path string, input io.Reader, contentType string) (*http.Response, error) {
+		result := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header)}
+		switch path {
+		case "/v1/profiles":
+			result.Body = io.NopCloser(strings.NewReader(`{"profiles":[{"id":"pod","privileged":false,"label":"Pod"}]}`))
+		case SandboxPath(key, "standard") + "/port-forward/3000":
+			body, err := io.ReadAll(input)
+			if err != nil || string(body) != "request" || method != http.MethodPost ||
+				contentType != "application/octet-stream" || route.Principal != "agent" {
+				t.Errorf("unexpected upstream stream %s %s %q %v", method, path, body, err)
+			}
+			result.Body = io.NopCloser(strings.NewReader("pod response"))
+			result.Header.Set("Content-Type", contentType)
+		default:
+			t.Errorf("unexpected route %s %s", method, path)
+			return nil, fmt.Errorf("unexpected route")
+		}
+		return result, nil
+	})
+	g := NewGateway(policy, store, upstream, nil)
+	for _, tc := range []struct {
+		token, profile string
+		want           int
+	}{
+		{first, "standard", http.StatusOK},
+		{second, "standard", http.StatusConflict},
+		{first, "wrong", http.StatusConflict},
+		{"", "standard", http.StatusUnauthorized},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/v1/gateway/sandboxes/team%2Fworkspace/port-forward/3000", strings.NewReader("request"))
+		req.ProtoMajor = 2
+		req.Header.Set("Authorization", "Bearer "+tc.token)
+		req.Header.Set("X-Paseo-Sandbox-Profile", tc.profile)
+		w := httptest.NewRecorder()
+		g.ServeHTTP(w, req)
+		if w.Code != tc.want || tc.want == http.StatusOK && w.Body.String() != "pod response" {
+			t.Errorf("status = %d, want %d, body = %q", w.Code, tc.want, w.Body.String())
+		}
+	}
+}
