@@ -645,7 +645,9 @@ try {
   await until("the old controller to exit at its deadline", () =>
     podsFor(backend).every(({ metadata }) => metadata.uid !== deadlineBackend.metadata.uid));
   assert.equal(get("pod", workspacePod("long")).metadata.uid, retainedPod.metadata.uid);
-  assert.deepEqual(await exec(newEdge, "long", 'cat "$HOME/.claude/projects/rollout.jsonl"'), { code: 0, stdout: "transcript\n" });
+  const afterDeadline = await until("the successor to clear its cached drain record and accept exec", async () =>
+    exec(newEdge, "long", 'cat "$HOME/.claude/projects/rollout.jsonl"'));
+  assert.deepEqual(afterDeadline, { code: 0, stdout: "transcript\n" });
   console.log("The controller drain deadline cut off the held exec and preserved its sandbox pod.");
   let rollbackEdge = newEdge;
   if (nodeGatewayChart) {
