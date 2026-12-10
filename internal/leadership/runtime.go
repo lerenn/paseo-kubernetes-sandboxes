@@ -23,6 +23,7 @@ type Config struct {
 	LeaseName, PodName, PodUID string
 	PrepareToLead              func() error
 	EnableDrainRecords         bool
+	ControllerDrainDeadline    time.Duration
 	Now                        func() time.Time
 	LogError                   func(error)
 }
@@ -41,6 +42,8 @@ type Runtime struct {
 	offer               *candidate
 	drain               *workspaceDrain
 	relinquished        bool
+	stopRequestedAt     time.Time
+	drainCutoff         chan struct{}
 }
 
 type candidate struct {
@@ -68,7 +71,7 @@ func New(config Config) (*Runtime, error) {
 	if config.LogError == nil {
 		config.LogError = func(error) {}
 	}
-	runtime := &Runtime{Config: config, wake: make(chan struct{}, 1), stopped: make(chan struct{})}
+	runtime := &Runtime{Config: config, wake: make(chan struct{}, 1), stopped: make(chan struct{}), drainCutoff: make(chan struct{})}
 	if config.EnableDrainRecords {
 		client, ok := config.Client.(drainClient)
 		if !ok {
@@ -152,11 +155,17 @@ func (r *Runtime) Run(ctx context.Context) {
 
 func (r *Runtime) Stop() <-chan struct{} {
 	r.mu.Lock()
+	if !r.stopping {
+		r.stopRequestedAt = r.Now()
+	}
 	r.stopping, r.accepting = true, false
 	r.mu.Unlock()
 	r.signal()
 	return r.stopped
 }
+
+// DrainCutoff closes only when the old controller can safely close its remaining connections.
+func (r *Runtime) DrainCutoff() <-chan struct{} { return r.drainCutoff }
 
 func (r *Runtime) signal() {
 	select {
@@ -197,7 +206,10 @@ func (r *Runtime) step(ctx context.Context) (bool, error) {
 		}
 	}
 	if !owns && r.isStopping() {
-		return r.drain == nil || !r.drain.activeOrDirty(), nil
+		if r.drain == nil || !r.drain.activeOrDirty() {
+			return true, nil
+		}
+		return r.cutOffDrain(ctx, current)
 	}
 	now := r.Now()
 	if !owns {
@@ -280,6 +292,33 @@ func (r *Runtime) step(ctx context.Context) (bool, error) {
 	r.mu.Lock()
 	r.accepting = !r.stopping
 	r.mu.Unlock()
+	return false, nil
+}
+
+func (r *Runtime) cutOffDrain(ctx context.Context, successor *Lease) (bool, error) {
+	if r.ControllerDrainDeadline <= 0 || !r.relinquished ||
+		r.Now().Sub(r.stopRequestedAt) < r.ControllerDrainDeadline ||
+		successor == nil || expired(successor, r.Now()) {
+		return false, nil
+	}
+	_, valid, err := r.validateCandidate(ctx, r.PodName, r.PodUID, successor.Metadata.Annotations[holderAnnotation], successor.Spec.Holder)
+	if err != nil || !valid {
+		return false, err
+	}
+	pod, err := r.Client.Pod(ctx, successor.Metadata.Annotations[holderAnnotation])
+	if err != nil || pod == nil {
+		return false, err
+	}
+	if pod.Metadata.UID != successor.Spec.Holder || pod.Metadata.DeletionTimestamp != nil {
+		return false, nil
+	}
+	for _, condition := range pod.Status.Conditions {
+		if condition.Type == "Ready" && condition.Status == "True" {
+			r.LogError(fmt.Errorf("controller drain deadline elapsed; closing remaining connections after handoff to %s", pod.Metadata.Name))
+			close(r.drainCutoff)
+			return true, nil
+		}
+	}
 	return false, nil
 }
 

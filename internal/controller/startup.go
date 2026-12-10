@@ -61,6 +61,13 @@ func runController(ctx context.Context, load profileLoader, logError func(error)
 			warmPreviousRevision = approved.From
 		}
 	}
+	cutoff, err := drainGrace(os.Getenv("CONTROLLER_DRAIN_DEADLINE_MS"))
+	if err != nil {
+		return err
+	}
+	if os.Getenv("CONTROLLER_DRAIN_DEADLINE_MS") == "" {
+		cutoff = 0
+	}
 	hasLeadership := os.Getenv("CONTROLLER_LEADERSHIP_ENABLED") == "true"
 	if releaseRevision != "" && !hasLeadership {
 		return errors.New("sandbox release replacement requires controller leadership")
@@ -116,7 +123,7 @@ func runController(ctx context.Context, load profileLoader, logError func(error)
 		healthAddress = ":8080"
 		runtime, err = leadership.New(leadership.Config{
 			Client: client, LeaseName: service, PodName: os.Getenv("POD_NAME"), PodUID: os.Getenv("POD_UID"),
-			EnableDrainRecords: true, PrepareToLead: prepare, LogError: logError,
+			EnableDrainRecords: true, ControllerDrainDeadline: cutoff, PrepareToLead: prepare, LogError: logError,
 		})
 		if err != nil {
 			return err
@@ -162,6 +169,15 @@ func runController(ctx context.Context, load profileLoader, logError func(error)
 	}
 	deadline, end := context.WithTimeout(context.Background(), grace)
 	defer end()
+	if runtime != nil {
+		go func() {
+			select {
+			case <-runtime.DrainCutoff():
+				end()
+			case <-deadline.Done():
+			}
+		}()
+	}
 	serverErr := server.Drain(deadline)
 	if leadershipStopped != nil {
 		select {

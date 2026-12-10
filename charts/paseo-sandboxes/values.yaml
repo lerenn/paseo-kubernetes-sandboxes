@@ -67,6 +67,8 @@ controller:
     # PASEO_SANDBOX_POD_REVISION hashes rendered for the two releases.
     warmCompatibility: null
   drainGraceMs: null
+  # Optional cutoff after a healthy successor takes leadership. Keep drainGraceMs longer.
+  drainDeadlineMs: null
 
 # Use a dedicated private issuer restricted to this installation. Set issuerName on all releases
 # for cert-manager-managed leaf certificates, or provide existing Secrets below.

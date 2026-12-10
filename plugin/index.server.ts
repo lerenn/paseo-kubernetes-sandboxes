@@ -7,6 +7,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { podsList, controllerCheck, executionOptions, prepareCheckout, prepareSettingsSave, profileMounts, readProfileMounts, readWarmPool, setProfileMount, sandboxRestarts, sandboxStop, workspaceSetupRetry, workspaceSetupStatus, workspaceLaunchStatus, workspacesList, type SandboxState, type WorkspaceProgress, type WorkspaceSetup } from "./shared/contracts.js";
 import { isConfigured, workspaceRoute, sandboxSettings, type Configuration } from "./shared/settings.js";
 import { call, ControllerError, GatewayUnavailable, getSandbox, getSandboxFailure, getSandboxProgress, health, profiles, SandboxProvisioningPending, stopSandbox, type SandboxStatus } from "./server/controller.js";
+import { createControllerHandoff } from "./server/controller-handoff.js";
 import { createCrashRecovery } from "./server/crash-recovery.js";
 import { serveEnsureSocket } from "./server/ensure-socket.js";
 import { clearEnsureSocket, setEnsureSocket } from "./server/launch.js";
@@ -143,6 +144,54 @@ export default function contribute(server: PluginServerContext) {
   // Dead sandbox pods: their replacement is logged and shown on the workspace badge, and agents whose
   // turn they ended are reopened and asked to continue.
   let recoveryApi: PaseoApi | undefined;
+  const handoff = createControllerHandoff({
+    async deadlineMs() {
+      if (!recoveryApi) return undefined;
+      const seconds = (await configuration()).controllerHandoffDeadlineSeconds;
+      return seconds === undefined ? undefined : seconds * 1000;
+    },
+    agent: (id) => recoveryApi!.agents.ref(id),
+    async draining(workspaceId) {
+      const workspace = await recoveryApi?.workspaces.ref(workspaceId).refresh();
+      if (!workspace || workspace.archivingAt) return false;
+      const route = workspaceRoute(withWorkspaceExecution(await configuration(), [workspace]), workspaceId);
+      if (!route || !isConfigured(route.connection)) return false;
+      try {
+        await getSandboxProgress(route.connection, workspaceId);
+        return false;
+      } catch (error) {
+        if (error instanceof GatewayUnavailable && error.previousController) return true;
+        throw error;
+      }
+    },
+    log: (error) => console.error("Kubernetes Sandbox: controller handoff:", error),
+  });
+  let handoffStopped = false;
+  let handoffTimer: ReturnType<typeof setTimeout>;
+  let nextHandoffDiscovery = 0;
+  async function pollHandoff() {
+    try {
+      if (recoveryApi && Date.now() >= nextHandoffDiscovery) {
+        nextHandoffDiscovery = Date.now() + 30_000;
+        if ((await configuration()).controllerHandoffDeadlineSeconds !== undefined) {
+          let cursor: string | undefined;
+          do {
+            const list = await recoveryApi.agents.list({ scope: "active", includeBackground: true, page: { limit: 100, cursor } });
+            for (const { agent } of list.entries) {
+              if (agent.workspaceId) handoff.track(agent.id, agent.workspaceId);
+            }
+            cursor = list.pageInfo.nextCursor ?? undefined;
+          } while (cursor && !handoffStopped);
+        }
+      }
+      await handoff.poll();
+    } catch (error) {
+      console.error("Kubernetes Sandbox: could not check controller handoffs:", error);
+    } finally {
+      if (!handoffStopped) handoffTimer = setTimeout(() => void pollHandoff(), 5_000).unref();
+    }
+  }
+  void pollHandoff();
   const crashRecovery = createCrashRecovery({
     async lastFailure(workspaceId) {
       const config = await configuration();
@@ -385,6 +434,7 @@ export default function contribute(server: PluginServerContext) {
     return { ...lookup, sandbox: lookup.sandbox === "absent" && provisioning.has(id) ? "starting" : lookup.sandbox, checkout, setup };
   }
   server.handle(workspaceLaunchStatus, async ({ workspaceId }, { paseo }) => {
+    recoveryApi = paseo;
     const workspace = await paseo.workspaces.ref(workspaceId).refresh();
     if (!workspace) return { sandbox: "unknown" as const };
     const config = withWorkspaceExecution(await configuration(), [workspace]);
@@ -520,6 +570,7 @@ export default function contribute(server: PluginServerContext) {
         throw new Error("Kubernetes Sandbox could not open the agent. Check the workspace status and Execution settings before retrying.");
       }
       if (!wrap) return undefined;
+      if (request.workspaceId && request.purpose === "interactive") handoff.track(request.agentId, request.workspaceId);
       return { ...request, wrap, ...(notes.length && { appendSystemPrompt: [...(request.appendSystemPrompt ?? []), ...notes] }) };
     }),
     server.addHook("terminal.create.before", async ({ request }, { paseo }) => {
@@ -557,14 +608,21 @@ export default function contribute(server: PluginServerContext) {
     }),
     // A sandbox pod that dies mid-turn fails the agent's turn: reopen the agent on a replacement pod
     // and ask it once to continue (server/crash-recovery.ts).
-    server.addHook("agent.turn.before", async ({ agent }) => { crashRecovery.turnStarted(agent.id); }),
-    server.addHook("agent.turn.after", async ({ agent, outcome }, { paseo }) => {
+    server.addHook("agent.turn.before", async ({ agent }, { paseo }) => {
+      recoveryApi = paseo;
+      if (agent.workspaceId) handoff.track(agent.id, agent.workspaceId);
+      handoff.turnStarted(agent.id);
+      crashRecovery.turnStarted(agent.id);
+    }),
+    server.addHook("agent.turn.after", async ({ agent, outcome, turnId }, { paseo }) => {
       if (outcome.kind !== "failed") return;
       recoveryApi = paseo;
+      handoff.turnFailed(agent.id, turnId, outcome.error.message);
       void crashRecovery.turnFailed(agent, paseo.agents.ref(agent.id));
     }),
     server.addHook("workspace.archive.after", async ({ workspace }) => {
       archived.add(workspace.id);
+      handoff.forget(workspace.id);
       const pending = [...(provisioning.get(workspace.id) ?? [])];
       void reservations.forget(workspace.cwd).catch(() => undefined);
       void setupGate.forget(workspace.id).catch(() => undefined);
@@ -596,6 +654,9 @@ export default function contribute(server: PluginServerContext) {
   });
 
   return () => {
+    handoffStopped = true;
+    clearTimeout(handoffTimer);
+    handoff.stop();
     catalogStopped = true;
     clearTimeout(catalogTimer);
     void readFile(executionCatalogPath, "utf8").then(async (contents) => {

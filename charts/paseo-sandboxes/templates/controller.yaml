@@ -232,6 +232,10 @@ spec:
               value: "true"
             - name: CONTROLLER_DRAIN_GRACE_MS
               value: {{ $drainGrace | quote }}
+            {{- if $controller.drainDeadlineMs }}
+            - name: CONTROLLER_DRAIN_DEADLINE_MS
+              value: {{ $controller.drainDeadlineMs | quote }}
+            {{- end }}
             - name: POD_NAME
               valueFrom:
                 fieldRef:
