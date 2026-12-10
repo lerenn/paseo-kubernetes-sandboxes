@@ -45,7 +45,8 @@ type SandboxPod struct {
 		Containers []struct {
 			Name string `json:"name"`
 			Env  []struct {
-				Name string `json:"name"`
+				Name  string `json:"name"`
+				Value string `json:"value"`
 			} `json:"env"`
 			Resources struct {
 				Limits map[string]string `json:"limits"`
@@ -53,6 +54,7 @@ type SandboxPod struct {
 		} `json:"containers"`
 	} `json:"spec"`
 	Status struct {
+		PodIP      string `json:"podIP"`
 		Phase      string `json:"phase"`
 		Reason     string `json:"reason"`
 		Message    string `json:"message"`

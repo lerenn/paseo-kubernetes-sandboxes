@@ -40,6 +40,10 @@ type Metadata struct {
 type Pod struct {
 	Metadata Metadata `json:"metadata"`
 	Status   struct {
+		Conditions []struct {
+			Type   string `json:"type"`
+			Status string `json:"status"`
+		} `json:"conditions"`
 		ContainerStatuses []struct {
 			RestartCount int `json:"restartCount"`
 			State        struct {

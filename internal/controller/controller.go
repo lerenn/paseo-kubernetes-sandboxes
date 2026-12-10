@@ -12,6 +12,8 @@ import (
 	"sync"
 	"time"
 
+	"k8s.io/apimachinery/pkg/util/httpstream"
+
 	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/execstream"
 	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/leadership"
 	"github.com/lerenn/paseo-kubernetes-sandboxes/internal/lifecycle"
@@ -62,6 +64,7 @@ type activityEntry struct {
 }
 
 type sandboxControllerClient interface {
+	OpenPortForward(context.Context, string) (httpstream.Connection, error)
 	GetSandbox(context.Context, string) (*leadership.SandboxPod, error)
 	ListSandboxPods(context.Context, string) ([]leadership.SandboxPod, error)
 	CreateSandbox(context.Context, any) (*leadership.SandboxPod, error)
@@ -75,6 +78,7 @@ type Controller struct {
 	leader               streamLeader
 	writers              writerManager
 	opener               execstream.Opener
+	directExecImage      string
 	principals           map[string]Principal
 	profiles             map[string]controllerProfile
 	mounts               mountSelections
@@ -483,6 +487,11 @@ func (c *Controller) matches(pod *leadership.SandboxPod, principal string, desir
 }
 
 func (c *Controller) createWithSlot(ctx context.Context, manifest podManifest) (*leadership.SandboxPod, error) {
+	if c.directExecImage != "" {
+		if err := configureDirectExec(&manifest, c.directExecImage); err != nil {
+			return nil, err
+		}
+	}
 	defer c.store.Created(manifest.name)
 	if err := c.store.PrepareSlot(manifest.name); err != nil {
 		return nil, err
@@ -747,7 +756,11 @@ func (c *Controller) Exec(w http.ResponseWriter, r *http.Request, call Request, 
 			}()
 		}
 	}()
-	options := execstream.Options{Open: c.opener, Pod: pod.Metadata.Name, Root: pod.Metadata.Annotations[worktreeAnnotation],
+	opener, err := c.execOpener(pod)
+	if err != nil {
+		return err
+	}
+	options := execstream.Options{Open: opener, Pod: pod.Metadata.Name, Root: pod.Metadata.Annotations[worktreeAnnotation],
 		Workspace: name, Mappings: profile.mappings, KeepEnvironment: keptEnvironment(pod, profile.docker), OnExit: func(result execstream.ExitClass) { exit = result }}
 	err = options.Serve(w, r)
 	var rejection *execstream.Rejection

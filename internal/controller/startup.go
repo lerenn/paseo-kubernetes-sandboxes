@@ -19,9 +19,10 @@ type controllerConfig struct {
 		From string `json:"from"`
 		To   string `json:"to"`
 	} `json:"warmCompatibility"`
-	AllowDirect bool                       `json:"allowDirect"`
-	Principals  map[string]Principal       `json:"principals"`
-	Profiles    map[string]json.RawMessage `json:"profiles"`
+	DirectExecImage string                     `json:"directExecImage"`
+	AllowDirect     bool                       `json:"allowDirect"`
+	Principals      map[string]Principal       `json:"principals"`
+	Profiles        map[string]json.RawMessage `json:"profiles"`
 }
 
 type profileLoader func(raw map[string]json.RawMessage, owner leadership.Metadata, releaseRevision string) (map[string]controllerProfile, uint32, error)
@@ -61,6 +62,13 @@ func runController(ctx context.Context, load profileLoader, logError func(error)
 			warmPreviousRevision = approved.From
 		}
 	}
+	cutoff, err := drainGrace(os.Getenv("CONTROLLER_DRAIN_DEADLINE_MS"))
+	if err != nil {
+		return err
+	}
+	if os.Getenv("CONTROLLER_DRAIN_DEADLINE_MS") == "" {
+		cutoff = 0
+	}
 	hasLeadership := os.Getenv("CONTROLLER_LEADERSHIP_ENABLED") == "true"
 	if releaseRevision != "" && !hasLeadership {
 		return errors.New("sandbox release replacement requires controller leadership")
@@ -97,7 +105,7 @@ func runController(ctx context.Context, load profileLoader, logError func(error)
 		logError = func(error) {}
 	}
 	c := &Controller{
-		client: client, store: store, opener: opener, principals: config.Principals, profiles: profiles,
+		client: client, store: store, opener: opener, directExecImage: config.DirectExecImage, principals: config.Principals, profiles: profiles,
 		logError: logError, releaseRevision: releaseRevision, warmPreviousRevision: warmPreviousRevision, activity: make(map[string]activityEntry),
 		crashes: newCrashTracker(time.Now), replacements: newReplacementQueue(store),
 		mounts: mountSelections{client: client, name: os.Getenv("MOUNT_SELECTIONS_CONFIG_MAP")},
@@ -116,7 +124,7 @@ func runController(ctx context.Context, load profileLoader, logError func(error)
 		healthAddress = ":8080"
 		runtime, err = leadership.New(leadership.Config{
 			Client: client, LeaseName: service, PodName: os.Getenv("POD_NAME"), PodUID: os.Getenv("POD_UID"),
-			EnableDrainRecords: true, PrepareToLead: prepare, LogError: logError,
+			EnableDrainRecords: true, ControllerDrainDeadline: cutoff, PrepareToLead: prepare, LogError: logError,
 		})
 		if err != nil {
 			return err
@@ -165,6 +173,15 @@ func runController(ctx context.Context, load profileLoader, logError func(error)
 	}
 	deadline, end := context.WithTimeout(context.Background(), grace)
 	defer end()
+	if runtime != nil {
+		go func() {
+			select {
+			case <-runtime.DrainCutoff():
+				end()
+			case <-deadline.Done():
+			}
+		}()
+	}
 	serverErr := server.Drain(deadline)
 	if leadershipStopped != nil {
 		select {
