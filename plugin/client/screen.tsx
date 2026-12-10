@@ -389,49 +389,52 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
           )}
 
           {tab === "workspaces" && <Card theme={theme} icon="FolderGit2" title="Workspaces"
-            headerActions={<Button theme={theme} label="Refresh status" disabled={busy || settings.status !== "ready"}
+            headerActions={<Button theme={theme} label="Refresh status" icon="RefreshCw" quiet disabled={busy || settings.status !== "ready"}
               onPress={() => void action(async () => setRows((await list({})).workspaces))} />}>
             {sandboxRows?.length === 0 && <Text style={text}>No sandbox workspaces on this host.</Text>}
             {!available.length && sandboxRows?.length ? <Text style={text}>Save a Gateway credential that grants access to at least one profile.</Text> : null}
             {sandboxRows && sandboxRows.length > 0 &&
-              <View accessibilityLabel="Sandbox workspaces" style={[table.frame, { borderColor: theme.colors.border }]}>
+              <View accessibilityLabel="Sandbox workspaces" style={[workspaceList.frame, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 }]}>
                 {sandboxRows.map(({ row, connection }, index) => {
                   const chosen = checks?.get(connection.id)?.profiles.find(({ id, privileged }) =>
                     id === row.assignedProfile && (row.assignedPrivilege === undefined || privileged === row.assignedPrivilege));
                   const choosing = selection?.workspace === row.id ? selection : null;
                   const confirming = confirmation?.id === row.id && confirmation.revision === revision;
                   const editingPorts = portEditor?.workspaceId === row.id ? portEditor : null;
-                  const title = row.title?.trim() || row.name.trim() || row.directory;
+                  const rawTitle = row.title?.trim() || row.name.trim() || row.directory;
+                  // Generated titles can be truncated in the middle of a Markdown link.
+                  const title = rawTitle.replace(/\[([^\]\n]+)\]\(https?:\/\/[^)\s]*(?:\)|$)/g, "$1");
                   const rowActionLabel = (label: string) => `${label} for ${title}`;
                   const hasSandbox = row.sandbox !== "absent";
                   const phase = launchLabel(row);
+                  const status = row.sandbox === "stuck" ? statusLabels.stuck : phase ?? statusLabels[row.sandbox];
+                  const statusColor = row.sandbox === "stuck" || status.includes("failed") || status.includes("denied")
+                    ? theme.colors.statusDanger
+                    : phase === "Sandbox ready" ? theme.colors.statusSuccess
+                    : row.sandbox === "starting" || row.sandbox === "stopping" || row.setup?.state === "pending" || row.checkout === "moving"
+                      ? theme.colors.statusWarning : theme.colors.foregroundMuted;
                   const choices = choosing ? checks?.get(choosing.connectionId)?.profiles ?? [] : [];
                   const selected = choices.find(({ id }) => id === choosing?.profile);
                   return (
                     <View key={row.id} style={[workspaceList.item, index > 0 && table.divider, { borderColor: theme.colors.border }]}>
-                      <View style={workspaceList.summary}>
-                        <Text role="heading" style={[text, table.heading, { color: theme.colors.foreground }]}>{title}</Text>
-                        <Text style={text} selectable>{row.directory}</Text>
-                      </View>
-                      <View style={workspaceList.details}>
-                        <View style={workspaceList.wrap}>
-                          {chosen ? <Badge theme={theme} label={chosen.label} tone={chosen.privileged ? "warning" : "muted"} />
-                            : <Text style={text}>{row.assignedProfile ?? "Choose a profile"}</Text>}
-                          <Badge theme={theme} label={row.sandbox === "stuck" ? statusLabels.stuck : phase ?? statusLabels[row.sandbox]}
-                            tone={phase === "Sandbox ready" ? "success" : "muted"} />
+                      <View style={[workspaceList.main, layout.compact && workspaceList.compact]}>
+                        <View style={layout.compact ? workspaceList.compactSummary : workspaceList.summary}>
+                          <Text role="heading" numberOfLines={2} style={[workspaceList.title, { color: theme.colors.foreground }]}>{title}</Text>
+                          <Text numberOfLines={1} ellipsizeMode="middle" selectable
+                            style={[workspaceList.path, { color: theme.colors.foregroundMuted }]}>{row.directory}</Text>
                         </View>
-                        {row.setup?.state === "failed" && <View style={{ gap: 6, marginTop: 6 }}>
-                          {row.setup.message && <Text style={text}>{row.setup.message}</Text>}
-                          <Button theme={theme} label={row.setup.provisioning ? "Retry provisioning" : "Retry setup"}
-                              accessibilityLabel={rowActionLabel(row.setup.provisioning ? "Retry provisioning" : "Retry setup")} disabled={busy}
-                              onPress={() => void action(async () => {
-                                await retrySetup({ workspaceId: row.id });
-                                setRows((await list({})).workspaces);
-                              }, row.id)} />
-                        </View>}
-                        <View style={workspaceList.wrap}>
+                        <View style={[workspaceList.metadata, layout.compact && workspaceList.compactMetadata]}>
+                          <View style={workspaceList.status}>
+                            <View style={[workspaceList.dot, { backgroundColor: statusColor }]} />
+                            <Text style={[workspaceList.statusText, { color: theme.colors.foreground }]}>{status}</Text>
+                          </View>
+                          <Text style={[workspaceList.path, { color: chosen?.privileged ? theme.colors.statusWarning : theme.colors.foregroundMuted }]}>
+                            {chosen?.label ?? row.assignedProfile ?? "Choose a profile"}
+                          </Text>
+                        </View>
+                        <View style={[workspaceList.wrap, !layout.compact && workspaceList.actions]}>
                           {!hasSandbox && !choosing && (
-                            <Button theme={theme} label="Change profile"
+                            <Button theme={theme} label="Change profile" icon="Layers" quiet
                               accessibilityLabel={rowActionLabel("Change profile")}
                               disabled={busy || !available.length}
                               onPress={() => {
@@ -440,7 +443,7 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
                               }} />
                           )}
                           {isConfigured(connection) && !editingPorts && (
-                            <Button theme={theme} label="Forward ports" accessibilityLabel={rowActionLabel("Forward ports")} disabled={busy}
+                            <Button theme={theme} label="Forward ports" icon="Cable" quiet accessibilityLabel={rowActionLabel("Forward ports")} disabled={busy}
                               onPress={() => void action(async () => {
                                 const { forwards } = await forward({ workspaceId: row.id });
                                 const input = forwards.map(({ podPort, hostPort }) => `${podPort}:${hostPort}`).join(", ");
@@ -448,11 +451,11 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
                               }, row.id)} />
                           )}
                           {hasSandbox && row.sandbox !== "stopping" && row.sandbox !== "stuck" && !confirming && (
-                            <Button theme={theme} label="Stop sandbox" accessibilityLabel={rowActionLabel("Stop sandbox")} disabled={busy || !isConfigured(connection)}
+                            <Button theme={theme} label="Stop sandbox" icon="Square" quiet accessibilityLabel={rowActionLabel("Stop sandbox")} disabled={busy || !isConfigured(connection)}
                               onPress={() => { setSelection(null); if (revision) setConfirmation({ id: row.id, revision }); }} />
                           )}
                           {!hasSandbox && !choosing && !config.requireSandboxProfile && (
-                            <Button theme={theme} label="Disable sandbox" accessibilityLabel={rowActionLabel("Disable sandbox")} disabled={busy}
+                            <Button theme={theme} label="Disable sandbox" icon="Ban" quiet accessibilityLabel={rowActionLabel("Disable sandbox")} disabled={busy}
                               onPress={() => void action(() => save({
                                 ...config,
                                 workspaces: config.workspaces.filter(({ id }) => id !== row.id),
@@ -460,71 +463,84 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
                               }), row.id)} />
                           )}
                         </View>
-                        {editingPorts && (
-                          <View style={{ gap: 8 }}>
-                            <Field theme={theme} label="Pod ports" value={editingPorts.input}
-                              placeholder="3000, 8080:18080" hint="Use pod or pod:host, separated by commas. Leave blank to remove all forwards."
-                              disabled={busy} onChange={(input) => setPortEditor({ ...editingPorts, input })} />
-                            {editingPorts.forwards.map(({ host, hostPort, podPort }) => (
-                              <Text key={podPort} style={text} selectable>{`${host}:${hostPort} on the daemon → pod port ${podPort}`}</Text>
-                            ))}
-                            <View style={workspaceList.wrap}>
-                              <Button theme={theme} label="Apply forwards" disabled={busy} onPress={() => void action(async () => {
-                                const input = editingPorts.input.trim();
-                                const ports = input ? input.split(",").map((entry) => {
-                                  const match = /^([0-9]{1,5})(?::([0-9]{1,5}))?$/.exec(entry.trim());
-                                  if (!match) throw new Error("Enter comma-separated pod or pod:host ports.");
-                                  return { podPort: Number(match[1]), ...(match[2] && { hostPort: Number(match[2]) }) };
-                                }) : [];
-                                const { forwards } = await forward({ workspaceId: row.id, ports });
-                                setPortEditor({ ...editingPorts, forwards });
-                              }, row.id)} />
-                              <Button theme={theme} label="Close" disabled={busy} onPress={() => setPortEditor(null)} />
-                            </View>
-                          </View>
-                        )}
-                        {confirming && (
-                          <View style={{ gap: 8 }}>
-                            <Text style={text}>Stopping deletes this sandbox. Running processes and ephemeral state are lost. Shared worktree files are kept.</Text>
-                            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-                              <Button theme={theme} label="Cancel" accessibilityLabel={rowActionLabel("Cancel")} disabled={busy} onPress={() => setConfirmation(null)} />
-                              <Button theme={theme} label="Stop and delete sandbox" accessibilityLabel={rowActionLabel("Stop and delete sandbox")} danger disabled={busy}
-                                onPress={() => void action(async () => {
-                                  await stop({ workspaceId: row.id, revision: confirmation.revision });
-                                  if (editingPorts) setPortEditor(null);
-                                  setConfirmation(null);
-                                  setRows((await list({})).workspaces);
-                                }, row.id)} />
-                            </View>
-                          </View>
-                        )}
-                        {choosing && (
-                          <View style={{ gap: 8 }}>
-                            <View accessibilityRole="radiogroup">
-                              {choices.map((profile) => (
-                                <Choice key={profile.id} theme={theme} role="radio" label={profile.label} checked={profile.id === choosing.profile}
-                                  description={profile.privileged ? "For trusted workspaces only." : undefined} disabled={busy}
-                                  onChange={() => setSelection({ ...choosing, profile: profile.id })} />
-                              ))}
-                            </View>
-                            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-                              <Button theme={theme} label="Cancel" accessibilityLabel={rowActionLabel("Cancel")} disabled={busy} onPress={() => setSelection(null)} />
-                              <Button theme={theme} label="Save workspace route" primary
-                                accessibilityLabel={rowActionLabel("Save workspace route")}
-                                disabled={busy || !selected || hasSandbox}
-                                onPress={() => void action(async () => {
-                                  if (!selected) return;
-                                  await save({ ...config, localWorkspaces: config.localWorkspaces.filter((id) => id !== row.id), workspaces: [
-                                    ...config.workspaces.filter((w) => w.id !== row.id),
-                                    { id: row.id, connectionId: choosing.connectionId, profile: selected.id, privileged: selected.privileged },
-                                  ] });
-                                  setSelection(null);
-                                }, row.id)} />
-                            </View>
-                          </View>
-                        )}
-                        {rowErrors[row.id] && <Text accessibilityRole="alert" style={[text, { color: theme.colors.statusDanger }]}>{rowErrors[row.id]}</Text>}
                       </View>
+                      {row.setup?.state === "failed" && (
+                        <View style={[workspaceList.panel, { backgroundColor: theme.colors.surface1 }]}>
+                          {row.setup.message && <Text style={text}>{row.setup.message}</Text>}
+                          <View style={workspaceList.wrap}>
+                            <Button theme={theme} label={row.setup.provisioning ? "Retry provisioning" : "Retry setup"}
+                              accessibilityLabel={rowActionLabel(row.setup.provisioning ? "Retry provisioning" : "Retry setup")} disabled={busy}
+                              onPress={() => void action(async () => {
+                                await retrySetup({ workspaceId: row.id });
+                                setRows((await list({})).workspaces);
+                              }, row.id)} />
+                          </View>
+                        </View>
+                      )}
+                      {editingPorts && (
+                        <View style={[workspaceList.panel, { backgroundColor: theme.colors.surface1 }]}>
+                          <Field theme={theme} label="Pod ports" value={editingPorts.input}
+                            placeholder="3000, 8080:18080" hint="Use pod or pod:host, separated by commas. Leave blank to remove all forwards."
+                            disabled={busy} onChange={(input) => setPortEditor({ ...editingPorts, input })} />
+                          {editingPorts.forwards.map(({ host, hostPort, podPort }) => (
+                            <Text key={podPort} style={text} selectable>{`${host}:${hostPort} on the daemon → pod port ${podPort}`}</Text>
+                          ))}
+                          <View style={workspaceList.wrap}>
+                            <Button theme={theme} label="Apply forwards" disabled={busy} onPress={() => void action(async () => {
+                              const input = editingPorts.input.trim();
+                              const ports = input ? input.split(",").map((entry) => {
+                                const match = /^([0-9]{1,5})(?::([0-9]{1,5}))?$/.exec(entry.trim());
+                                if (!match) throw new Error("Enter comma-separated pod or pod:host ports.");
+                                return { podPort: Number(match[1]), ...(match[2] && { hostPort: Number(match[2]) }) };
+                              }) : [];
+                              const { forwards } = await forward({ workspaceId: row.id, ports });
+                              setPortEditor({ ...editingPorts, forwards });
+                            }, row.id)} />
+                            <Button theme={theme} label="Close" disabled={busy} onPress={() => setPortEditor(null)} />
+                          </View>
+                        </View>
+                      )}
+                      {confirming && (
+                        <View style={[workspaceList.panel, { backgroundColor: theme.colors.surface1 }]}>
+                          <Text style={text}>Stopping deletes this sandbox. Running processes and ephemeral state are lost. Shared worktree files are kept.</Text>
+                          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                            <Button theme={theme} label="Cancel" accessibilityLabel={rowActionLabel("Cancel")} disabled={busy} onPress={() => setConfirmation(null)} />
+                            <Button theme={theme} label="Stop and delete sandbox" accessibilityLabel={rowActionLabel("Stop and delete sandbox")} danger disabled={busy}
+                              onPress={() => void action(async () => {
+                                await stop({ workspaceId: row.id, revision: confirmation.revision });
+                                if (editingPorts) setPortEditor(null);
+                                setConfirmation(null);
+                                setRows((await list({})).workspaces);
+                              }, row.id)} />
+                          </View>
+                        </View>
+                      )}
+                      {choosing && (
+                        <View style={[workspaceList.panel, { backgroundColor: theme.colors.surface1 }]}>
+                          <View accessibilityRole="radiogroup">
+                            {choices.map((profile) => (
+                              <Choice key={profile.id} theme={theme} role="radio" label={profile.label} checked={profile.id === choosing.profile}
+                                description={profile.privileged ? "For trusted workspaces only." : undefined} disabled={busy}
+                                onChange={() => setSelection({ ...choosing, profile: profile.id })} />
+                            ))}
+                          </View>
+                          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                            <Button theme={theme} label="Cancel" accessibilityLabel={rowActionLabel("Cancel")} disabled={busy} onPress={() => setSelection(null)} />
+                            <Button theme={theme} label="Save workspace route" primary
+                              accessibilityLabel={rowActionLabel("Save workspace route")}
+                              disabled={busy || !selected || hasSandbox}
+                              onPress={() => void action(async () => {
+                                if (!selected) return;
+                                await save({ ...config, localWorkspaces: config.localWorkspaces.filter((id) => id !== row.id), workspaces: [
+                                  ...config.workspaces.filter((w) => w.id !== row.id),
+                                  { id: row.id, connectionId: choosing.connectionId, profile: selected.id, privileged: selected.privileged },
+                                ] });
+                                setSelection(null);
+                              }, row.id)} />
+                          </View>
+                        </View>
+                      )}
+                      {rowErrors[row.id] && <Text accessibilityRole="alert" style={[text, { color: theme.colors.statusDanger }]}>{rowErrors[row.id]}</Text>}
                     </View>
                   );
                 })}
@@ -539,14 +555,25 @@ export function SandboxScreen({ host, theme, layout }: PluginScreenProps) {
 const panelFrame = { width: "100%", maxWidth: 1180, minWidth: 0, alignSelf: "center", gap: 20 } as const;
 
 const table = StyleSheet.create({
-  frame: { borderWidth: 1, borderRadius: 8 },
   divider: { borderTopWidth: 1 },
   heading: { fontWeight: "600" },
 });
 
 const workspaceList = StyleSheet.create({
-  item: { flexDirection: "row", flexWrap: "wrap", alignItems: "flex-start", gap: 12, padding: 12 },
-  summary: { flexGrow: 2, flexBasis: 320, flexShrink: 1, minWidth: 0, gap: 4 },
-  details: { flexGrow: 1, flexBasis: 240, flexShrink: 1, minWidth: 0, gap: 8 },
+  frame: { borderWidth: 1, borderRadius: 10, overflow: "hidden" },
+  item: { paddingHorizontal: 14, paddingVertical: 10, gap: 10 },
+  main: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 12 },
+  compact: { flexDirection: "column", alignItems: "stretch", gap: 6 },
+  summary: { flexGrow: 1, flexBasis: 240, flexShrink: 1, minWidth: 0, gap: 3 },
+  compactSummary: { minWidth: 0, gap: 3 },
+  title: { fontSize: 14, lineHeight: 20, fontWeight: "600" },
+  path: { fontSize: 12, lineHeight: 17, flexShrink: 1 },
+  metadata: { flexBasis: 158, flexShrink: 1, minWidth: 0, gap: 3 },
+  compactMetadata: { flexBasis: "auto", flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 10 },
+  status: { flexDirection: "row", alignItems: "center", gap: 7, minWidth: 0 },
+  statusText: { fontSize: 13, lineHeight: 18, flexShrink: 1 },
+  dot: { width: 7, height: 7, borderRadius: 4 },
+  actions: { flexBasis: 242, flexShrink: 1, maxWidth: "100%" },
   wrap: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 },
+  panel: { padding: 12, borderRadius: 8, gap: 8 },
 });

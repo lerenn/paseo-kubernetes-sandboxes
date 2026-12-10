@@ -28,6 +28,7 @@ test("Workspaces shows sandbox assignments regardless of pod state", async (t) =
     { ...assigned, id: "provisioning", name: "Provisioning workspace", directory: "/provisioning", sandbox: "absent", setup: { ...setup, provisioning: true } },
     { ...assigned, id: "failed", name: "Failed workspace", directory: "/failed", sandbox: "failed", setup: { startedAt, state: "failed", provisioning: true } },
     { ...assigned, id: "ready", name: "Ready workspace", directory: "/ready", sandbox: "running" },
+    { ...assigned, id: "markdown", name: "Generated title", title: "In PR [Paseo Playbooks PR #432](https://github.com/lerenn/pa", directory: "/markdown", sandbox: "running" },
     { ...assigned, id: "stuck", name: "Stuck sandbox", directory: "/stuck", sandbox: "stuck" },
   ];
   const values = settingsSchema.parse({
@@ -88,6 +89,8 @@ test("Workspaces shows sandbox assignments regardless of pod state", async (t) =
   assert.match(display(), /Provisioning workspace.*?Provisioning sandbox/);
   assert.match(display(), /Failed workspace.*?Sandbox provisioning failed.*?Retry provisioning/);
   assert.match(display(), /Ready workspace.*?Sandbox ready/);
+  assert.match(display(), /In PR Paseo Playbooks PR #432/);
+  assert.doesNotMatch(display(), /github\.com\/lerenn\/pa/);
   assert.match(display(), /Stopped sandbox.*No sandbox.*Change profile for Stopped sandbox/);
   assert.match(display(), /Stop sandbox for Pending sandbox/);
   assert.match(display(), /Stuck stopping, ask an administrator/);
@@ -99,6 +102,8 @@ test("Workspaces shows sandbox assignments regardless of pod state", async (t) =
     const path = list.findAllByProps({ selectable: true }).find((cell) =>
       cell.children.includes(workspaces[1]!.directory));
     assert.ok(path);
+    assert.equal(path.props.ellipsizeMode, "middle");
+    assert.equal(path.props.numberOfLines, 1);
     assert.equal(path.parent?.props.style.minWidth, 0);
     assert.equal(path.parent?.parent?.props.style[0].flexWrap, "wrap");
     assert.doesNotMatch(display(), /Sandboxed chat/);

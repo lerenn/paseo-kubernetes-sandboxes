@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.9.26
+
+- Refine the sandbox Workspaces list with compact rows, clearer status and actions, and readable generated titles and paths.
+
 ## v0.9.25
 
 - Let sandbox agents forward workspace ports before opening local apps in the Paseo browser.

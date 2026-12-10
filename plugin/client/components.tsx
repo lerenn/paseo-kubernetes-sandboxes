@@ -12,6 +12,7 @@ export function Button({
   primary = false,
   danger = false,
   icon,
+  quiet = false,
 }: {
   theme: Theme;
   label: string;
@@ -21,6 +22,7 @@ export function Button({
   primary?: boolean;
   danger?: boolean;
   icon?: string;
+  quiet?: boolean;
 }) {
   return (
     <Pressable
@@ -31,16 +33,16 @@ export function Button({
       onPress={onPress}
       style={({ pressed }) => ({
         minHeight: 40,
-        paddingHorizontal: 14,
-        paddingVertical: 10,
+        paddingHorizontal: quiet ? 9 : 14,
+        paddingVertical: quiet ? 8 : 10,
         borderRadius: 8,
         flexDirection: "row",
         alignItems: "center",
         justifyContent: "center",
         gap: 7,
-        backgroundColor: primary ? theme.colors.accent : theme.colors.surface2,
+        backgroundColor: primary ? theme.colors.accent : quiet && !pressed ? "transparent" : theme.colors.surface2,
         borderWidth: 1,
-        borderColor: primary ? "transparent" : theme.colors.border,
+        borderColor: primary || quiet ? "transparent" : theme.colors.border,
         opacity: disabled ? 0.4 : pressed ? 0.75 : 1,
       })}
     >
@@ -59,7 +61,7 @@ export function Button({
       )}
       <Text
         style={{
-          fontSize: 14,
+          fontSize: quiet ? 13 : 14,
           fontWeight: "600",
           color: primary
             ? theme.colors.accentForeground
