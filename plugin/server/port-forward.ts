@@ -192,6 +192,12 @@ export function createPortForwards() {
       const mappings = await configure(workspaceId, ports, resolveRoute);
       return mappings.find((mapping) => mapping.podPort === podPort)!;
     },
+    async remove(workspaceId: string, podPort: number, resolveRoute: ResolveRoute): Promise<boolean> {
+      const current = list(workspaceId);
+      const remaining = current.filter((mapping) => mapping.podPort !== podPort);
+      await configure(workspaceId, remaining, resolveRoute);
+      return remaining.length !== current.length;
+    },
     stop,
     async dispose() {
       closed = true;

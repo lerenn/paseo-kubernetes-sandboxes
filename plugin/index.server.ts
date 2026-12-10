@@ -528,6 +528,21 @@ export default function contribute(server: PluginServerContext) {
     },
   });
 
+  const removePortForward = defineAgentTool({
+    name: "remove_port_forward",
+    description: "Remove a TCP port forward from your workspace sandbox by sandbox port. This closes active connections on that forward. Call forward_port to recreate it.",
+    input: z.strictObject({ podPort: tcpPort.describe("TCP port in the workspace sandbox") }),
+    async execute({ podPort }, { agent, paseo, signal }) {
+      if (!agent.workspaceId) throw new Error("This agent has no workspace.");
+      signal.throwIfAborted();
+      const removed = await forwards.remove(agent.workspaceId, podPort, resolveForwardRoute(agent.workspaceId, paseo));
+      return {
+        text: removed ? `Removed the forward for sandbox port ${podPort}.` : `Sandbox port ${podPort} was already unforwarded.`,
+        structuredContent: { podPort, removed },
+      };
+    },
+  });
+
   server.handle(portForwards, async ({ workspaceId, ports }, { paseo }) => {
     const resolveRoute = resolveForwardRoute(workspaceId, paseo);
     if (ports === undefined) {
@@ -629,7 +644,7 @@ export default function contribute(server: PluginServerContext) {
       return {
         ...request,
         wrap,
-        ...(interactive && { tools: [...request.tools, forwardPort] }),
+        ...(interactive && { tools: [...request.tools, forwardPort, removePortForward] }),
         ...(notes.length && { appendSystemPrompt: [...(request.appendSystemPrompt ?? []), ...notes] }),
       };
     }),
