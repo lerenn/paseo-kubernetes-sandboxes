@@ -226,6 +226,9 @@ spec:
             {{- if $controllerRolling }}
             (e.name == 'CONTROLLER_LEADERSHIP_ENABLED' && e.value == 'true' && !has(e.valueFrom)) ||
             (e.name == 'CONTROLLER_DRAIN_GRACE_MS' && e.value == {{ include "sandbox.rolloutDrainGrace" (dict "values" (default dict .Values.controller) "default" 3540000) | quote }} && !has(e.valueFrom)) ||
+            {{- with (default dict .Values.controller).drainDeadlineMs }}
+            (e.name == 'CONTROLLER_DRAIN_DEADLINE_MS' && e.value == {{ . | quote }} && !has(e.valueFrom)) ||
+            {{- end }}
             (e.name == 'POD_NAME' && has(e.valueFrom) && has(e.valueFrom.fieldRef) && e.valueFrom.fieldRef.fieldPath == 'metadata.name') ||
             (e.name == 'POD_UID' && has(e.valueFrom) && has(e.valueFrom.fieldRef) && e.valueFrom.fieldRef.fieldPath == 'metadata.uid') ||
             {{- end }}

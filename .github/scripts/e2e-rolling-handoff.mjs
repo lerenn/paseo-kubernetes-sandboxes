@@ -607,6 +607,32 @@ try {
   });
   assert.deepEqual(await exec(newEdge, "long", 'cat "$HOME/.claude/projects/rollout.jsonl"'), { code: 0, stdout: "transcript\n" });
   console.log("Kind controller and Gateway rolling handoff preserved HTTP/2 exec and the session transcript.");
+  // Enable the deadline, then restart without changing the sandbox pod revision.
+  initial.controller.drainDeadlineMs = 12_000;
+  helm("upgrade", "standard", initial);
+  const deadlineBackend = await until("the deadline-enabled controller", () => {
+    const pod = active(backend);
+    return pod && pod.metadata.uid !== newBackend.metadata.uid && endpoint(backend, pod.metadata.uid) && pod;
+  });
+  const retainedPod = get("pod", workspacePod("long"));
+  let deadlineStreamStarted = false;
+  const interrupted = exec(newEdge, "long", "echo deadline-started; sleep 180",
+    (output) => { if (output.includes("deadline-started")) deadlineStreamStarted = true; });
+  await until("an attached exec on the deadline-enabled controller", () => deadlineStreamStarted);
+  const rolloutStarted = Date.now();
+  k("rollout", "restart", `deployment/${backend}`);
+  await until("a ready successor holding leadership during the deadline drain", () => {
+    const pod = active(backend);
+    return pod && pod.metadata.uid !== deadlineBackend.metadata.uid && endpoint(backend, pod.metadata.uid) && pod;
+  });
+  const interruptedExit = await interrupted.then(({ code }) => code, () => 255);
+  assert.notEqual(interruptedExit, 0, "the held exec was interrupted at the deadline");
+  assert.ok(Date.now() - rolloutStarted >= initial.controller.drainDeadlineMs, "the controller honored its drain deadline");
+  await until("the old controller to exit at its deadline", () =>
+    podsFor(backend).every(({ metadata }) => metadata.uid !== deadlineBackend.metadata.uid));
+  assert.equal(get("pod", workspacePod("long")).metadata.uid, retainedPod.metadata.uid);
+  assert.deepEqual(await exec(newEdge, "long", 'cat "$HOME/.claude/projects/rollout.jsonl"'), { code: 0, stdout: "transcript\n" });
+  console.log("The controller drain deadline cut off the held exec and preserved its sandbox pod.");
   let rollbackEdge = newEdge;
   if (nodeGatewayChart) {
     let goStreamStarted = false;
