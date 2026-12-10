@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { SandboxFailure } from "./controller.js";
-import { continuedKey, continueMessage, createCrashRecovery, describeFailure, type AgentControl } from "./crash-recovery.js";
+import { continuedKey, continueMessage, createCrashRecovery, describeFailure, gatewayResumeMessage, type AgentControl } from "./crash-recovery.js";
 
 const oom: SandboxFailure = { container: "main", reason: "OOMKilled", exitCode: 137, limit: "6Gi", podUid: "pod-1" };
 
@@ -144,4 +144,43 @@ test("restarts and kept crashes come from what the daemon saw, in one record for
   assert.equal(recovery.recentRestarts().ws10?.short, "controller updated");
   assert.equal(describeFailure({ container: "main", reason: "Error", exitCode: 137, limit: "6Gi", likelyOOM: true }),
     "Killed in main (exit code 137, likely out of memory; limit 6Gi)");
+});
+
+const streamReset = "Codex app-server exited with code 255 and signal null\n" +
+  "sandbox-exec: connection to the Gateway failed (ERR_HTTP2_STREAM_ERROR)";
+
+test("a gateway stream reset reopens the existing agent and asks it to resume once", async () => {
+  let clock = 0;
+  const recovery = createCrashRecovery({ ...quick, now: () => clock, lastFailure: async () => undefined });
+  const fake = fakeAgent({ reloadFailures: 1 });
+  await recovery.turnFailed(agent(), fake.control, "turn-1", streamReset);
+  assert.equal(fake.calls.filter((call) => call === "reload").length, 2);
+  assert.deepEqual(fake.calls.filter((call) => call.startsWith("send:")), [`send:${gatewayResumeMessage}`]);
+
+  const duplicate = fakeAgent();
+  await recovery.turnFailed(agent(fake.metadata), duplicate.control, "turn-2", streamReset);
+  clock += 180_000;
+  await recovery.turnFailed(agent(fake.metadata), duplicate.control, "turn-1", streamReset);
+  assert.deepEqual(duplicate.calls, []);
+});
+
+test("gateway recovery skips unrelated failures and stops if the user moves on", async () => {
+  const recovery = createCrashRecovery({ ...quick, lastFailure: async () => undefined });
+  const unrelated = fakeAgent();
+  await recovery.turnFailed(agent(), unrelated.control, "turn-1",
+    "Codex app-server exited with code 255 and signal null\nHTTP 500: MCP server failed");
+  assert.deepEqual(unrelated.calls, []);
+
+  const moved = fakeAgent({ onReload: () => recovery.turnStarted("a1") });
+  await recovery.turnFailed(agent(), moved.control, "turn-2", streamReset);
+  assert.ok(moved.calls.includes("reload"));
+  assert.ok(!moved.calls.some((call) => call.startsWith("send:")));
+});
+
+test("a missing reload result does not trigger a resume prompt", async () => {
+  const recovery = createCrashRecovery({ ...quick, lastFailure: async () => undefined });
+  const fake = fakeAgent();
+  fake.control.reload = async () => null;
+  await recovery.turnFailed(agent(), fake.control, "turn-1", streamReset);
+  assert.ok(!fake.calls.some((call) => call.startsWith("send:")));
 });
