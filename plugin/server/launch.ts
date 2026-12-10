@@ -7,6 +7,7 @@ export type Wrap = [string, ...string[]];
 // without running the launch hook (server/ensure-socket.ts). Unset where it couldn't be opened.
 let ensureSocket: { path: string; owner: string } | undefined;
 export function setEnsureSocket(path: string, owner: string) { ensureSocket = { path, owner }; }
+export function hasEnsureSocket() { return ensureSocket !== undefined; }
 // A disposed plugin instance clears the socket only if no newer instance set its own since.
 export function clearEnsureSocket(owner: string) { if (ensureSocket?.owner === owner) ensureSocket = undefined; }
 
@@ -17,7 +18,7 @@ export function buildWrap(
   workspaceId: string,
   opts: { cwd: string; envNames: string[]; profile: string; privileged?: boolean;
     // The workspace's daemon-side setup state, which the launcher waits for and then marks touched.
-    setup?: { stateFile: string; timeoutSeconds: number } },
+    setup?: { stateFile: string; timeoutSeconds: number }; waitForHandoff?: boolean },
 ): Wrap {
   return [
     // Paseo evaluates the server bundle without a source directory. Keep the launcher in the wrap
@@ -42,6 +43,7 @@ export function buildWrap(
     opts.cwd,
     ...(opts.setup ? ["--setup-state", opts.setup.stateFile, "--setup-timeout", String(opts.setup.timeoutSeconds)] : []),
     ...(ensureSocket ? ["--ensure-socket", ensureSocket.path] : []),
+    ...(opts.waitForHandoff ? ["--wait-for-handoff", "true"] : []),
     ...opts.envNames.flatMap((n) => ["--env", n]),
     "--",
   ];

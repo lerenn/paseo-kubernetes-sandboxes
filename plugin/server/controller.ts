@@ -61,14 +61,18 @@ export type SandboxStart = z.infer<typeof sandboxStart>;
 export type SandboxStatus = z.infer<typeof sandboxStatus>;
 
 // Retry only a named refusal before the sandbox operation was dispatched, using a fresh connection.
-export async function call<T>(c: Connection, method: string, path: string, body?: unknown, timeoutMs = 15_000, beforeRequest?: () => void): Promise<T> {
-  const deadline = Date.now() + timeoutMs;
+export async function call<T>(c: Connection, method: string, path: string, body?: unknown, timeoutMs = 15_000, beforeRequest?: () => void, handoffTimeoutMs = timeoutMs): Promise<T> {
+  const started = Date.now();
+  const handoffDeadline = started + handoffTimeoutMs;
+  let deadline = started + timeoutMs;
   for (;;) {
     beforeRequest?.();
     try {
-      return await requestGateway<T>(c, method, path, body, Math.max(1, deadline - Date.now()), false, beforeRequest);
+      return await requestGateway<T>(c, method, path, body, Math.max(1, Math.min(timeoutMs, deadline - Date.now())), false, beforeRequest);
     } catch (error) {
-      if (!(error instanceof RolloutRefusal) || Date.now() + 500 >= deadline) throw error;
+      if (!(error instanceof RolloutRefusal)) throw error;
+      if (error.previousController) deadline = handoffDeadline;
+      if (Date.now() + 500 >= deadline) throw error;
       await new Promise((resolve) => setTimeout(resolve, 500));
     }
   }
@@ -229,7 +233,7 @@ export async function ensureSandbox(
   for (;;) {
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw new SandboxProvisioningPending();
-    const response = await call<{ sandbox: SandboxStatus; start?: unknown }>(c, "PUT", sandboxPath(workspaceId), body, Math.min(remaining, 15_000), beforeRequest);
+    const response = await call<{ sandbox: SandboxStatus; start?: unknown }>(c, "PUT", sandboxPath(workspaceId), body, Math.min(remaining, 15_000), beforeRequest, remaining);
     beforeRequest?.();
     const { sandbox } = response;
     // The request that started the sandbox says whether it claimed a warm pod (newer controllers; older ones omit it).

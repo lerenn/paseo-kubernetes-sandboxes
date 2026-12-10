@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { migrateSettings, settingsSchema } from "../shared/settings.js";
 import { executionKey, withWorkspaceExecution } from "../shared/execution.js";
 import { ControllerError, GatewayUnavailable } from "./controller.js";
+import { clearEnsureSocket, setEnsureSocket } from "./launch.js";
 import { wrapFor, type HookDeps } from "./hooks.js";
 
 const legacy = {
@@ -80,6 +81,20 @@ test("launch preserves the previous controller's retryable refusal", async () =>
     ...deps,
     ensure: async () => { throw refusal; },
   }, launch), (error) => error === refusal);
+});
+
+test("agent launches defer a controller handoff only when the launcher can finish provisioning", async () => {
+  const refusal = new GatewayUnavailable(503, "Workspace handoff", true);
+  const target = { ...deps, ensure: async () => { throw refusal; } };
+  const agent = { ...launch, deferHandoff: true };
+  await assert.rejects(wrapFor(target, agent), (error) => error === refusal);
+  setEnsureSocket("/tmp/test-ensure.sock", "handoff-test");
+  try {
+    assert.ok((await wrapFor(target, agent))?.includes("--wait-for-handoff"));
+    await assert.rejects(wrapFor(target, launch), (error) => error === refusal);
+  } finally {
+    clearEnsureSocket("handoff-test");
+  }
 });
 
 test("teardown reuses a ready sandbox without creating one", async () => {

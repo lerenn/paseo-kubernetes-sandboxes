@@ -6,7 +6,7 @@ import { credentialRevision } from "./provider-files.js";
 import { syncCredentialMirror } from "./credential-mirror.js";
 import { resolveRepo, type RepoInfo } from "./repo.js";
 import type { WarmOutcome } from "./warm-sizing.js";
-import { buildWrap, forwardableEnv, type Wrap } from "./launch.js";
+import { buildWrap, forwardableEnv, hasEnsureSocket, type Wrap } from "./launch.js";
 
 export type HookDeps = {
   configuration(): Promise<Configuration>;
@@ -52,6 +52,7 @@ export type LaunchInput = {
   provider?: string;
   // Collects short facts about the sandbox for the agent's system prompt.
   notes?: string[];
+  deferHandoff?: boolean;
 };
 
 // Returns the wrap for an opted-in workspace, creating its sandbox if needed. `undefined` means run locally.
@@ -83,6 +84,7 @@ export async function wrapFor(deps: HookDeps, input: LaunchInput): Promise<Wrap 
   } catch {
     throw new Error("Kubernetes Sandbox could not read the workspace repository.");
   }
+  let waitForHandoff = false;
   let finishProvisioning: (() => void) | undefined;
   try {
     let allowed;
@@ -186,15 +188,17 @@ export async function wrapFor(deps: HookDeps, input: LaunchInput): Promise<Wrap 
     const kept = keptFailure(e);
     if (kept && input.workspaceId) deps.crashKept?.(input.workspaceId, kept);
     if (e instanceof SandboxProvisioningPending) throw e;
-    if (e instanceof GatewayUnavailable && e.previousController) throw e;
-    // Fail the launch: running unwrapped would silently leave the sandbox.
-    throw new Error(`Kubernetes Sandbox could not start the sandbox: ${e instanceof Error ? e.message : "unknown error"}`);
+    if (e instanceof GatewayUnavailable && e.previousController) {
+      if (!input.deferHandoff || input.reuseOnly || !hasEnsureSocket()) throw e;
+      waitForHandoff = true;
+    } else throw new Error(`Kubernetes Sandbox could not start the sandbox: ${e instanceof Error ? e.message : "unknown error"}`);
   } finally {
     finishProvisioning?.();
   }
   return buildWrap(connection, input.workspaceId, {
     ...(setup && { setup }),
     profile: workspace.profile,
+    waitForHandoff,
     privileged,
     cwd: input.cwd,
     envNames: forwardableEnv(input.env),
