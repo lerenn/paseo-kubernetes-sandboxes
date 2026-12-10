@@ -614,18 +614,32 @@ try {
     const pod = active(backend);
     return pod && pod.metadata.uid !== newBackend.metadata.uid && endpoint(backend, pod.metadata.uid) && pod;
   });
+  await until("the workspace accepting exec on the deadline-enabled backend", async () => {
+    const response = await call(newEdge, "PUT", path("long"), settings);
+    if (!response.body.sandbox?.ready || response.body.sandbox.deleting) return false;
+    const probe = await exec(newEdge, "long", "echo deadline-ready");
+    return probe.code === 0 && probe.stdout === "deadline-ready\n";
+  });
   const retainedPod = get("pod", workspacePod("long"));
   let deadlineStreamStarted = false;
+  let deadlineStreamError;
   const interrupted = exec(newEdge, "long", "echo deadline-started; sleep 180",
     (output) => { if (output.includes("deadline-started")) deadlineStreamStarted = true; });
-  await until("an attached exec on the deadline-enabled controller", () => deadlineStreamStarted);
+  void interrupted.catch((error) => { deadlineStreamError = error; });
+  await until("an attached exec on the deadline-enabled controller", () => {
+    if (deadlineStreamError) throw deadlineStreamError;
+    return deadlineStreamStarted;
+  });
   const rolloutStarted = Date.now();
   k("rollout", "restart", `deployment/${backend}`);
   await until("a ready successor holding leadership during the deadline drain", () => {
     const pod = active(backend);
     return pod && pod.metadata.uid !== deadlineBackend.metadata.uid && endpoint(backend, pod.metadata.uid) && pod;
   });
-  const interruptedExit = await interrupted.then(({ code }) => code, () => 255);
+  const interruptedExit = await Promise.race([
+    interrupted.then(({ code }) => code, () => 255),
+    delay(45_000, undefined, { ref: false }).then(() => { throw new Error("Controller missed its drain deadline"); }),
+  ]);
   assert.notEqual(interruptedExit, 0, "the held exec was interrupted at the deadline");
   assert.ok(Date.now() - rolloutStarted >= initial.controller.drainDeadlineMs, "the controller honored its drain deadline");
   await until("the old controller to exit at its deadline", () =>
