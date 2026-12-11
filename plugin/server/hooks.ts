@@ -56,6 +56,26 @@ export type LaunchInput = {
   openDuringHandoff?: boolean;
 };
 
+export class SandboxRepositoryPending extends Error {
+  constructor() {
+    super("Kubernetes Sandbox is still checking the workspace repository. Retry the original launch shortly.");
+  }
+}
+
+async function repoBeforeDeadline(check: Promise<RepoInfo>, deadline: number): Promise<RepoInfo> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      check,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new SandboxRepositoryPending()), Math.max(0, deadline - Date.now()));
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // Returns the wrap for an opted-in workspace, creating its sandbox if needed. `undefined` means run locally.
 export async function wrapFor(deps: HookDeps, input: LaunchInput): Promise<Wrap | undefined> {
   if (!input.workspaceId) return undefined;
@@ -81,9 +101,11 @@ export async function wrapFor(deps: HookDeps, input: LaunchInput): Promise<Wrap 
   const setup = input.reuseOnly ? undefined : await deps.setup?.(Math.max(0, deadline - Date.now() - 12_000));
   let repo: RepoInfo;
   try {
-    repo = await (deps.repo ?? resolveRepo)(input.cwd);
-  } catch {
-    throw new Error("Kubernetes Sandbox could not read the workspace repository.");
+    if (Date.now() >= deadline) throw new SandboxRepositoryPending();
+    repo = await repoBeforeDeadline((deps.repo ?? resolveRepo)(input.cwd), deadline);
+  } catch (error) {
+    if (error instanceof SandboxRepositoryPending) throw error;
+    throw new Error("Kubernetes Sandbox could not read the workspace repository.", { cause: error });
   }
   let waitForHandoff = false;
   let finishProvisioning: (() => void) | undefined;

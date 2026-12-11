@@ -25,7 +25,37 @@ export function parseGitdirPointer(text: string): string | null {
   return isAbsolute(target) && at > 0 ? target.slice(0, at) : null;
 }
 
-export async function resolveRepo(cwd: string): Promise<RepoInfo> {
+const pendingRepos = new Map<string, Promise<RepoInfo>>();
+// Each scan already verifies multiple submodules in parallel. Bound the total during host-wide recovery.
+const repoScanLimit = 2;
+const waitingForScan: Array<() => void> = [];
+let activeScans = 0;
+
+async function inspectWithLimit(cwd: string): Promise<RepoInfo> {
+  if (activeScans < repoScanLimit) {
+    activeScans++;
+  } else {
+    await new Promise<void>((resume) => waitingForScan.push(resume));
+  }
+  try {
+    return await inspectRepo(cwd);
+  } finally {
+    const next = waitingForScan.shift();
+    if (next) next();
+    else activeScans--;
+  }
+}
+
+export function resolveRepo(cwd: string): Promise<RepoInfo> {
+  const pending = pendingRepos.get(cwd);
+  if (pending) return pending;
+  // Concurrent agent opens share the scan. Future launches must revalidate writable metadata.
+  const result = inspectWithLimit(cwd).finally(() => pendingRepos.delete(cwd));
+  pendingRepos.set(cwd, result);
+  return result;
+}
+
+async function inspectRepo(cwd: string): Promise<RepoInfo> {
   let root = cwd;
   try {
     root = await git(cwd, ["rev-parse", "--show-toplevel"]);

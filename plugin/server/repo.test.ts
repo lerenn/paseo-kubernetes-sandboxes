@@ -22,9 +22,13 @@ test("resolveRepo reads a real linked worktree", () => {
   git(main, "remote", "add", "origin", "https://example.com/o/r.git");
   const wt = join(dir, "wt");
   git(main, "worktree", "add", "-q", "-b", "feat", wt);
-  return resolveRepo(join(wt)).then((r) => {
+  const pending = resolveRepo(wt);
+  assert.equal(resolveRepo(wt), pending);
+  return pending.then((r) => {
     assert.equal(r.root, wt);
     assert.equal(r.gitDir, join(main, ".git"));
     writeFileSync(join(wt, "x"), "");
+    writeFileSync(join(wt, ".git"), "gitdir: invalid\n");
+    return assert.rejects(resolveRepo(wt), /unexpected format/);
   });
 });

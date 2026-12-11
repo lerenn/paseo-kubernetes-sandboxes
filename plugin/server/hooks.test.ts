@@ -5,6 +5,7 @@ import { executionKey, withWorkspaceExecution } from "../shared/execution.js";
 import { ControllerError, GatewayUnavailable } from "./controller.js";
 import { clearEnsureSocket, setEnsureSocket } from "./launch.js";
 import { wrapFor, type HookDeps } from "./hooks.js";
+import type { RepoInfo } from "./repo.js";
 
 const legacy = {
   controllerUrl: "https://controller.example.internal",
@@ -29,6 +30,21 @@ test("only opted-in launches are wrapped", async () => {
   assert.equal(await wrapFor(deps, { ...launch, workspaceId: "other" }), undefined);
   assert.equal(await wrapFor(deps, { ...launch, workspaceId: null }), undefined);
   await assert.rejects(wrapFor(deps, { ...launch, wrap: ["/other"] }), /conflicting wrapper/);
+});
+
+test("a slow repository check releases the launch without starting a sandbox later", async () => {
+  let finishRepo!: (repo: RepoInfo) => void;
+  const repo = new Promise<RepoInfo>((resolve) => { finishRepo = resolve; });
+  let ensured = false;
+  await assert.rejects(wrapFor({
+    ...deps,
+    startTimeoutMs: 20,
+    repo: () => repo,
+    ensure: async () => { ensured = true; },
+  }, launch), /still checking the workspace repository/);
+  finishRepo(await deps.repo!(launch.cwd));
+  await repo;
+  assert.equal(ensured, false);
 });
 
 test("the wrap uses shared paths and forwards only environment names", async () => {
