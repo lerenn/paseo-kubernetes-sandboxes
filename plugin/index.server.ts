@@ -14,7 +14,7 @@ import { createCrashRecovery } from "./server/crash-recovery.js";
 import { serveEnsureSocket } from "./server/ensure-socket.js";
 import { clearEnsureSocket, setEnsureSocket } from "./server/launch.js";
 import { checkController } from "./server/check.js";
-import { wrapFor, type LaunchInput } from "./server/hooks.js";
+import { SandboxRepositoryPending, wrapFor, type LaunchInput } from "./server/hooks.js";
 
 import { executionChoice, executionKey, executionProfiles, withWorkspaceExecution } from "./shared/execution.js";
 import type { PaseoApi } from "@getpaseo/client";
@@ -296,7 +296,8 @@ export default function contribute(server: PluginServerContext) {
         if (tracked && wrap) lifecycle("launch", "wrapped", identity, { since });
         return wrap;
       } catch (error) {
-        if (tracked) lifecycle("launch", error instanceof SandboxProvisioningPending ? "timeout" : "failed", identity, { since });
+        if (tracked) lifecycle("launch", error instanceof SandboxProvisioningPending || error instanceof SandboxRepositoryPending
+          ? "timeout" : "failed", identity, { since });
         throw error;
       }
     } finally {
@@ -621,7 +622,7 @@ export default function contribute(server: PluginServerContext) {
           openDuringHandoff: handoff.reopening(request.agentId),
         }, paseo);
       } catch (error) {
-        if (error instanceof SandboxProvisioningPending) throw error;
+        if (error instanceof SandboxProvisioningPending || error instanceof SandboxRepositoryPending) throw error;
         if (error instanceof GatewayUnavailable && error.previousController) {
           // Playbooks recognizes this hook error as safe to retry before an agent is created.
           throw new Error("Your sandbox is reconnecting. Try again shortly.", { cause: error });

@@ -2,6 +2,7 @@ import { lstat, mkdir, readFile, readdir, realpath, stat } from "node:fs/promise
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { runSafeGit } from "./safe-git.js";
+import { verifyModules } from "./module-verification.js";
 import {
   maxSubmoduleDepth, maxSubmodules, overlapsModuleMetadata, validModuleAdmin, validModuleCheckout, validModulePath,
 } from "./submodule-paths.js";
@@ -79,22 +80,35 @@ export async function prepareGitProtection(
   if (layout === "none") return;
   // The repository's own config file and what it includes, not the hardened command line's pins.
   const config = (args: string[]) =>
-    runSafeGit(tmpdir(), ["config", "--file", join(commonDir, "config"), ...args], { timeoutMs: 10_000 }).catch(() => "");
-  if (await config(["--includes", "--bool", "--get", "extensions.worktreeConfig"]) === "true") {
+    runSafeGit(tmpdir(), ["config", "--file", join(commonDir, "config"), ...args], { timeoutMs: 10_000 }).catch((error: unknown) => {
+      // Git exits 1 with no diagnostic when a queried key is absent.
+      if (error instanceof Error && error.message === "git exited with 1") return "";
+      throw error;
+    });
+  const [worktreeConfig, refStorage, includes, hooksPath, fsmonitor] = await Promise.all([
+    config(["--includes", "--bool", "--get", "extensions.worktreeConfig"]),
+    config(["--includes", "--get", "extensions.refStorage"]),
+    config(["--get-regexp", "^include(if\\..*)?\\.path$"]),
+    config(["--includes", "--get", "core.hooksPath"]),
+    config(["--includes", "--get", "core.fsmonitor"]),
+  ]);
+  if (worktreeConfig === "true") {
     throw new Error("This repository sets extensions.worktreeConfig, which lets a sandbox write Git config the daemon " +
       "would run. Unset it (git config --unset extensions.worktreeConfig) to launch sandboxes.");
   }
-  if (await config(["--includes", "--get", "extensions.refStorage"]) === "reftable") {
+  if (refStorage === "reftable") {
     throw new Error("This repository stores refs in reftable, which sandboxes can't update. Sandboxes support the files ref storage.");
   }
   // Every checkout of this repository, from the admin directories' back-pointers, and the Git directory's
   // writable parts. A standalone checkout's own .git is read-only in its pod.
   const checkouts = new Set([root]);
   for (const parent of ["worktrees", parkDirectory]) {
-    for (const name of await readdir(join(commonDir, parent)).catch(() => [] as string[])) {
-      const back = (await readFile(join(commonDir, parent, name, "gitdir"), "utf8").catch(() => "")).trim();
+    const directory = join(commonDir, parent);
+    const names = await readdir(directory).catch(() => [] as string[]);
+    await verifyModules(names, { parallel: true }, async (name) => {
+      const back = (await readFile(join(directory, name, "gitdir"), "utf8").catch(() => "")).trim();
       if (isAbsolute(back)) checkouts.add(dirname(back));
-    }
+    });
   }
   const gitWritable = [...writableGitDirectories, "worktrees", parkDirectory].map((name) => join(commonDir, name));
   const expand = (path: string) => path.startsWith("~/") ? join(homedir(), path.slice(2)) : path;
@@ -104,7 +118,6 @@ export async function prepareGitProtection(
       gitWritable.some((directory) => inside(directory, target));
   };
   const resolved = async (path: string) => realpath(path).catch(() => path);
-  const includes = await config(["--get-regexp", "^include(if\\..*)?\\.path$"]);
   for (const line of includes.split("\n").filter(Boolean)) {
     const value = line.slice(line.indexOf(" ") + 1);
     const target = value.startsWith("~") || isAbsolute(value) ? expand(value) : join(commonDir, value);
@@ -113,8 +126,7 @@ export async function prepareGitProtection(
         "out of the checkouts and the Git directory's objects, refs and logs to launch sandboxes.");
     }
   }
-  for (const key of ["core.hooksPath", "core.fsmonitor"]) {
-    const value = await config(["--includes", "--get", key]);
+  for (const [key, value] of [["core.hooksPath", hooksPath], ["core.fsmonitor", fsmonitor]] as const) {
     if (!value || value === "true" || value === "false") continue;
     if ((!isAbsolute(value) && !value.startsWith("~")) || sandboxWritable(value)) {
       warn(`Kubernetes Sandbox: ${root} sets ${key} to "${value}", where a sandbox can write. The plugin's Git never ` +

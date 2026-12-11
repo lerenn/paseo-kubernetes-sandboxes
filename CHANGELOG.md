@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.9.28
+
+- Share concurrent repository checks and bound sandbox launch waits during controller recovery.
+
 ## v0.9.27
 
 - Record interrupted agent recovery after the resume prompt is accepted.
